@@ -52,7 +52,9 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                         $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress, $true)
                     }
                     $reader = [IO.StreamReader]::new($stream)
-                    while ($null -ne ($line = $reader.ReadLine())) {
+                    $linesRead = 0
+                    while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
+                        $linesRead++
                         if ($line.Contains('/INFO]: Setting user: ') -and $line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
                             $ign = $Matches[1]
                             if (-not $minecraft.ContainsKey($ign)) {
@@ -122,7 +124,7 @@ $report = @(
     $now.ToString('o')
     'Coverage depends on retained local records. Findings do not verify ownership or establish who used an account.'
     ''
-    "Minecraft Java (client launch logs read: $readLogCount)"
+    "Minecraft Java (first 2,000 lines of each of $readLogCount client logs)"
     if ($minecraft.Count) {
         foreach ($ign in ($minecraft.Keys | Sort-Object)) { "$ign`t$($minecraft[$ign] -join ', ')" }
     } else {
