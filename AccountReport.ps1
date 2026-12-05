@@ -4,6 +4,7 @@ param(
     [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
     [switch]$Offline,
     [switch]$FullScan,
+    [switch]$OpenDownloads,
     [string]$DownloadsDirectory
 )
 
@@ -42,9 +43,8 @@ if (-not $DownloadsDirectory) {
 
 $minecraft = @{}
 $issues = [System.Collections.Generic.List[string]]::new()
-$foldersChecked = [System.Collections.Generic.List[string]]::new()
-$drives = @()
-$skippedFolders = 0
+$systemDrives = @([IO.DriveInfo]::GetDrives())
+$checkedDrives = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
     if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
@@ -64,14 +64,12 @@ $logDirectories = @(
                             Join-Path $_.FullName 'minecraft\logs'
                         }
                     }
-            } else {
-                $foldersChecked.Add("Not found: $root")
             }
         }
     }
 )
 if ($FullScan) {
-    $drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
+    $drives = @($systemDrives | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
     if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -84,8 +82,9 @@ using System.Threading.Tasks;
 namespace RainsAltChecker {
     public sealed class DriveSearch {
         public readonly ConcurrentBag<string> Logs = new ConcurrentBag<string>();
+        public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
-        public int Completed, Visited, Skipped, Workspaces;
+        public int Completed, Visited;
 
         public Task Start(string[] roots) {
             return Task.Factory.StartNew(() => Parallel.ForEach(roots,
@@ -102,24 +101,19 @@ namespace RainsAltChecker {
                     Interlocked.Increment(ref Visited);
                     try {
                         foreach (var child in directory.EnumerateDirectories()) {
-                            if ((child.Attributes & FileAttributes.ReparsePoint) != 0) {
-                                Interlocked.Increment(ref Skipped);
-                                continue;
-                            }
-                            if (IsNamed(child, "Codex") || IsNamed(child, "Codex-Archive")) {
-                                Interlocked.Increment(ref Workspaces);
-                                continue;
-                            }
+                            if ((child.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                                IsNamed(child, "Codex") || IsNamed(child, "Codex-Archive")) continue;
                             if (IsNamed(child, "logs") && IsGameFolder(directory)) {
                                 Logs.Add(child.FullName);
                                 continue;
                             }
                             pending.Push(child);
                         }
+                        if (directory.FullName == root) Checked.Add(root);
                     } catch (IOException) {
-                        Interlocked.Increment(ref Skipped);
+                        // A directory may disappear or become unavailable while scanning.
                     } catch (UnauthorizedAccessException) {
-                        Interlocked.Increment(ref Skipped);
+                        // Keep scanning the directories that the current user can read.
                     }
                 }
             } finally {
@@ -153,7 +147,7 @@ namespace RainsAltChecker {
         Start-Sleep -Milliseconds 250
     }
     $null = $search.GetAwaiter().GetResult()
-    $skippedFolders = $scanner.Skipped
+    $checkedDrives.UnionWith($scanner.Checked)
     $logDirectories += @($scanner.Logs)
 }
 
@@ -167,7 +161,8 @@ foreach ($logs in $logDirectories) {
             $gameLogs = @(Get-ChildItem -LiteralPath $logs -File | Where-Object {
                 $_.Name -eq 'latest.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$'
             })
-            $readCount = 0
+            $driveRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($logs))
+            if ($driveRoot -in $systemDrives.Name) { [void]$checkedDrives.Add($driveRoot) }
             $logIndex = 0
             foreach ($log in $gameLogs) {
                 $logIndex++
@@ -194,7 +189,6 @@ foreach ($logs in $logDirectories) {
                             if ($log.Extension -eq '.gz') { break }
                         }
                     }
-                    $readCount++
                 } catch {
                     $issues.Add('A Minecraft log could not be read.')
                 } finally {
@@ -203,12 +197,9 @@ foreach ($logs in $logDirectories) {
                     if ($file) { $file.Dispose() }
                 }
             }
-            $foldersChecked.Add("$logs ($readCount of $($gameLogs.Count) client logs read)")
-        } elseif ($logs -eq (Join-Path $MinecraftDirectory 'logs')) {
-            $foldersChecked.Add("Not found: $logs")
         }
     } catch {
-        $foldersChecked.Add("Could not read: $logs")
+        $issues.Add('A Minecraft log folder could not be read.')
     }
 }
 
@@ -257,6 +248,8 @@ try {
 }
 $ignored = $missing.Count - $renames.Count
 $evidenceNames = @((@($current.ToArray()) + @($renames.Keys) + @($unverified.ToArray())) | Sort-Object -Unique)
+$checked = @($checkedDrives | Sort-Object)
+$unchecked = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
 
 $report = @(
     'Rains Alt Checker'
@@ -299,15 +292,10 @@ $report = @(
         }
     }
     ''
-    'Folders checked'
+    'Drive coverage'
     '---------------'
-    if ($FullScan) {
-        "Fixed drives searched: $(($drives.Name) -join ', ')"
-        "Unavailable folders or links skipped during discovery: $skippedFolders"
-        "Codex workspace and archive folders skipped: $($scanner.Workspaces)"
-    }
-    'Up to 2,000 startup lines per client log.'
-    $foldersChecked.ToArray()
+    'Drives checked: ' + $(if ($checked.Count) { $checked -join ', ' } else { 'None' })
+    'Drives not checked: ' + $(if ($unchecked.Count) { $unchecked -join ', ' } else { 'None' })
     if ($issues.Count) {
         ''
         'Read issues'
@@ -339,3 +327,11 @@ try {
 Show-ScanStatus 100 'Complete' -Stage
 if ($interactive) { Write-Host '' }
 Write-Output "Saved read-only report to $path"
+if ($OpenDownloads) {
+    try {
+        $explorer = Join-Path $env:WINDIR 'explorer.exe'
+        Start-Process -FilePath $explorer -ArgumentList ('/select,"{0}"' -f $path)
+    } catch {
+        Write-Warning 'The report was saved, but File Explorer could not be opened.'
+    }
+}
