@@ -1,8 +1,8 @@
-# Report local Minecraft Java launch names and IDs from supplied Discord exports.
+# Report local Minecraft Java launch names and check current registrations.
 [CmdletBinding()]
 param(
     [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
-    [string]$DiscordExportDirectory = (Join-Path $PSScriptRoot 'discord-exports'),
+    [switch]$Offline,
     [string]$DownloadsDirectory
 )
 
@@ -18,7 +18,6 @@ if (-not $DownloadsDirectory) {
 }
 
 $minecraft = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$discord = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $issues = [System.Collections.Generic.List[string]]::new()
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
@@ -73,56 +72,49 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
     }
 }
 
-try {
-    foreach ($exportDirectory in (@($DiscordExportDirectory, (Join-Path $DownloadsDirectory 'discord-exports')) | Select-Object -Unique)) {
-        if (-not (Test-Path -LiteralPath $exportDirectory -PathType Container)) { continue }
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-        foreach ($zip in Get-ChildItem -LiteralPath $exportDirectory -Filter '*.zip' -File) {
-            $archive = $null
-            try {
-                $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
-                $entries = @($archive.Entries | Where-Object { $_.FullName -match '^(?:[^/]+/)?account/user\.json$' })
-                if ($entries.Count -ne 1) {
-                    $issues.Add('A Discord export did not contain exactly one supported account record.')
-                    continue
-                }
-                $reader = [IO.StreamReader]::new($entries[0].Open())
-                try {
-                    $account = $reader.ReadToEnd() | ConvertFrom-Json
-                } finally {
-                    $reader.Dispose()
-                }
-                $id = [string]$account.id
-                if ($id -cnotmatch '^[0-9]{17,20}$') {
-                    $issues.Add('A Discord export did not contain a valid user ID.')
-                    continue
-                }
-                [void]$discord.Add($id)
-            } catch {
-                $issues.Add('A Discord export could not be read.')
-            } finally {
-                if ($archive) { $archive.Dispose() }
-            }
+$current = [System.Collections.Generic.List[string]]::new()
+$missing = [System.Collections.Generic.List[string]]::new()
+$unverified = [System.Collections.Generic.List[string]]::new()
+foreach ($ign in ($minecraft | Sort-Object)) {
+    if ($Offline) {
+        $unverified.Add($ign)
+        continue
+    }
+    try {
+        $response = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 `
+            -Uri "https://api.minecraftservices.com/minecraft/profile/lookup/name/$ign"
+        if ($response.id -match '^[0-9a-f]{32}$' -and $response.name -ieq $ign) {
+            $current.Add([string]$response.name)
+        } else {
+            $unverified.Add($ign)
+        }
+    } catch {
+        $httpResponse = $_.Exception.Response
+        if ($httpResponse -and [int]$httpResponse.StatusCode -eq 404) {
+            $missing.Add($ign)
+        } else {
+            $unverified.Add($ign)
         }
     }
-} catch {
-    $issues.Add('The Discord exports directory could not be read.')
 }
 
 $now = Get-Date
 $report = @(
-    'Minecraft IGNs'
-    if ($minecraft.Count) {
-        $minecraft | Sort-Object
-    } else {
-        'No Minecraft launch names found in the available logs.'
+    'Current Minecraft Java IGNs'
+    if ($current.Count) { $current.ToArray() } else { 'None verified.' }
+    if ($missing.Count) {
+        ''
+        'Names from logs with no current profile'
+        $missing.ToArray()
     }
-    ''
-    'Discord IDs'
-    if ($discord.Count) {
-        $discord | Sort-Object
-    } else {
-        'Unavailable. No Discord account export found.'
+    if ($unverified.Count) {
+        ''
+        'Names from logs without a completed check'
+        $unverified.ToArray()
+    }
+    if (-not $minecraft.Count) {
+        ''
+        'No Minecraft launch names found in the available logs.'
     }
     if ($issues.Count) {
         ''
