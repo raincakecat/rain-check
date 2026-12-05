@@ -17,7 +17,7 @@ if (-not $DownloadsDirectory) {
     }
 }
 
-$minecraft = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$minecraft = @{}
 $issues = [System.Collections.Generic.List[string]]::new()
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
@@ -54,7 +54,10 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                     while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                         $linesRead++
                         if ($line.Contains('/INFO]: Setting user: ') -and $line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
-                            [void]$minecraft.Add($Matches[1])
+                            $ign = $Matches[1]
+                            if (-not $minecraft.ContainsKey($ign)) {
+                                $minecraft[$ign] = '{0}:{1}' -f $log.FullName, $linesRead
+                            }
                             if ($log.Extension -eq '.gz') { break }
                         }
                     }
@@ -75,7 +78,7 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
 $current = [System.Collections.Generic.List[string]]::new()
 $missing = [System.Collections.Generic.List[string]]::new()
 $unverified = [System.Collections.Generic.List[string]]::new()
-foreach ($ign in ($minecraft | Sort-Object)) {
+foreach ($ign in ($minecraft.Keys | Sort-Object)) {
     if ($Offline) {
         $unverified.Add($ign)
         continue
@@ -115,6 +118,13 @@ $report = @(
     if (-not $minecraft.Count) {
         ''
         'No Minecraft launch names found in the available logs.'
+    }
+    if ($minecraft.Count) {
+        ''
+        'Evidence (one file and line per IGN)'
+        foreach ($ign in ($minecraft.Keys | Sort-Object)) {
+            "$ign`t$($minecraft[$ign])"
+        }
     }
     if ($issues.Count) {
         ''
