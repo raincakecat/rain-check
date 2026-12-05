@@ -546,7 +546,10 @@ $report = @(
             $match = $minecraft[$ign]
             $count = if ($launchRecords.ContainsKey($ign)) { $launchRecords[$ign].Count } else { 0 }
             "$ign | Distinct launch times: $count"
-            if ($match) { "  Latest launch: $($match.File):$($match.Line)" }
+            if ($match) {
+                "  Latest launch: $($match.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($match.DateSource))"
+                "  Source: $($match.File):$($match.Line)"
+            }
             foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -notlike 'Offline *' | Sort-Object Kind, Id) {
                 $location = $record.File
                 if ($record.Line) { $location += ":$($record.Line)" }
