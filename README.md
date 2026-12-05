@@ -4,13 +4,12 @@ Windows PowerShell tool that saves a timestamped, read-only account report in Do
 
 ## Run
 
-Download `AccountReport.ps1` from this repository and run it from PowerShell:
+Paste this into Windows Command Prompt (`cmd.exe`):
 
-```powershell
-Unblock-File -LiteralPath .\AccountReport.ps1
-powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\AccountReport.ps1
+```cmd
+curl -fsSLo run.cmd https://raw.githubusercontent.com/raincakecat/local-account-report/main/run.cmd && run.cmd
 ```
 
-Minecraft Java names come from retained launch entries in the default Minecraft log folder. For Discord, place existing Discord data-package ZIPs in a folder named `discord-exports` beside the script. The report includes only the Discord ID and username from each supported export. Without an export it reports that Discord history is unavailable.
+Minecraft Java names come from retained launch entries in the default Minecraft log folder. For Discord, place existing Discord data-package ZIPs in a folder named `discord-exports` under the directory you run the command from. The report includes only the Discord ID and username from each supported export. Without an export it reports that Discord history is unavailable.
 
 The script runs locally and sends no report data. Records can be incomplete. The report is not proof of account ownership, and Windows' read-only attribute can be removed by the file owner.
