@@ -17,8 +17,8 @@ if (-not $DownloadsDirectory) {
     }
 }
 
-$minecraft = @{}
-$discord = @{}
+$minecraft = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$discord = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 $issues = [System.Collections.Generic.List[string]]::new()
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
@@ -34,7 +34,6 @@ $logDirectories = @(
         }
     }
 )
-$readLogCount = 0
 foreach ($logs in ($logDirectories | Select-Object -Unique)) {
     try {
         if (Test-Path -LiteralPath $logs -PathType Container) {
@@ -56,17 +55,10 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                     while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                         $linesRead++
                         if ($line.Contains('/INFO]: Setting user: ') -and $line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
-                            $ign = $Matches[1]
-                            if (-not $minecraft.ContainsKey($ign)) {
-                                $minecraft[$ign] = [System.Collections.Generic.List[string]]::new()
-                            }
-                            if (-not $minecraft[$ign].Contains($log.Name)) {
-                                $minecraft[$ign].Add($log.Name)
-                            }
+                            [void]$minecraft.Add($Matches[1])
                             if ($log.Extension -eq '.gz') { break }
                         }
                     }
-                    $readLogCount++
                 } catch {
                     $issues.Add('A Minecraft log could not be read.')
                 } finally {
@@ -82,9 +74,10 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
 }
 
 try {
-    if (Test-Path -LiteralPath $DiscordExportDirectory -PathType Container) {
+    foreach ($exportDirectory in (@($DiscordExportDirectory, (Join-Path $DownloadsDirectory 'discord-exports')) | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $exportDirectory -PathType Container)) { continue }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        foreach ($zip in Get-ChildItem -LiteralPath $DiscordExportDirectory -Filter '*.zip' -File) {
+        foreach ($zip in Get-ChildItem -LiteralPath $exportDirectory -Filter '*.zip' -File) {
             $archive = $null
             try {
                 $archive = [IO.Compression.ZipFile]::OpenRead($zip.FullName)
@@ -104,9 +97,7 @@ try {
                     $issues.Add('A Discord export did not contain a valid user ID.')
                     continue
                 }
-                $username = [string]$account.username
-                if ($username -cnotmatch '^[\p{L}\p{N}_.-]{1,32}$') { $username = '(username unavailable)' }
-                $discord[$id] = $username
+                [void]$discord.Add($id)
             } catch {
                 $issues.Add('A Discord export could not be read.')
             } finally {
@@ -120,22 +111,18 @@ try {
 
 $now = Get-Date
 $report = @(
-    'Local account report'
-    $now.ToString('o')
-    'Coverage depends on retained local records. Findings do not verify ownership or establish who used an account.'
-    ''
-    "Minecraft Java (first 2,000 lines of each of $readLogCount client logs)"
+    'Minecraft IGNs'
     if ($minecraft.Count) {
-        foreach ($ign in ($minecraft.Keys | Sort-Object)) { "$ign`t$($minecraft[$ign] -join ', ')" }
+        $minecraft | Sort-Object
     } else {
         'No Minecraft launch names found in the available logs.'
     }
     ''
-    'Discord (supplied data exports)'
+    'Discord IDs'
     if ($discord.Count) {
-        foreach ($id in ($discord.Keys | Sort-Object)) { "$id`t$($discord[$id])" }
+        $discord | Sort-Object
     } else {
-        'Discord history unavailable. No usable account record was found in the configured discord-exports folder.'
+        'Unavailable. No Discord account export found.'
     }
     if ($issues.Count) {
         ''
