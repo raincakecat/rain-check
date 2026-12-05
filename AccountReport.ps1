@@ -42,27 +42,148 @@ if (-not $DownloadsDirectory) {
 }
 
 $minecraft = @{}
-$loggedUuids = @{}
+$identityRecords = @{}
+$launchRecords = @{}
+$offlineLaunches = @{}
 $dateFormats = [string[]]@('yyyy-MM-dd', 'ddMMMyyyy')
 $dateCulture = [Globalization.CultureInfo]::InvariantCulture
 $issues = [System.Collections.Generic.List[string]]::new()
 $systemDrives = @([IO.DriveInfo]::GetDrives())
 $checkedDrives = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$prismRoot = Join-Path $env:APPDATA 'PrismLauncher'
+$prismInstances = Join-Path $prismRoot 'instances'
+$modrinthRoots = @((Join-Path $env:APPDATA 'ModrinthApp'), (Join-Path $env:APPDATA 'com.modrinth.theseus'))
+$instanceRoots = [System.Collections.Generic.List[string]]::new()
+
+function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Line, [string]$Kind) {
+    if (-not $identityRecords.ContainsKey($Name)) { $identityRecords[$Name] = @{} }
+    $key = "$Kind|$Id"
+    if (-not $identityRecords[$Name].ContainsKey($key)) {
+        $identityRecords[$Name][$key] = [pscustomobject]@{ Id = $Id; File = $File; Line = $Line; Kind = $Kind }
+    }
+}
+
+if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+    $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
+    try {
+        if (Test-Path -LiteralPath $prismConfig -PathType Leaf) {
+            $entry = Select-String -LiteralPath $prismConfig -Pattern '^InstanceDir=(.+)$' | Select-Object -First 1
+            if ($entry) {
+                $path = $entry.Matches[0].Groups[1].Value.Trim().Trim('"')
+                if ([IO.Path]::IsPathRooted($path)) { $prismInstances = $path }
+                else { $prismInstances = Join-Path $prismRoot $path }
+            }
+        }
+    } catch { $issues.Add('Prism instance settings could not be read.') }
+
+    if (@($modrinthRoots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'app.db') -PathType Leaf }).Count) {
+        try {
+            if (-not ('RainsAltChecker.ModrinthSettings' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace RainsAltChecker {
+    public static class ModrinthSettings {
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_prepare_v2(IntPtr db, string sql, int size, out IntPtr stmt, IntPtr tail);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_step(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr sqlite3_column_text16(IntPtr stmt, int column);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_finalize(IntPtr stmt);
+        [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int sqlite3_close(IntPtr db);
+
+        public static string[] Paths(string file) {
+            return Read(file, "SELECT custom_dir FROM settings LIMIT 1", 1);
+        }
+
+        public static string[] Profiles(string file) {
+            return Read(file, "SELECT username, uuid FROM minecraft_users LIMIT 512", 2);
+        }
+
+        private static string[] Read(string file, string query, int columns) {
+            IntPtr db = IntPtr.Zero;
+            IntPtr stmt = IntPtr.Zero;
+            try {
+                if (sqlite3_open_v2(Encoding.UTF8.GetBytes(file + "\0"), out db, 1, IntPtr.Zero) != 0 ||
+                    sqlite3_prepare_v2(db, query, -1, out stmt, IntPtr.Zero) != 0)
+                    throw new InvalidOperationException("Unsupported Modrinth database.");
+                var values = new List<string>();
+                int result;
+                while ((result = sqlite3_step(stmt)) == 100) {
+                    for (int i = 0; i < columns; i++)
+                        values.Add(Marshal.PtrToStringUni(sqlite3_column_text16(stmt, i)));
+                }
+                if (result != 101) throw new InvalidOperationException("Could not read Modrinth metadata.");
+                return values.ToArray();
+            } finally {
+                if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
+                if (db != IntPtr.Zero) sqlite3_close(db);
+            }
+        }
+    }
+}
+'@
+            }
+            foreach ($root in $modrinthRoots) {
+                $database = Join-Path $root 'app.db'
+                if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { continue }
+                try {
+                    foreach ($customDir in [RainsAltChecker.ModrinthSettings]::Paths($database)) {
+                        if ($customDir -and [IO.Path]::IsPathRooted($customDir)) {
+                            $instanceRoots.Add((Join-Path $customDir 'profiles'))
+                        }
+                    }
+                } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
+                try {
+                    $profiles = [RainsAltChecker.ModrinthSettings]::Profiles($database)
+                    for ($index = 0; $index -lt $profiles.Length; $index += 2) {
+                        $id = [guid]::Empty
+                        if ($profiles[$index] -cmatch '^[A-Za-z0-9_]{1,16}$' -and [guid]::TryParse($profiles[$index + 1], [ref]$id) -and $id -ne [guid]::Empty) {
+                            $kind = if ($id.ToString('N')[12] -eq '3') { 'Offline Modrinth profile' } else { 'Modrinth profile listed' }
+                            Add-IdentityRecord $profiles[$index] $id.ToString('N') $database 0 $kind
+                        }
+                    }
+                } catch { $issues.Add('Modrinth profile metadata could not be read.') }
+            }
+        } catch { $issues.Add('Windows could not load the read-only Modrinth metadata reader.') }
+    }
+}
+
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
     if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
-        foreach ($root in @(
+        foreach ($profileFile in @('launcher_profiles.json', 'launcher_profiles_microsoft_store.json')) {
+            $path = Join-Path $MinecraftDirectory $profileFile
+            try {
+                if (Test-Path -LiteralPath $path -PathType Leaf) {
+                    $profiles = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).profiles
+                    foreach ($profile in $profiles.PSObject.Properties) {
+                        $gameDir = [string]$profile.Value.gameDir
+                        if ($gameDir -and [IO.Path]::IsPathRooted($gameDir)) { Join-Path $gameDir 'logs' }
+                    }
+                }
+            } catch { $issues.Add('A Minecraft Launcher game directory could not be read.') }
+        }
+        foreach ($root in (@(
             (Join-Path $env:USERPROFILE '.lunarclient\profiles'),
             (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances'),
             (Join-Path $env:APPDATA 'ModrinthApp\profiles'),
             (Join-Path $env:APPDATA 'com.modrinth.theseus\profiles'),
-            (Join-Path $env:APPDATA 'PrismLauncher\instances')
-        )) {
+            $prismInstances
+        ) + $instanceRoots.ToArray() | Sort-Object -Unique)) {
             if (Test-Path -LiteralPath $root -PathType Container) {
                 Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
                     ForEach-Object {
                         Join-Path $_.FullName 'logs'
-                        if ((Split-Path -Leaf $root) -eq 'instances' -and (Split-Path -Leaf (Split-Path $root)) -eq 'PrismLauncher') {
+                        if ($root -ieq $prismInstances) {
                             Join-Path $_.FullName '.minecraft\logs'
                             Join-Path $_.FullName 'minecraft\logs'
                         }
@@ -194,7 +315,7 @@ foreach ($logs in $logDirectories) {
                             $uuid = [guid]::Empty
                             if ($nameArg.Success -and $uuidArg.Success -and [guid]::TryParse($uuidArg.Groups[1].Value, [ref]$uuid)) {
                                 $id = $uuid.ToString('N')
-                                if ($id[12] -eq '4') { $forgeProfiles[$nameArg.Groups[1].Value] = $id }
+                                if ($id[12] -in '3', '4') { $forgeProfiles[$nameArg.Groups[1].Value] = [pscustomobject]@{ Id = $id; Line = $linesRead } }
                             }
                         }
                         if ($line.Contains(']: Setting user: ') -and $line -cmatch '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$') {
@@ -211,12 +332,21 @@ foreach ($logs in $logDirectories) {
                                 }
                             }
                             $seenAt = $launchDate.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
-                            if (-not $minecraft.ContainsKey($ign) -or $seenAt -gt $minecraft[$ign].SeenAt) {
-                                $minecraft[$ign] = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line; SeenAt = $seenAt; DateSource = $dateSource }
+                            $evidence = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line; SeenAt = $seenAt; DateSource = $dateSource }
+                            $forge = $forgeProfiles[$ign]
+                            if ($forge -and $forge.Id[12] -eq '3') {
+                                if (-not $offlineLaunches.ContainsKey($ign) -or $seenAt -gt $offlineLaunches[$ign].SeenAt) { $offlineLaunches[$ign] = $evidence }
+                                Add-IdentityRecord $ign $forge.Id $log.FullName $forge.Line 'Offline Forge launch'
+                                if ($log.Extension -eq '.gz') { break }
+                                continue
                             }
-                            if ($forgeProfiles.ContainsKey($ign)) {
-                                if (-not $loggedUuids.ContainsKey($ign)) { $loggedUuids[$ign] = [System.Collections.Generic.HashSet[string]]::new() }
-                                [void]$loggedUuids[$ign].Add($forgeProfiles[$ign])
+                            if (-not $launchRecords.ContainsKey($ign)) { $launchRecords[$ign] = [System.Collections.Generic.HashSet[long]]::new() }
+                            [void]$launchRecords[$ign].Add($seenAt.Ticks)
+                            if (-not $minecraft.ContainsKey($ign) -or $seenAt -gt $minecraft[$ign].SeenAt) {
+                                $minecraft[$ign] = $evidence
+                            }
+                            if ($forge) {
+                                Add-IdentityRecord $ign $forge.Id $log.FullName $forge.Line 'Forge launch UUID'
                             }
                             if ($log.Extension -eq '.gz') { break }
                         }
@@ -240,11 +370,21 @@ $profileIds = @{}
 $namesByUuid = @{}
 $missing = [System.Collections.Generic.List[string]]::new()
 $unverified = [System.Collections.Generic.List[string]]::new()
+$conflicts = @{}
+$knownIds = @{}
+$candidateNames = @((@($minecraft.Keys) + @($identityRecords.Keys)) | Sort-Object -Unique)
 $nameIndex = 0
 Show-ScanStatus 90 'Checking Minecraft profile registrations' -Stage
-foreach ($ign in ($minecraft.Keys | Sort-Object)) {
+foreach ($ign in $candidateNames) {
     $nameIndex++
-    Show-ScanStatus (90 + [int][Math]::Floor(8 * $nameIndex / $minecraft.Count)) "Checking profile $nameIndex/$($minecraft.Count)"
+    Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking profile $nameIndex/$($candidateNames.Count)"
+    $records = if ($identityRecords.ContainsKey($ign)) { $identityRecords[$ign].Values }
+    $knownIds[$ign] = @($records | Where-Object { $_ -and $_.Kind -notlike 'Offline *' } | ForEach-Object Id | Sort-Object -Unique)
+    if ($knownIds[$ign].Count -gt 1) {
+        $conflicts[$ign] = $knownIds[$ign]
+        continue
+    }
+    if (-not $minecraft.ContainsKey($ign) -and -not $knownIds[$ign].Count) { continue }
     if ($Offline) {
         $unverified.Add($ign)
         continue
@@ -253,6 +393,10 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
         $response = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 `
             -Uri "https://api.minecraftservices.com/minecraft/profile/lookup/name/$ign"
         if ($response.id -match '^[0-9a-f]{32}$' -and $response.name -ieq $ign) {
+            if ($knownIds[$ign].Count -eq 1 -and $knownIds[$ign][0] -ine $response.id) {
+                $conflicts[$ign] = @($knownIds[$ign][0], "$($response.id) (current Minecraft profile)")
+                continue
+            }
             $current.Add([string]$response.name)
             $profileIds[$response.name] = $response.id
             $namesByUuid[$response.id] = $response.name
@@ -270,11 +414,35 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
 }
 
 $renames = @{}
+$reverseLookups = @{}
+Show-ScanStatus 98 'Resolving UUIDs and checking identity evidence' -Stage
 foreach ($oldName in $missing) {
-    if ($loggedUuids.ContainsKey($oldName) -and $loggedUuids[$oldName].Count -eq 1) {
-        $id = @($loggedUuids[$oldName])[0]
+    if ($knownIds[$oldName].Count -eq 1) {
+        $id = $knownIds[$oldName][0]
+        if (-not $namesByUuid.ContainsKey($id) -and -not $reverseLookups.ContainsKey($id)) {
+            $reverseLookups[$id] = $true
+            try {
+                $profile = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 `
+                    -Uri "https://sessionserver.mojang.com/session/minecraft/profile/$id"
+                if ($profile.id -ieq $id -and $profile.name -cmatch '^[A-Za-z0-9_]{1,16}$' -and
+                    -not $conflicts.ContainsKey($profile.name) -and
+                    (-not $knownIds[$profile.name].Count -or $id -in $knownIds[$profile.name]) -and
+                    (-not $profileIds.ContainsKey($profile.name) -or $profileIds[$profile.name] -ieq $id)) {
+                    $namesByUuid[$id] = $profile.name
+                    if (-not $profileIds.ContainsKey($profile.name)) {
+                        $profileIds[$profile.name] = $id
+                        $current.Add([string]$profile.name)
+                        [void]$unverified.Remove([string]$profile.name)
+                    }
+                }
+            } catch {
+                $issues.Add('A historical UUID could not be resolved.')
+            }
+        }
         if ($namesByUuid.ContainsKey($id)) {
             $renames[$oldName] = [pscustomobject]@{ Name = $namesByUuid[$id]; Source = 'UUID match' }
+        } else {
+            $unverified.Add($oldName)
         }
     }
 }
@@ -284,7 +452,7 @@ try {
         $entries = Get-Content -LiteralPath $renamePath -Raw | ConvertFrom-Json
         foreach ($entry in $entries.PSObject.Properties) {
             $target = $current | Where-Object { $_ -ieq [string]$entry.Value } | Select-Object -First 1
-            if ($entry.Name -in $missing -and $target -and -not $loggedUuids.ContainsKey($entry.Name)) {
+            if ($entry.Name -in $missing -and $target -and -not $knownIds[$entry.Name].Count) {
                 $renames[$entry.Name] = [pscustomobject]@{ Name = $target; Source = 'local rename mapping' }
             }
         }
@@ -292,8 +460,9 @@ try {
 } catch {
     $issues.Add('Local rename mappings could not be read.')
 }
-$ignored = $missing.Count - $renames.Count
-$evidenceNames = @((@($current.ToArray()) + @($renames.Keys) + @($unverified.ToArray())) | Sort-Object -Unique)
+$ignored = @($missing | Where-Object { -not $renames.ContainsKey($_) -and $_ -notin $unverified }).Count
+$evidenceNames = @((@($current.ToArray()) + @($renames.Keys) + @($unverified.ToArray()) + @($conflicts.Keys)) |
+    Where-Object { $minecraft.ContainsKey($_) -or $identityRecords.ContainsKey($_) } | Sort-Object -Unique)
 $checked = @($checkedDrives | Sort-Object)
 $unchecked = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
 
@@ -304,13 +473,16 @@ $report = @(
     ''
     'Current Minecraft Java IGNs'
     if ($current.Count) {
-        foreach ($ign in $current) {
+        foreach ($ign in ($current | Sort-Object)) {
             $aliases = @($renames.Keys | Where-Object { $renames[$_].Name -ieq $ign } | Sort-Object)
-            $latest = @((@($ign) + $aliases) | ForEach-Object { $minecraft[$_] } | Sort-Object SeenAt -Descending)[0]
-            "$ign | UUID: $($profileIds[$ign]) | Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))"
+            $latest = (@($ign) + $aliases) | Where-Object { $minecraft.ContainsKey($_) } |
+                ForEach-Object { $minecraft[$_] } | Sort-Object SeenAt -Descending | Select-Object -First 1
+            $lastSeen = if ($latest) { "Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
+            "$ign | UUID: $($profileIds[$ign]) | $lastSeen"
             foreach ($name in $aliases) {
                 $alias = $minecraft[$name]
-                "  Former IGN: $name ($($renames[$name].Source)) | Last seen under this name: $($alias.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($alias.DateSource))"
+                $oldSeen = if ($alias) { "Last seen under this name: $($alias.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($alias.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
+                "  Former IGN: $name ($($renames[$name].Source)) | $oldSeen"
             }
         }
     } else {
@@ -324,27 +496,51 @@ $report = @(
         'Names from logs without a completed check'
         foreach ($ign in $unverified) {
             $hit = $minecraft[$ign]
-            "$ign | Last launch seen: $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($hit.DateSource))"
+            if ($hit) { "$ign | Last launch seen: $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($hit.DateSource))" }
+            else { "$ign | Launcher profile listed. No launch observed." }
         }
     }
-    if (-not $minecraft.Count) {
+    if ($conflicts.Count) {
+        ''
+        'Conflicting UUID evidence (accounts left unmerged)'
+        foreach ($ign in ($conflicts.Keys | Sort-Object)) { "$ign | $($conflicts[$ign] -join ' vs ')" }
+    }
+    $offlineNames = @($identityRecords.Keys | Where-Object { $identityRecords[$_].Values.Kind -like 'Offline *' } | Sort-Object)
+    if ($offlineNames.Count) {
+        ''
+        'Offline profiles and launches'
+        foreach ($ign in $offlineNames) {
+            $hit = $offlineLaunches[$ign]
+            if ($hit) { "$ign | Offline launch at $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) | $($hit.File):$($hit.Line)" }
+            foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -eq 'Offline Modrinth profile') {
+                "$ign | Offline Modrinth profile | $($record.File)"
+            }
+        }
+    }
+    if (-not $minecraft.Count -and -not $identityRecords.Count) {
         ''
         'No Minecraft launch names found in the available logs.'
     }
     if ($evidenceNames.Count) {
         ''
-        'Evidence (one file and line per IGN)'
-        '------------------------------------'
+        'Evidence by IGN'
+        '---------------'
         foreach ($ign in $evidenceNames) {
             $match = $minecraft[$ign]
-            "$ign | line $($match.Line)"
-            "  $($match.File)"
+            $count = if ($launchRecords.ContainsKey($ign)) { $launchRecords[$ign].Count } else { 0 }
+            "$ign | Distinct launch times: $count"
+            if ($match) { "  Latest launch: $($match.File):$($match.Line)" }
+            foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -notlike 'Offline *' | Sort-Object Kind, Id) {
+                $location = $record.File
+                if ($record.Line) { $location += ":$($record.Line)" }
+                "  $($record.Kind) | $($record.Id) | $location"
+            }
         }
         ''
         'Exact log lines'
         '---------------'
         foreach ($ign in $evidenceNames) {
-            "${ign}: $($minecraft[$ign].Text)"
+            if ($minecraft.ContainsKey($ign)) { "${ign}: $($minecraft[$ign].Text)" }
         }
     }
     ''
