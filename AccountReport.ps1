@@ -443,7 +443,7 @@ $conflicts = @{}
 $knownIds = @{}
 $candidateNames = @((@($minecraft.Keys) + @($identityRecords.Keys)) | Sort-Object -Unique)
 $nameIndex = 0
-Show-ScanStatus 90 'Checking Minecraft profile registrations' -Stage
+Show-ScanStatus 90 'Checking Minecraft profiles' -Stage
 foreach ($ign in $candidateNames) {
     $nameIndex++
     Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking profile $nameIndex/$($candidateNames.Count)"
@@ -484,7 +484,7 @@ foreach ($ign in $candidateNames) {
 
 $renames = @{}
 $reverseLookups = @{}
-Show-ScanStatus 98 'Resolving UUIDs and checking identity evidence' -Stage
+Show-ScanStatus 98 'Resolving UUIDs and renames' -Stage
 foreach ($oldName in $missing) {
     if ($knownIds[$oldName].Count -eq 1) {
         $id = $knownIds[$oldName][0]
@@ -648,6 +648,7 @@ try {
     $writer.Dispose()
 }
 (Get-Item -LiteralPath $path).IsReadOnly = $true
+$fingerprint = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
 Show-ScanStatus 100 'Complete' -Stage
 if ($interactive) { Write-Host '' }
 Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
@@ -655,6 +656,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found  /  offli
     else { "$($current.Count) verified  /  $($unverified.Count + $conflicts.Count) need review" }
 Write-Host ('  {0}  /  {1:0.0}s elapsed' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
 Write-Output "Saved read-only report to $path"
+Write-Output "SHA-256: $fingerprint"
 if ($OpenDownloads) {
     try {
         $explorer = Join-Path $env:WINDIR 'explorer.exe'

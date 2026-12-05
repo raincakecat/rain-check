@@ -1,6 +1,8 @@
 # Rains Alt Checker
 
-Reports Minecraft Java names found in retained startup logs. The report is saved as a read-only log named Rains Alt Checker.log in Downloads. Repeat runs use numbered filenames. When the CMD launcher finishes, it opens Downloads in File Explorer and selects the new report.
+Reports Minecraft Java names found in retained startup logs. The report is saved as a read-only log named Rains Alt Checker.log in Downloads. Repeat runs use numbered filenames. When the CMD launcher finishes, it prints the report's SHA-256 fingerprint, then opens Downloads in File Explorer and selects the new report.
+
+Windows read-only protects the original against ordinary writes. An editor may still let you type into its buffer or save a separate copy. A file owner can remove the read-only attribute. To check for later edits, capture the fingerprint during a trusted run and compare it with `certutil -hashfile "C:\path\to\Rains Alt Checker.log" SHA256`. A fingerprint supplied together with an editable report does not establish authenticity by itself.
 
 Paste into Windows Command Prompt:
 
