@@ -32,8 +32,12 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-Write-Host '  Rains Alt Checker' -ForegroundColor Green
-Show-ScanStatus 0 'Checking launcher folders' -Stage
+Write-Host '  +---------------------+' -ForegroundColor DarkCyan
+Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
+Write-Host 'Rains Alt Checker' -ForegroundColor Green -NoNewline
+Write-Host '  |' -ForegroundColor DarkCyan
+Write-Host '  +---------------------+' -ForegroundColor DarkCyan
+Show-ScanStatus 0 'Checking launchers' -Stage
 if (-not $DownloadsDirectory) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
     $DownloadsDirectory = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
@@ -327,12 +331,12 @@ namespace RainsAltChecker {
 '@
     }
     $scanner = [RainsAltChecker.DriveSearch]::new()
-    Show-ScanStatus 2 "Checking $($drives.Count) fixed drives" -Stage
+    Show-ScanStatus 2 "Scanning $($drives.Count) drives" -Stage
     $search = $scanner.Start([string[]]@($drives.Name))
     while (-not $search.IsCompleted) {
         $percent = 2 + [int][Math]::Floor(62 * $scanner.Completed / [Math]::Max(1, $drives.Count))
         $activeDrives = @($scanner.Active.Keys | Sort-Object) -join ' '
-        Show-ScanStatus $percent "Checking $activeDrives | $($scanner.Visited) folders"
+        Show-ScanStatus $percent "Scanning $activeDrives | $($scanner.Visited) folders"
         Start-Sleep -Milliseconds 250
     }
     $null = $search.GetAwaiter().GetResult()
@@ -342,7 +346,7 @@ namespace RainsAltChecker {
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 $folderIndex = 0
-Show-ScanStatus 65 'Checking Minecraft client logs' -Stage
+Show-ScanStatus 65 'Reading game logs' -Stage
 foreach ($logs in $logDirectories) {
     $folderIndex++
     try {
@@ -356,7 +360,7 @@ foreach ($logs in $logDirectories) {
             foreach ($log in $gameLogs) {
                 $logIndex++
                 $fraction = ($folderIndex - 1 + $logIndex / $gameLogs.Count) / $logDirectories.Count
-                Show-ScanStatus (65 + [int][Math]::Floor(24 * $fraction)) "Checking client logs | folder $folderIndex/$($logDirectories.Count)"
+                Show-ScanStatus (65 + [int][Math]::Floor(24 * $fraction)) "Reading logs | $folderIndex/$($logDirectories.Count) folders"
                 $file = $null
                 $stream = $null
                 $reader = $null
@@ -439,10 +443,10 @@ $conflicts = @{}
 $knownIds = @{}
 $candidateNames = @((@($minecraft.Keys) + @($identityRecords.Keys)) | Sort-Object -Unique)
 $nameIndex = 0
-Show-ScanStatus 90 'Checking Minecraft profiles' -Stage
+Show-ScanStatus 90 'Checking IGNs' -Stage
 foreach ($ign in $candidateNames) {
     $nameIndex++
-    Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking profile $nameIndex/$($candidateNames.Count)"
+    Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking IGNs | $nameIndex/$($candidateNames.Count)"
     $records = if ($identityRecords.ContainsKey($ign)) { $identityRecords[$ign].Values }
     $knownIds[$ign] = @($records | Where-Object { $_ -and $_.Kind -notlike 'Offline *' } | ForEach-Object Id | Sort-Object -Unique)
     if ($knownIds[$ign].Count -gt 1) {
@@ -480,7 +484,7 @@ foreach ($ign in $candidateNames) {
 
 $renames = @{}
 $reverseLookups = @{}
-Show-ScanStatus 98 'Resolving UUIDs and renames' -Stage
+Show-ScanStatus 98 'Checking UUIDs' -Stage
 foreach ($oldName in $missing) {
     if ($knownIds[$oldName].Count -eq 1) {
         $id = $knownIds[$oldName][0]
@@ -623,7 +627,7 @@ $report = @(
     }
 )
 
-Show-ScanStatus 99 'Saving the read-only report' -Stage
+Show-ScanStatus 99 'Saving report' -Stage
 [IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
 $index = 1
 while ($true) {
@@ -652,12 +656,12 @@ try {
     $sha256.Dispose()
     $reportBytes.Dispose()
 }
-Show-ScanStatus 100 'Complete' -Stage
+Show-ScanStatus 100 'Done' -Stage
 if ($interactive) { Write-Host '' }
-Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
-$resultSummary = if ($Offline) { "$($candidateNames.Count) names found  /  offline scan" }
-    else { "$($current.Count) verified  /  $($unverified.Count + $conflicts.Count) need review" }
-Write-Host ('  {0}  /  {1:0.0}s elapsed' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
+$resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else { "$($current.Count) verified" }
+$reviewCount = $unverified.Count + $conflicts.Count
+if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
+Write-Host ('  {0}  |  {1:0.0}s' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
 Write-Output "Saved read-only report to $path"
 Write-Output "SHA-256: $fingerprint"
 if ($OpenDownloads) {
