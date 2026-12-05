@@ -32,11 +32,7 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-Write-Host '  RAINS ALT CHECKER' -ForegroundColor Green
-$scope = if ($FullScan) { 'FULL DRIVE SCAN' } else { 'LAUNCHER FOLDERS' }
-$profileMode = if ($Offline) { 'OFFLINE' } else { 'PROFILE VERIFICATION' }
-Write-Host "  MINECRAFT JAVA  /  $scope  /  $profileMode" -ForegroundColor DarkCyan
-Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
+Write-Host '  Rains Alt Checker' -ForegroundColor Green
 Show-ScanStatus 0 'Checking launcher folders' -Stage
 if (-not $DownloadsDirectory) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
