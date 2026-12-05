@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$elapsed = [Diagnostics.Stopwatch]::StartNew()
 $interactive = -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
@@ -18,18 +19,24 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     if (-not $Stage -and ($now - $script:lastStatusAt).TotalMilliseconds -lt 180) { return }
     $script:lastStatusAt = $now
     $filled = [int][Math]::Floor($Percent / 5)
-    $status = '[{0}{1}] {2,3}%  {3}' -f ('#' * $filled), ('.' * (20 - $filled)), $Percent, $Message
+    $status = '  {0,3}%  [{1}{2}]  {3}  {4}' -f $Percent, ('=' * $filled), ('.' * (20 - $filled)), $elapsed.Elapsed.ToString('hh\:mm\:ss'), $Message
+    $color = if ($Percent -eq 100) { 'Green' } else { 'Cyan' }
     if ($interactive) {
         $width = [Math]::Max(24, [Console]::WindowWidth - 1)
         if ($status.Length -gt $width) { $status = $status.Substring(0, $width) }
-        Write-Host ("`r" + $status.PadRight([Math]::Min($width, [Math]::Max($script:lastStatusWidth, $status.Length)))) -NoNewline -ForegroundColor Cyan
+        Write-Host ("`r" + $status.PadRight([Math]::Min($width, [Math]::Max($script:lastStatusWidth, $status.Length)))) -NoNewline -ForegroundColor $color
         $script:lastStatusWidth = $status.Length
     } else {
-        Write-Host $status -ForegroundColor Cyan
+        Write-Host $status -ForegroundColor $color
     }
 }
 
-Write-Host '  RAINS ALT CHECKER  |  MINECRAFT JAVA' -ForegroundColor Green
+Write-Host ''
+Write-Host '  RAINS ALT CHECKER' -ForegroundColor Green
+$scope = if ($FullScan) { 'FULL DRIVE SCAN' } else { 'LAUNCHER FOLDERS' }
+$profileMode = if ($Offline) { 'OFFLINE' } else { 'PROFILE VERIFICATION' }
+Write-Host "  MINECRAFT JAVA  /  $scope  /  $profileMode" -ForegroundColor DarkCyan
+Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
 Show-ScanStatus 0 'Checking launcher folders' -Stage
 if (-not $DownloadsDirectory) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
@@ -217,11 +224,40 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
 namespace RainsAltChecker {
     public sealed class DriveSearch {
+        private const int BasicFileInfo = 1;
+        private const int MatchNames = 0;
+        private const int LargeFetch = 2;
+        private const int NoMoreFiles = 18;
+        private const int FileNotFound = 2;
+        private const int NotSupported = 50;
+        private const int InvalidParameter = 87;
+        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct FindData {
+            public FileAttributes Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
+            public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileEx(string pattern, int info, out FindData data,
+            int search, IntPtr filter, int flags);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FindNextFile(IntPtr handle, out FindData data);
+        [DllImport("kernel32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool FindClose(IntPtr handle);
+
         public readonly ConcurrentBag<string> Logs = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
@@ -229,33 +265,18 @@ namespace RainsAltChecker {
 
         public Task Start(string[] roots) {
             return Task.Factory.StartNew(() => Parallel.ForEach(roots,
-                new ParallelOptions { MaxDegreeOfParallelism = 4 }, ScanDrive));
+                new ParallelOptions { MaxDegreeOfParallelism = Math.Min(6, Math.Max(1, roots.Length)) }, ScanDrive));
         }
 
         private void ScanDrive(string root) {
             Active.TryAdd(root, 0);
             try {
-                var pending = new Stack<DirectoryInfo>();
-                pending.Push(new DirectoryInfo(root));
+                var pending = new Stack<string>();
+                pending.Push(root);
                 while (pending.Count != 0) {
-                    var directory = pending.Pop();
+                    string directory = pending.Pop();
                     Interlocked.Increment(ref Visited);
-                    try {
-                        foreach (var child in directory.EnumerateDirectories()) {
-                            if ((child.Attributes & FileAttributes.ReparsePoint) != 0 ||
-                                IsNamed(child, "Codex") || IsNamed(child, "Codex-Archive")) continue;
-                            if (IsNamed(child, "logs") && IsGameFolder(directory)) {
-                                Logs.Add(child.FullName);
-                                continue;
-                            }
-                            pending.Push(child);
-                        }
-                        if (directory.FullName == root) Checked.Add(root);
-                    } catch (IOException) {
-                        // A directory may disappear or become unavailable while scanning.
-                    } catch (UnauthorizedAccessException) {
-                        // Keep scanning the directories that the current user can read.
-                    }
+                    if (QueueChildren(directory, pending) && directory == root) Checked.Add(root);
                 }
             } finally {
                 byte ignored;
@@ -264,15 +285,46 @@ namespace RainsAltChecker {
             }
         }
 
-        private static bool IsNamed(DirectoryInfo path, string name) {
-            return path.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
+        private bool QueueChildren(string directory, Stack<string> pending) {
+            string prefix = directory.TrimEnd('\\') + "\\";
+            string pattern = prefix + "*";
+            if (pattern.Length >= 248) pattern = @"\\?\" + pattern;
+            FindData data;
+            IntPtr handle = FindFirstFileEx(pattern, BasicFileInfo, out data, MatchNames, IntPtr.Zero, LargeFetch);
+            if (handle == InvalidHandle) {
+                int error = Marshal.GetLastWin32Error();
+                if (error != NotSupported && error != InvalidParameter) return error == FileNotFound || error == NoMoreFiles;
+                handle = FindFirstFileEx(pattern, BasicFileInfo, out data, MatchNames, IntPtr.Zero, 0);
+                if (handle == InvalidHandle) {
+                    error = Marshal.GetLastWin32Error();
+                    return error == FileNotFound || error == NoMoreFiles;
+                }
+            }
+            try {
+                do {
+                    const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint;
+                    string name = data.Name;
+                    if ((data.Attributes & mask) != FileAttributes.Directory || name == "." || name == ".." ||
+                        IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
+                    string child = prefix + name;
+                    if (IsNamed(name, "logs") && IsGameFolder(directory)) Logs.Add(child);
+                    else pending.Push(child);
+                } while (FindNextFile(handle, out data));
+                return Marshal.GetLastWin32Error() == NoMoreFiles;
+            } finally {
+                FindClose(handle);
+            }
         }
 
-        private static bool IsGameFolder(DirectoryInfo path) {
-            return IsNamed(path, ".minecraft") ||
-                File.Exists(Path.Combine(path.FullName, "options.txt")) ||
-                Directory.Exists(Path.Combine(path.FullName, "saves")) ||
-                Directory.Exists(Path.Combine(path.FullName, "resourcepacks"));
+        private static bool IsNamed(string value, string name) {
+            return value.Equals(name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsGameFolder(string path) {
+            return IsNamed(Path.GetFileName(path), ".minecraft") ||
+                File.Exists(Path.Combine(path, "options.txt")) ||
+                Directory.Exists(Path.Combine(path, "saves")) ||
+                Directory.Exists(Path.Combine(path, "resourcepacks"));
         }
     }
 }
@@ -598,6 +650,10 @@ try {
 (Get-Item -LiteralPath $path).IsReadOnly = $true
 Show-ScanStatus 100 'Complete' -Stage
 if ($interactive) { Write-Host '' }
+Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
+$resultSummary = if ($Offline) { "$($candidateNames.Count) names found  /  offline scan" }
+    else { "$($current.Count) verified  /  $($unverified.Count + $conflicts.Count) need review" }
+Write-Host ('  {0}  /  {1:0.0}s elapsed' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
 Write-Output "Saved read-only report to $path"
 if ($OpenDownloads) {
     try {
