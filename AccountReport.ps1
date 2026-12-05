@@ -3,6 +3,7 @@
 param(
     [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
     [switch]$Offline,
+    [switch]$FullScan,
     [string]$DownloadsDirectory
 )
 
@@ -19,16 +20,58 @@ if (-not $DownloadsDirectory) {
 
 $minecraft = @{}
 $issues = [System.Collections.Generic.List[string]]::new()
+$foldersChecked = [System.Collections.Generic.List[string]]::new()
+$drives = @()
+$skippedFolders = 0
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
     if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
         foreach ($root in @(
             (Join-Path $env:USERPROFILE '.lunarclient\profiles'),
-            (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances')
+            (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances'),
+            (Join-Path $env:APPDATA 'ModrinthApp\profiles'),
+            (Join-Path $env:APPDATA 'com.modrinth.theseus\profiles'),
+            (Join-Path $env:APPDATA 'PrismLauncher\instances')
         )) {
             if (Test-Path -LiteralPath $root -PathType Container) {
                 Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-                    ForEach-Object { Join-Path $_.FullName 'logs' }
+                    ForEach-Object {
+                        Join-Path $_.FullName 'logs'
+                        if ((Split-Path -Leaf $root) -eq 'instances' -and (Split-Path -Leaf (Split-Path $root)) -eq 'PrismLauncher') {
+                            Join-Path $_.FullName '.minecraft\logs'
+                            Join-Path $_.FullName 'minecraft\logs'
+                        }
+                    }
+            } else {
+                $foldersChecked.Add("Not found: $root")
+            }
+        }
+    }
+    if ($FullScan) {
+        $drives = @([IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
+        $pending = [System.Collections.Generic.Stack[string]]::new()
+        foreach ($drive in $drives) { $pending.Push($drive.RootDirectory.FullName) }
+        while ($pending.Count) {
+            $directory = $pending.Pop()
+            try {
+                foreach ($child in [IO.DirectoryInfo]::new($directory).EnumerateDirectories()) {
+                    if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        $skippedFolders++
+                        continue
+                    }
+                    if ($child.Name -ieq 'logs' -and (
+                        $child.Parent.Name -ieq '.minecraft' -or
+                        [IO.File]::Exists([IO.Path]::Combine($directory, 'options.txt')) -or
+                        [IO.Directory]::Exists([IO.Path]::Combine($directory, 'saves')) -or
+                        [IO.Directory]::Exists([IO.Path]::Combine($directory, 'resourcepacks'))
+                    )) {
+                        $child.FullName
+                        continue
+                    }
+                    $pending.Push($child.FullName)
+                }
+            } catch {
+                $skippedFolders++
             }
         }
     }
@@ -36,9 +79,10 @@ $logDirectories = @(
 foreach ($logs in ($logDirectories | Select-Object -Unique)) {
     try {
         if (Test-Path -LiteralPath $logs -PathType Container) {
-            $gameLogs = Get-ChildItem -LiteralPath $logs -File | Where-Object {
+            $gameLogs = @(Get-ChildItem -LiteralPath $logs -File | Where-Object {
                 $_.Name -eq 'latest.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$'
-            }
+            })
+            $readCount = 0
             foreach ($log in $gameLogs) {
                 $file = $null
                 $stream = $null
@@ -53,14 +97,15 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                     $linesRead = 0
                     while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                         $linesRead++
-                        if ($line.Contains('/INFO]: Setting user: ') -and $line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
+                        if ($line.Contains(']: Setting user: ') -and $line -cmatch '^\[(?:(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: ([A-Za-z0-9_]{1,16})[ \t]*$') {
                             $ign = $Matches[1]
                             if (-not $minecraft.ContainsKey($ign)) {
-                                $minecraft[$ign] = '{0}:{1}' -f $log.FullName, $linesRead
+                                $minecraft[$ign] = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line }
                             }
                             if ($log.Extension -eq '.gz') { break }
                         }
                     }
+                    $readCount++
                 } catch {
                     $issues.Add('A Minecraft log could not be read.')
                 } finally {
@@ -69,9 +114,12 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                     if ($file) { $file.Dispose() }
                 }
             }
+            $foldersChecked.Add("$logs ($readCount of $($gameLogs.Count) client logs read)")
+        } elseif ($logs -eq (Join-Path $MinecraftDirectory 'logs')) {
+            $foldersChecked.Add("Not found: $logs")
         }
     } catch {
-        $issues.Add('The Minecraft logs directory could not be read.')
+        $foldersChecked.Add("Could not read: $logs")
     }
 }
 
@@ -103,6 +151,7 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
 
 $report = @(
     'Rains Alt Checker'
+    '================='
     "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
     ''
     'Current Minecraft Java IGNs'
@@ -124,10 +173,28 @@ $report = @(
     if ($minecraft.Count) {
         ''
         'Evidence (one file and line per IGN)'
+        '------------------------------------'
         foreach ($ign in ($minecraft.Keys | Sort-Object)) {
-            "$ign`t$($minecraft[$ign])"
+            $match = $minecraft[$ign]
+            "$ign | line $($match.Line)"
+            "  $($match.File)"
+        }
+        ''
+        'Exact log lines'
+        '---------------'
+        foreach ($ign in ($minecraft.Keys | Sort-Object)) {
+            "${ign}: $($minecraft[$ign].Text)"
         }
     }
+    ''
+    'Folders checked'
+    '---------------'
+    if ($FullScan) {
+        "Fixed drives searched: $(($drives.Name) -join ', ')"
+        "Unavailable folders or links skipped during discovery: $skippedFolders"
+    }
+    'Up to 2,000 startup lines per client log.'
+    $foldersChecked.ToArray()
     if ($issues.Count) {
         ''
         'Read issues'
