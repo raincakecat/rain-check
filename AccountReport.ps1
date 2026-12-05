@@ -42,6 +42,9 @@ if (-not $DownloadsDirectory) {
 }
 
 $minecraft = @{}
+$loggedUuids = @{}
+$dateFormats = [string[]]@('yyyy-MM-dd', 'ddMMMyyyy')
+$dateCulture = [Globalization.CultureInfo]::InvariantCulture
 $issues = [System.Collections.Generic.List[string]]::new()
 $systemDrives = @([IO.DriveInfo]::GetDrives())
 $checkedDrives = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -179,12 +182,41 @@ foreach ($logs in $logDirectories) {
                     }
                     $reader = [IO.StreamReader]::new($stream)
                     $linesRead = 0
+                    $forgeProfiles = @{}
+                    $archiveDate = $null
+                    if ($log.Name -match '^\d{4}-\d{2}-\d{2}') { $archiveDate = $Matches[0] }
                     while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                         $linesRead++
-                        if ($line.Contains(']: Setting user: ') -and $line -cmatch '^\[(?:(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: ([A-Za-z0-9_]{1,16})[ \t]*$') {
-                            $ign = $Matches[1]
-                            if (-not $minecraft.ContainsKey($ign)) {
-                                $minecraft[$ign] = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line }
+                        if ($line.Contains('/MODLAUNCHER]: Launching target ') -and $line -cmatch "^\[[^\]]+\] \[main/INFO\] \[cpw\.mods\.modlauncher\.LaunchServiceHandler/MODLAUNCHER\]: Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[") {
+                            # Launch arguments may include credentials. Keep only the validated name and UUID.
+                            $nameArg = [regex]::Match($line, '(?:\[|, )--username, ([A-Za-z0-9_]{1,16})(?:,|\])')
+                            $uuidArg = [regex]::Match($line, '(?:\[|, )--uuid, ([a-fA-F0-9-]{32,36})(?:,|\])')
+                            $uuid = [guid]::Empty
+                            if ($nameArg.Success -and $uuidArg.Success -and [guid]::TryParse($uuidArg.Groups[1].Value, [ref]$uuid)) {
+                                $id = $uuid.ToString('N')
+                                if ($id[12] -eq '4') { $forgeProfiles[$nameArg.Groups[1].Value] = $id }
+                            }
+                        }
+                        if ($line.Contains(']: Setting user: ') -and $line -cmatch '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$') {
+                            $ign = $Matches['ign']
+                            $time = $Matches['time']
+                            $launchDate = [datetime]::MinValue
+                            $dateSource = 'log timestamp'
+                            if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$launchDate)) {
+                                if ($archiveDate -and [datetime]::TryParseExact($archiveDate, 'yyyy-MM-dd', $dateCulture, 'None', [ref]$launchDate)) {
+                                    $dateSource = 'archive date'
+                                } else {
+                                    $launchDate = $log.LastWriteTime.Date
+                                    $dateSource = 'estimated from file date'
+                                }
+                            }
+                            $seenAt = $launchDate.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                            if (-not $minecraft.ContainsKey($ign) -or $seenAt -gt $minecraft[$ign].SeenAt) {
+                                $minecraft[$ign] = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line; SeenAt = $seenAt; DateSource = $dateSource }
+                            }
+                            if ($forgeProfiles.ContainsKey($ign)) {
+                                if (-not $loggedUuids.ContainsKey($ign)) { $loggedUuids[$ign] = [System.Collections.Generic.HashSet[string]]::new() }
+                                [void]$loggedUuids[$ign].Add($forgeProfiles[$ign])
                             }
                             if ($log.Extension -eq '.gz') { break }
                         }
@@ -204,6 +236,8 @@ foreach ($logs in $logDirectories) {
 }
 
 $current = [System.Collections.Generic.List[string]]::new()
+$profileIds = @{}
+$namesByUuid = @{}
 $missing = [System.Collections.Generic.List[string]]::new()
 $unverified = [System.Collections.Generic.List[string]]::new()
 $nameIndex = 0
@@ -220,6 +254,8 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
             -Uri "https://api.minecraftservices.com/minecraft/profile/lookup/name/$ign"
         if ($response.id -match '^[0-9a-f]{32}$' -and $response.name -ieq $ign) {
             $current.Add([string]$response.name)
+            $profileIds[$response.name] = $response.id
+            $namesByUuid[$response.id] = $response.name
         } else {
             $unverified.Add($ign)
         }
@@ -234,13 +270,23 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
 }
 
 $renames = @{}
+foreach ($oldName in $missing) {
+    if ($loggedUuids.ContainsKey($oldName) -and $loggedUuids[$oldName].Count -eq 1) {
+        $id = @($loggedUuids[$oldName])[0]
+        if ($namesByUuid.ContainsKey($id)) {
+            $renames[$oldName] = [pscustomobject]@{ Name = $namesByUuid[$id]; Source = 'UUID match' }
+        }
+    }
+}
 $renamePath = Join-Path $env:LOCALAPPDATA 'Rains Alt Checker\renames.json'
 try {
     if (Test-Path -LiteralPath $renamePath -PathType Leaf) {
         $entries = Get-Content -LiteralPath $renamePath -Raw | ConvertFrom-Json
         foreach ($entry in $entries.PSObject.Properties) {
             $target = $current | Where-Object { $_ -ieq [string]$entry.Value } | Select-Object -First 1
-            if ($entry.Name -in $missing -and $target) { $renames[$entry.Name] = $target }
+            if ($entry.Name -in $missing -and $target -and -not $loggedUuids.ContainsKey($entry.Name)) {
+                $renames[$entry.Name] = [pscustomobject]@{ Name = $target; Source = 'local rename mapping' }
+            }
         }
     }
 } catch {
@@ -257,11 +303,18 @@ $report = @(
     "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
     ''
     'Current Minecraft Java IGNs'
-    if ($current.Count) { $current.ToArray() } else { 'None verified.' }
-    if ($renames.Count) {
-        ''
-        'Historical names confirmed by local rename mappings'
-        foreach ($name in ($renames.Keys | Sort-Object)) { "$name -> $($renames[$name])" }
+    if ($current.Count) {
+        foreach ($ign in $current) {
+            $aliases = @($renames.Keys | Where-Object { $renames[$_].Name -ieq $ign } | Sort-Object)
+            $latest = @((@($ign) + $aliases) | ForEach-Object { $minecraft[$_] } | Sort-Object SeenAt -Descending)[0]
+            "$ign | UUID: $($profileIds[$ign]) | Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))"
+            foreach ($name in $aliases) {
+                $alias = $minecraft[$name]
+                "  Former IGN: $name ($($renames[$name].Source)) | Last seen under this name: $($alias.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($alias.DateSource))"
+            }
+        }
+    } else {
+        'None verified.'
     }
     if ($ignored) {
         "Excluded $ignored log names that have no current Minecraft profile or confirmed rename."
@@ -269,7 +322,10 @@ $report = @(
     if ($unverified.Count) {
         ''
         'Names from logs without a completed check'
-        $unverified.ToArray()
+        foreach ($ign in $unverified) {
+            $hit = $minecraft[$ign]
+            "$ign | Last launch seen: $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($hit.DateSource))"
+        }
     }
     if (-not $minecraft.Count) {
         ''
