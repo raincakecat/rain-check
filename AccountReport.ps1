@@ -63,6 +63,15 @@ function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Lin
     }
 }
 
+function Resolve-ConfiguredDirectory([string]$Path) {
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return }
+    $absolute = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($absolute)
+    if ($systemDrives | Where-Object { $_.Name -eq $root -and $_.DriveType -in 'Fixed', 'Removable' -and $_.IsReady }) {
+        $absolute
+    }
+}
+
 if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
     $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
     try {
@@ -70,8 +79,10 @@ if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
             $entry = Select-String -LiteralPath $prismConfig -Pattern '^InstanceDir=(.+)$' | Select-Object -First 1
             if ($entry) {
                 $path = $entry.Matches[0].Groups[1].Value.Trim().Trim('"')
-                if ([IO.Path]::IsPathRooted($path)) { $prismInstances = $path }
-                else { $prismInstances = Join-Path $prismRoot $path }
+                if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $prismRoot $path }
+                $configured = Resolve-ConfiguredDirectory $path
+                if ($configured) { $prismInstances = $configured }
+                else { $issues.Add('The configured Prism instance directory was not on an available local drive.') }
             }
         }
     } catch { $issues.Add('Prism instance settings could not be read.') }
@@ -137,8 +148,10 @@ namespace RainsAltChecker {
                 if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { continue }
                 try {
                     foreach ($customDir in [RainsAltChecker.ModrinthSettings]::Paths($database)) {
-                        if ($customDir -and [IO.Path]::IsPathRooted($customDir)) {
-                            $instanceRoots.Add((Join-Path $customDir 'profiles'))
+                        if ($customDir) {
+                            $configured = Resolve-ConfiguredDirectory $customDir
+                            if ($configured) { $instanceRoots.Add((Join-Path $configured 'profiles')) }
+                            else { $issues.Add('A configured Modrinth directory was not on an available local drive.') }
                         }
                     }
                 } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
@@ -167,7 +180,11 @@ $logDirectories = @(
                     $profiles = (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json).profiles
                     foreach ($profile in $profiles.PSObject.Properties) {
                         $gameDir = [string]$profile.Value.gameDir
-                        if ($gameDir -and [IO.Path]::IsPathRooted($gameDir)) { Join-Path $gameDir 'logs' }
+                        if ($gameDir) {
+                            $configured = Resolve-ConfiguredDirectory $gameDir
+                            if ($configured) { Join-Path $configured 'logs' }
+                            else { $issues.Add('A configured Minecraft Launcher game directory was not on an available local drive.') }
+                        }
                     }
                 }
             } catch { $issues.Add('A Minecraft Launcher game directory could not be read.') }
