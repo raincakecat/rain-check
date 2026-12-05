@@ -648,7 +648,14 @@ try {
     $writer.Dispose()
 }
 (Get-Item -LiteralPath $path).IsReadOnly = $true
-$fingerprint = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+$reportBytes = [IO.File]::OpenRead($path)
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($reportBytes)).Replace('-', '')
+} finally {
+    $sha256.Dispose()
+    $reportBytes.Dispose()
+}
 Show-ScanStatus 100 'Complete' -Stage
 if ($interactive) { Write-Host '' }
 Write-Host '  ------------------------------------------------' -ForegroundColor DarkCyan
