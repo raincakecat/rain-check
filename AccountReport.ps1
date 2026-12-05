@@ -103,6 +103,7 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
 
 $report = @(
     'Rains Alt Checker'
+    "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
     ''
     'Current Minecraft Java IGNs'
     if ($current.Count) { $current.ToArray() } else { 'None verified.' }
