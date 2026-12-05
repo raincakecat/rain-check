@@ -1,11 +1,11 @@
-# Minecraft Account Report
+# Rains Alt Checker
 
-Reports Minecraft Java names found in retained startup logs. The report is saved as a read-only log in Downloads.
+Reports Minecraft Java names found in retained startup logs. The report is saved as a read-only log named Rains Alt Checker.log in Downloads. Repeat runs use numbered filenames.
 
 Paste into Windows Command Prompt:
 
 ```cmd
-curl -fsSLo "%TEMP%\account-report-run.cmd" https://raw.githubusercontent.com/raincakecat/local-account-report/main/run.cmd && call "%TEMP%\account-report-run.cmd"
+curl -fsSLo "%TEMP%\rains-alt-checker.cmd" https://raw.githubusercontent.com/raincakecat/rains-alt-checker/main/run.cmd && call "%TEMP%\rains-alt-checker.cmd"
 ```
 
 The scan checks the default Minecraft Java log folder, Lunar Client profiles, and standard CurseForge instances. It sends only the discovered names to Minecraft Services to check current registrations. The report lists current names, names with no current profile, and names whose lookup could not be completed. The Evidence section gives one source file and line per name. For .gz files, the line number is in the decompressed log.

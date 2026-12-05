@@ -101,8 +101,9 @@ foreach ($ign in ($minecraft.Keys | Sort-Object)) {
     }
 }
 
-$now = Get-Date
 $report = @(
+    'Rains Alt Checker'
+    ''
     'Current Minecraft Java IGNs'
     if ($current.Count) { $current.ToArray() } else { 'None verified.' }
     if ($missing.Count) {
@@ -134,8 +135,23 @@ $report = @(
 )
 
 [IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
-$suffix = [Guid]::NewGuid().ToString('N').Substring(0, 8)
-$path = Join-Path $DownloadsDirectory "Account-Report-$($now.ToString('yyyyMMdd-HHmmss'))-$suffix.log"
-[IO.File]::WriteAllLines($path, [string[]]$report, [Text.UTF8Encoding]::new($false))
+$index = 1
+while ($true) {
+    $name = if ($index -eq 1) { 'Rains Alt Checker.log' } else { "Rains Alt Checker ($index).log" }
+    $path = Join-Path $DownloadsDirectory $name
+    try {
+        $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+        break
+    } catch [IO.IOException] {
+        if (-not [IO.File]::Exists($path)) { throw }
+        $index++
+    }
+}
+$writer = [IO.StreamWriter]::new($output, [Text.UTF8Encoding]::new($false))
+try {
+    foreach ($line in $report) { $writer.WriteLine($line) }
+} finally {
+    $writer.Dispose()
+}
 (Get-Item -LiteralPath $path).IsReadOnly = $true
 Write-Output "Saved read-only report to $path"
