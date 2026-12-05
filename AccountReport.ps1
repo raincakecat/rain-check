@@ -53,7 +53,7 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                     }
                     $reader = [IO.StreamReader]::new($stream)
                     while ($null -ne ($line = $reader.ReadLine())) {
-                        if ($line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
+                        if ($line.Contains('/INFO]: Setting user: ') -and $line -cmatch '^\[(?:\d{4}-\d{2}-\d{2} )?\d{2}:\d{2}:\d{2}\] \[(?:main|Render thread|Client thread)/INFO\]: Setting user: ([A-Za-z0-9_]{1,16})\s*$') {
                             $ign = $Matches[1]
                             if (-not $minecraft.ContainsKey($ign)) {
                                 $minecraft[$ign] = [System.Collections.Generic.List[string]]::new()
@@ -61,6 +61,7 @@ foreach ($logs in ($logDirectories | Select-Object -Unique)) {
                             if (-not $minecraft[$ign].Contains($log.Name)) {
                                 $minecraft[$ign].Add($log.Name)
                             }
+                            if ($log.Extension -eq '.gz') { break }
                         }
                     }
                     $readLogCount++
