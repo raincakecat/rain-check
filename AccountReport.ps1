@@ -334,6 +334,38 @@ $logDirectories = @(
 $configuredLogDirectories = @($logDirectories)
 $driveMacroPaths = @()
 $driveMacroLimit = $false
+$driveClientPaths = @()
+$driveClientLimit = $false
+$standaloneNames = '^(?:prestige(?:[ ._-]*(?:client|launcher|injector))?|doomsday(?:[ ._-]*(?:client|launcher))?|vape(?:[ ._-]*(?:v4|lite|client))?)(?:[ ._-]*v?\d[0-9a-z._-]*)?(?:[ ._-]+(?:setup|installer|windows|win64|x64)){0,3}(?: \(\d+\))?$'
+$knownArchiveNames = '^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday)(?:[-_. ][A-Za-z0-9][A-Za-z0-9_. +()\-]*)?\.(?:jar|zip)(?:\.disabled)?$'
+$shippedSignatures = @{
+    # Original release byte sizes and hashes. Sources are recorded in README.md.
+    '57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a' = @{ Name = 'Lambda 0.1.0+1.21.11'; Kind = 'Jar'; Bytes = 19789984 }
+    '660c2679a30be51a7e4cbf38b73e563de9d08997c92f8f6dc0c180bb17d8cb81' = @{ Name = 'Lambda 0.0.2+1.21.5'; Kind = 'Jar'; Bytes = 19072154 }
+    '035e71c95a755ef7aa1abe0815d652c8f99bcaa5fb421a7fd940d33e3ba070a5' = @{ Name = 'Lambda 0.0.1+1.21.5'; Kind = 'Jar'; Bytes = 18841405 }
+    'B1CEAE66059E7648C82A1D1B7151BB47C8BECF2183CC4480A4B56F3F38FCA0C7' = @{ Name = 'MaceCore 8.8.0 for 26.2'; Kind = 'Jar'; Bytes = 3327027 }
+    '2FA9B9D26594F942D4CCFF3AFE2D873E95F886F00F5209F6AE2ED6FB6FFB70A7' = @{ Name = 'MaceCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 6623353 }
+    'EC6D281DA8D2865B6AFE40833CF55EF015C08F86F87A3BE75AC42C59229C11BF' = @{ Name = 'MaceCore 20.1 for 1.21.11'; Kind = 'Jar'; Bytes = 6638058 }
+    '3A41CCA348303C664306EB0E3E22679CF6E5B3A890DAF3DC3EF3ABA38AD433FD' = @{ Name = 'SpearCore 20.1 for 1.21.11'; Kind = 'Jar'; Bytes = 4762405 }
+    'A2F1D09CBA97C6D63861B31104489E2568FB90E8B16C9C3D0BE2ECE6637232D5' = @{ Name = 'SpearCore 8.8.0 for 26.2'; Kind = 'Jar'; Bytes = 4762761 }
+    '98474CBBC9E096D0A8ABC043CF83CAD466D69C260027F71A12A9C1BA2B85D47C' = @{ Name = 'SpearCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 4762420 }
+    '6031EDEE5C02B365C30E873F96151DB85FDFAA7EBED2040E73F3A24C0524C1C1' = @{ Name = 'CartCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 4513716 }
+    '7457645E46C4BBE9C7159D8CD1CA37239A1B567B858FA56FECA42E7A8AAC9F57' = @{ Name = 'CartCore 20.1 for 1.21.11'; Kind = 'Jar'; Bytes = 4519866 }
+    'C10C2D96CBD3D71E40FC86A49B51DC7677348FE6CE70BC60EE0388969A75D734' = @{ Name = 'CartCore 8.8.0 for 26.2'; Kind = 'Jar'; Bytes = 4462550 }
+    '171DFA48494178F469DDE5E9E8295777889B34DC0A383CA797F0EF0927B3EC16' = @{ Name = 'Trident TotemCore 8.0.0 for 26.2'; Kind = 'Jar'; Bytes = 2647999 }
+    'C36786CDBB18DC48EB3A9F12B90C1FE0D64795BEB1D80227F2CBA28725321F36' = @{ Name = 'Trident TotemCore 20.1 for 1.21.11'; Kind = 'Jar'; Bytes = 3611427 }
+    'E688D979148223F20D9ED6AEF30BEA01CCF88FC67D8D011B8ADBF9C76D16217E' = @{ Name = 'Trident TotemCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 2647144 }
+    '0297088532165103C2E81B265DD3978C33E9CA98C29F34F317B2B51F57FC7AD7' = @{ Name = 'BridgeCore 20.1 for 1.21.11'; Kind = 'Jar'; Bytes = 1286379 }
+    '94D8ED4DF17ACFB3E646D005D2416B7FAB94ADFBD0205A0B06A8E96A8A83B7B0' = @{ Name = 'BridgeCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 1286598 }
+    'BAD97EF4A5DEFC3A3BA9716451DAB2D12CB7A3C2D017FC4C26001ACDC64B4C66' = @{ Name = 'BridgeCore 8.6.0 for 26.2'; Kind = 'Jar'; Bytes = 1295756 }
+    '853295426e65d54c967a383520b3fb360310121ec44f7d6a9360866601677bda' = @{ Name = 'ClickCrystals 1.4.3 for 26.2 (Modrinth)'; Kind = 'Jar'; Bytes = 2648256 }
+    '7316df77601b9860c39e8f35b76e70344105423672a94cf8aae295448bcf3071' = @{ Name = 'ClickCrystals 1.4.3 for 26.2'; Kind = 'Jar'; Bytes = 2648152 }
+    '67ac9b05d88f095b0baf77b1a7d8037ac1907e05e6f5cc2f8601938d4187d8f1' = @{ Name = 'ClickCrystals 1.4.2 for 26.2 (Modrinth)'; Kind = 'Jar'; Bytes = 2646249 }
+    '35563cb415b7520c46308fb968a8e062d4a8bf3ad4699ecf78d127e0a38c8a6e' = @{ Name = 'ClickCrystals 1.4.2 for 26.2'; Kind = 'Jar'; Bytes = 2646151 }
+    'd7508c0022d959e4566d2cc1742cc0b7752b6fd1e692ecab7cef7ac6b9d8eec3' = @{ Name = 'Prestige Launcher'; Kind = 'Standalone'; Bytes = 237848 }
+    '1c367093f29078e62286f10fe9514479bdcc1594b95d35458c4d9a14faffcb3c' = @{ Name = 'Prestige Injector'; Kind = 'Jar'; Bytes = 11567 }
+    '4cfe6e550f42de91e389eb36bb8f78aba4351f4b6570343fb292f466880539af' = @{ Name = 'Prestige psloader'; Kind = 'Standalone'; Bytes = 13312 }
+}
 $driveReadFailures = @{}
 function Get-DriveReadLimits {
     foreach ($drive in ($driveReadFailures.Keys | Sort-Object)) {
@@ -351,6 +383,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Text.RegularExpressions;
 
 namespace RainsAltChecker {
     public sealed class DriveSearch {
@@ -384,11 +417,31 @@ namespace RainsAltChecker {
 
         public readonly ConcurrentBag<string> Logs = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> AutoHotkey = new ConcurrentBag<string>();
+        public readonly ConcurrentBag<string> ClientFiles = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, int> ReadFailures = new ConcurrentDictionary<string, int>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
-        public int Completed, Visited, MacroFilesFound;
+        public int Completed, Visited, MacroFilesFound, ClientFilesFound;
         public bool IncludeModFolders;
+        public HashSet<long> ClientSizes;
+        public Regex ClientExecutableNames, ClientArchiveNames;
+
+        public void SetClientFilters(long[] sizes, string executables, string archives) {
+            ClientSizes = new HashSet<long>(sizes);
+            var options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            ClientExecutableNames = new Regex(executables, options);
+            ClientArchiveNames = new Regex(archives, options);
+        }
+
+        private bool IsClientCandidate(FindData file) {
+            long size = ((long)file.SizeHigh << 32) | file.SizeLow;
+            if (ClientSizes.Contains(size)) return true;
+            string extension = Path.GetExtension(file.Name);
+            if (IsNamed(extension, ".jar") || IsNamed(extension, ".zip") || IsNamed(extension, ".disabled"))
+                return ClientArchiveNames.IsMatch(file.Name);
+            return (IsNamed(extension, ".exe") || IsNamed(extension, ".dll") || IsNamed(extension, ".msi")) &&
+                ClientExecutableNames.IsMatch(Path.GetFileNameWithoutExtension(file.Name));
+        }
 
         public Task Start(string[] roots) {
             return Task.Factory.StartNew(() => Parallel.ForEach(roots,
@@ -434,9 +487,12 @@ namespace RainsAltChecker {
                 do {
                     string name = data.Name;
                     if ((data.Attributes & FileAttributes.Directory) == 0) {
-                        if (IncludeModFolders && (data.Attributes & FileAttributes.ReparsePoint) == 0 &&
-                            (name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase)) &&
-                            Interlocked.Increment(ref MacroFilesFound) <= 4096) AutoHotkey.Add(prefix + name);
+                        if (IncludeModFolders && (data.Attributes & FileAttributes.ReparsePoint) == 0) {
+                            if ((name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase)) &&
+                                Interlocked.Increment(ref MacroFilesFound) <= 4096) AutoHotkey.Add(prefix + name);
+                            if (ClientSizes != null && IsClientCandidate(data) && Interlocked.Increment(ref ClientFilesFound) <= 4096)
+                                ClientFiles.Add(prefix + name);
+                        }
                         continue;
                     }
                     if (name == "." || name == ".." || IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
@@ -471,6 +527,7 @@ namespace RainsAltChecker {
     }
     $scanner = [RainsAltChecker.DriveSearch]::new()
     $scanner.IncludeModFolders = [bool]$CheatScan
+    if ($CheatScan) { $scanner.SetClientFilters([long[]]@($shippedSignatures.Values.Bytes), $standaloneNames, $knownArchiveNames) }
     Show-ScanStatus 2 "Scanning $($drives.Count) drives" -Stage
     $search = $scanner.Start([string[]]@($drives.Name))
     while (-not $search.IsCompleted) {
@@ -485,6 +542,8 @@ namespace RainsAltChecker {
     $logDirectories += @($scanner.Logs)
     $driveMacroPaths = @($scanner.AutoHotkey)
     $driveMacroLimit = $scanner.MacroFilesFound -gt 4096
+    $driveClientPaths = @($scanner.ClientFiles)
+    $driveClientLimit = $scanner.ClientFilesFound -gt 4096
 }
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
@@ -1586,20 +1645,22 @@ namespace RainsAltChecker {
         @{ Name = 'FDPClient'; Id = 'fdpclient'; Package = '' }
         @{ Name = 'SpearCore'; Id = 'spearcore'; Entry = 'thetruetrident.spearcore.SpearcoreClient'; Package = 'thetruetrident/spearcore/' }
         @{ Name = 'MaceCore'; Id = 'mace-utils'; Entry = 'thetruetrident.macecore.MacecoreClient'; Package = 'thetruetrident/macecore/' }
+        @{ Name = 'ClickCrystals'; Id = 'clickcrystals'; Entry = 'io.github.itzispyder.clickcrystals.client.ClickCrystalsClient'; Package = 'io/github/itzispyder/clickcrystals/' }
+        @{ Name = 'RavenBS Fabric'; Id = 'ravenbs-fabric'; Entry = 'xyz.ravenbs.client.RavenBSFabricClient'; Package = 'xyz/ravenbs/' }
+        @{ Name = 'Trident CrystalCore'; Id = 'crystalcore'; Entry = 'thetruetrident.crystalcore.coreMainClient'; Package = 'thetruetrident/crystalcore/' }
+        @{ Name = 'Trident CartCore'; Id = 'cartcore'; Entry = 'thetruetrident.cartcore.CartcoreClient'; Package = 'thetruetrident/cartcore/' }
+        @{ Name = 'Trident BridgeCore'; Id = 'bridgecore'; Entry = 'thetruetrident.bridgecore.BridgecoreClient'; Package = 'thetruetrident/bridgecore/' }
+        @{ Name = 'Trident TotemCore'; Id = ''; Entry = 'thetruetrident.totemcore.coreMainClient'; Package = 'thetruetrident/totemcore/' }
     )
     $prefixes = [string[]]@($catalog | ForEach-Object Package)
-    # Byte lengths and SHA-256 digests published with the official Lambda GitHub release assets.
-    $signatures = @{
-        '57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a' = @{ Name = 'Lambda 0.1.0+1.21.11'; Kind = 'Jar'; Bytes = 19789984 }
-        '660c2679a30be51a7e4cbf38b73e563de9d08997c92f8f6dc0c180bb17d8cb81' = @{ Name = 'Lambda 0.0.2+1.21.5'; Kind = 'Jar'; Bytes = 19072154 }
-        '035e71c95a755ef7aa1abe0815d652c8f99bcaa5fb421a7fd940d33e3ba070a5' = @{ Name = 'Lambda 0.0.1+1.21.5'; Kind = 'Jar'; Bytes = 18841405 }
-    }
+    $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
     $hasStandalone = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count -gt 0
-    $jarSignatures = @($signatures.Values | Where-Object Kind -eq 'Jar')
-    $jarSizes = @($jarSignatures | Where-Object Bytes | ForEach-Object Bytes)
-    $hasUnsizedJarHash = @($jarSignatures | Where-Object { -not $_.Bytes }).Count -gt 0
+    $signatureSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($signatures.Values | Where-Object Bytes | ForEach-Object Bytes))
+    $hasUnsizedJarHash = @($signatures.Values | Where-Object { $_.Kind -eq 'Jar' -and -not $_.Bytes }).Count -gt 0
+    $hasUnsizedStandalone = @($signatures.Values | Where-Object { $_.Kind -eq 'Standalone' -and -not $_.Bytes }).Count -gt 0
+    if ($driveClientLimit) { $issues.Add('Known-client drive discovery reached the 4,096-file limit.') }
     $files = @{}
     $found = [Collections.Generic.List[string]]::new()
     $identifiers = [Collections.Generic.List[string]]::new()
@@ -1678,7 +1739,6 @@ namespace RainsAltChecker {
     $archiveFingerprints = @{}
     $changedSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
-    $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $standaloneRuleset = @()
     if (-not $StandaloneRules) { $StandaloneRules = Get-CheckerConfigPath 'standalone.csv' 'Rains Cheat Finder' }
     try {
@@ -1692,6 +1752,7 @@ namespace RainsAltChecker {
         }
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
     $catalogRows = [string[]]@(
+        @('Filename',$standaloneNames,$knownArchiveNames) -join '|'
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
@@ -1845,12 +1906,13 @@ namespace RainsAltChecker {
                             } catch { $issues.Add("File header could not be read: $($child.FullName)") }
                             if (-not $disguised) { continue }
                         }
-                        if ($NameOnly -and $child.BaseName -notmatch $standaloneNames) { continue }
+                        $inspectKnownArchive = $child.Name -match $knownArchiveNames
+                        if ($NameOnly -and -not $inspectKnownArchive -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
                         if ($files.ContainsKey($child.FullName)) {
-                            $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect
+                            $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect -or $inspectKnownArchive
                             if ($ModRoot) { $files[$child.FullName].ModRoot = $ModRoot }
                         } else {
-                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = $Inspect; ModRoot = $ModRoot; UnexpectedExtension = $disguised }
+                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = ($Inspect -or $inspectKnownArchive); ModRoot = $ModRoot; UnexpectedExtension = $disguised }
                         }
                         if ($disguised) { $files[$child.FullName].UnexpectedExtension = $true }
                     }
@@ -2017,10 +2079,19 @@ namespace RainsAltChecker {
         Add-ScanFiles $root @('.jar', '.zip') $false $true
         Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip') $true $true $false $root
         Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip') $true $true
-        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not ($hasStandalone -or $standaloneRuleset.Count))
+        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
-        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not ($hasStandalone -or $standaloneRuleset.Count))
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
+    }
+    foreach ($path in $driveClientPaths) {
+        if ($files.ContainsKey($path)) { continue }
+        try {
+            $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+            if (-not $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $files[$path] = [pscustomobject]@{ File = $file; Inspect = ($file.Name -match $knownArchiveNames); ModRoot = ''; UnexpectedExtension = $false }
+            }
+        } catch { $issues.Add("Known-client candidate could not be read: $path") }
     }
     foreach ($path in $javaArchivePaths.Keys) {
         $reference = $javaArchivePaths[$path]
@@ -2146,7 +2217,15 @@ namespace RainsAltChecker {
                 $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @() }
                 $inventory.Add($inventoryItem)
             }
-            if ($file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
+            if ($file.Extension -in '.exe','.dll','.msi','.jar','.zip' -and $file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
+            if ($file.Extension -in '.exe','.dll' -and $file.BaseName -match '^prestige' -and $file.BaseName -match $standaloneNames) {
+                try {
+                    $signer = Get-AuthenticodeSignature -LiteralPath $path
+                    if ($signer.Status -eq 'Valid' -and $signer.SignerCertificate.Thumbprint -eq '32318E2970BE53AA2A5B86609A680A6C6AD6A39D') {
+                        $review.Add("Standalone publisher and product match | Prestige verified signer certificate | $path")
+                    }
+                } catch { $issues.Add("Prestige signer could not be checked: $path") }
+            }
             if ($standaloneRuleset.Count -and $file.Extension -in '.exe','.dll') {
                 try {
                     $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
@@ -2170,7 +2249,8 @@ namespace RainsAltChecker {
                     }
                 } catch { $issues.Add("Standalone file metadata unavailable: $path") }
             }
-            if (-not $candidate.Inspect -and -not $hasStandalone) { continue }
+            $hashCandidate = $signatureSizes.Contains($file.Length) -or $hasUnsizedStandalone -or ($candidate.Inspect -and $hasUnsizedJarHash)
+            if (-not $candidate.Inspect -and -not $hashCandidate) { continue }
             $stream = $null
             $archive = $null
             try {
@@ -2178,10 +2258,10 @@ namespace RainsAltChecker {
                 $knownLibrary = $false
                 $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
                 $checkPublisher = $candidate.Inspect -and $publisherSizes.Contains($stream.Length)
-                if ($libraryHash -or $checkPublisher -or $hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
+                if ($libraryHash -or $checkPublisher -or $hashCandidate) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
                     $knownLibrary = $libraryHash -and $id -ceq $libraryHash
-                    if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
+                    if ($signatures.ContainsKey($id)) {
                         $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
                         if (-not $candidate.Inspect) { continue }
                     }
