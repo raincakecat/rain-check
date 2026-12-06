@@ -422,6 +422,22 @@ namespace RainsAltChecker {
             }
             return found;
         }
+
+        public static int FindModuleFamilies(ZipArchive archive) {
+            int found = 0;
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if (!path.EndsWith(".class", StringComparison.Ordinal)) continue;
+                string name = path.Substring(path.LastIndexOf('/') + 1).ToLowerInvariant();
+                if (name.StartsWith("module", StringComparison.Ordinal)) name = name.Substring(6);
+                if (name == "killaura.class" || name == "triggerbot.class" || name == "aimassist.class" || name == "velocitycontrol.class") found |= 1;
+                if (name == "cheststealer.class" || name == "inventorycleaner.class" || name == "autoarmor.class" || name == "autototem.class") found |= 2;
+                if (name == "nofall.class" || name == "noslow.class" || name == "scaffold.class") found |= 4;
+                if (name == "entityesp.class" || name == "playeresp.class" || name == "storageesp.class") found |= 8;
+                if (found == 15) break;
+            }
+            return found;
+        }
     }
 }
 '@
@@ -468,8 +484,9 @@ namespace RainsAltChecker {
     $identifiers = [Collections.Generic.List[string]]::new()
     $review = [Collections.Generic.List[string]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
+    $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
-    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect) {
+    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $pending.Push($Path)
         while ($pending.Count) {
@@ -491,6 +508,7 @@ namespace RainsAltChecker {
                     if ($child.PSIsContainer) {
                         if ($Recurse -and $child.Name -notin 'assets', 'libraries', 'saves', 'natives', 'runtime') { $pending.Push($child.FullName) }
                     } elseif ($child.Extension -in $Extensions) {
+                        if ($NameOnly -and $child.BaseName -notmatch $standaloneNames) { continue }
                         if ($files.ContainsKey($child.FullName)) { $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect }
                         else { $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = $Inspect } }
                     }
@@ -505,12 +523,10 @@ namespace RainsAltChecker {
         foreach ($subfolder in 'mods', 'versions') {
             Add-ScanFiles (Join-Path $root $subfolder) @('.jar', '.zip') $true $true
         }
-        if ($hasStandalone) { Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false }
+        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
     }
-    if ($hasStandalone) {
-        foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
-            Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false
-        }
+    foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
     }
 
     Show-ScanStatus 65 'Inspecting files' -Stage
@@ -522,6 +538,8 @@ namespace RainsAltChecker {
             Show-ScanStatus (65 + [int][Math]::Floor(27 * $index / $files.Count)) "Inspecting files | $index/$($files.Count)"
             $file = $candidate.File
             $path = $file.FullName
+            if ($file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
+            if (-not $candidate.Inspect -and -not $hasStandalone) { continue }
             $stream = $null
             $archive = $null
             try {
@@ -584,14 +602,25 @@ namespace RainsAltChecker {
                     finally { $reader.Dispose() }
                 }
                 $packageMatches = [RainsAltChecker.ArchiveIndicators]::FindPackages($archive, $prefixes)
+                $identified = $false
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
                     $signals = @()
                     if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
                     if ($rule.Entry -and $rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
                     if ($packageMatches[$ruleIndex]) { $signals += "class package $($rule.Package)" }
-                    if ($rule.Id -cin $modIds) { $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
-                    elseif ($signals.Count) { $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
+                    if ($rule.Id -cin $modIds) { $identified = $true; $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
+                    elseif ($signals.Count) { $identified = $true; $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
+                }
+                if (-not $identified) {
+                    $families = [RainsAltChecker.ArchiveIndicators]::FindModuleFamilies($archive)
+                    $labels = @(
+                        if ($families -band 1) { 'combat' }
+                        if ($families -band 2) { 'inventory' }
+                        if ($families -band 4) { 'movement' }
+                        if ($families -band 8) { 'rendering' }
+                    )
+                    if ($labels.Count -ge 2) { $review.Add("Module class names | $($labels -join ', ') | $path") }
                 }
             } catch { $issues.Add("File could not be inspected: $path") }
             finally {
@@ -630,7 +659,7 @@ namespace RainsAltChecker {
         if ($identifiers.Count) { $identifiers.ToArray() } else { 'No cataloged mod IDs found.' }
         ''
         'Needs review'
-        if ($review.Count) { $review.ToArray() } else { 'No matching package or entrypoint indicators without a mod ID.' }
+        if ($review.Count) { $review.ToArray() } else { 'No review indicators matched.' }
         ''
         'Launch evidence (latest client logs)'
         if ($loaded.Count) { $loaded.ToArray() } else { 'No matching loader entries found.' }
@@ -640,6 +669,7 @@ namespace RainsAltChecker {
         if (-not $signatures.Count) { 'Exact hash coverage unavailable. No file hashes are configured.' }
         if ($hasStandalone) { 'Standalone hash scan: Downloads, Desktop, and discovered Minecraft folders.' }
         else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
+        'Standalone filename checks: Prestige and Doomsday. Filename matches require review.'
         if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
         'A file match shows presence. A loader entry is evidence from a local log.'
         if ($issues.Count) {
