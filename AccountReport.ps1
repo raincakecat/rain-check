@@ -807,6 +807,8 @@ namespace RainsAltChecker {
         PACKETARG = 'Packet argument modification hook indicator'
     }
     $loaderRecords = @{}
+    $latestLogRecords = @{}
+    $latestLogListings = @{}
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
     function Test-FabricReference($Archive) {
@@ -1313,6 +1315,7 @@ namespace RainsAltChecker {
                 $lunar = $false
                 $seenAt = [datetime]::MinValue
                 $dateSource = ''
+                $isLatestLog = $log.Name -ieq 'latest.log'
                 while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                     $lineNumber++
                     if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
@@ -1329,12 +1332,15 @@ namespace RainsAltChecker {
                             }
                         }
                         $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                        if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
                         foreach ($modId in ($ids -split ',\s*')) {
                             if (-not $wanted.Contains($modId)) { continue }
                             $key = "$root|$modId"
+                            $record = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Resource manager' }
+                            if ($isLatestLog -and -not $latestLogRecords.ContainsKey($key)) { $latestLogRecords[$key] = $record }
                             $existing = $loaderRecords[$key]
                             if ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName))) { continue }
-                            $loaderRecords[$key] = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Resource manager' }
+                            $loaderRecords[$key] = $record
                         }
                         break
                     }
@@ -1360,11 +1366,14 @@ namespace RainsAltChecker {
                         [regex]::Match($line, '^\[\d{2}:\d{2}:\d{2}\] \[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\]\s+[-|\\]+\s+([a-z0-9_-]+)\s+\S+')
                     } else { [regex]::Match($line, '^\s*[-|\\]+\s+([a-z0-9_-]+)\s+\S+') }
                     if (-not $entry.Success) { $listing = $false; continue }
+                    if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
                     $modId = $entry.Groups[1].Value
                     if (-not $wanted.Contains($modId)) { continue }
                     $key = "$root|$modId"
+                    $record = [pscustomobject]@{ Id = $modId; SeenAt = $seenAt; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Loader' }
+                    if ($isLatestLog) { $latestLogRecords[$key] = $record }
                     if (-not $loaderRecords.ContainsKey($key) -or $seenAt -gt $loaderRecords[$key].SeenAt) {
-                        $loaderRecords[$key] = [pscustomobject]@{ Id = $modId; SeenAt = $seenAt; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Loader' }
+                        $loaderRecords[$key] = $record
                     }
                 }
             } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
@@ -1406,6 +1415,16 @@ namespace RainsAltChecker {
     $evidenceByFile = @{}
     $inventoryByFile = @{}
     foreach ($mod in $inventory) { $inventoryByFile[$mod.File] = $mod }
+    function Get-LatestModLogStatus($Mod) {
+        if (-not $Mod -or -not $Mod.Ids.Count) { return 'Unknown. No mod ID linked to this file.' }
+        $matchesInLog = @($Mod.Ids | ForEach-Object { $latestLogRecords["$($Mod.Root)|$_"] } | Where-Object { $_ } | Sort-Object Id)
+        if ($matchesInLog.Count) {
+            $sources = $matchesInLog | ForEach-Object { "$($_.Kind) listed $($_.Id) at $($_.Source)" }
+            return ($sources -join ' / ')
+        }
+        if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
+        'Unknown. No readable mod listing in this instance''s latest.log.'
+    }
     foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
         $parts = $line -split ' \| '
         $file = $parts[-1]
@@ -1453,6 +1472,7 @@ namespace RainsAltChecker {
                 "  Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))"
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
+            "  Latest log: $(Get-LatestModLogStatus $mod)"
             $reasons = @($suspects[$file] | Sort-Object)
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
@@ -1513,6 +1533,7 @@ namespace RainsAltChecker {
             foreach ($mod in $inventory) {
                 $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
                 "$ids | $($mod.File)"
+                "  Latest log: $(Get-LatestModLogStatus $mod)"
                 foreach ($id in $mod.Ids) {
                     $key = "$($mod.Root)|$id"
                     if ($loaderRecords.ContainsKey($key)) {
