@@ -65,38 +65,41 @@ if (-not $DownloadsDirectory) {
 
 function Save-ScanReport([string]$ReportName, [string[]]$Report, [string]$ResultSummary) {
     Show-ScanStatus 99 'Saving report' -Stage
+    $encoding = [Text.UTF8Encoding]::new($false)
+    $newline = [Environment]::NewLine
+    $body = $encoding.GetBytes(($Report -join $newline) + $newline)
     [IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
     $index = 1
     while ($true) {
         $name = if ($index -eq 1) { "${ReportName}.log" } else { "$ReportName ($index).log" }
         $path = Join-Path $DownloadsDirectory $name
         try {
-            $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite)
             break
         } catch [IO.IOException] {
             if (-not [IO.File]::Exists($path)) { throw }
             $index++
         }
     }
-    $writer = [IO.StreamWriter]::new($output, [Text.UTF8Encoding]::new($false))
+    $sha256 = $null
     try {
-        foreach ($line in $report) { $writer.WriteLine($line) }
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        $bodyFingerprint = [BitConverter]::ToString($sha256.ComputeHash($body)).Replace('-', '')
+        $footer = $encoding.GetBytes("SHA-256 (report content): $bodyFingerprint$newline")
+        $output.Write($body, 0, $body.Length)
+        $output.Write($footer, 0, $footer.Length)
+        $output.Position = 0
+        $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($output)).Replace('-', '')
     } finally {
-        $writer.Dispose()
+        if ($sha256) { $sha256.Dispose() }
+        $output.Dispose()
     }
     (Get-Item -LiteralPath $path).IsReadOnly = $true
-    $reportBytes = [IO.File]::OpenRead($path)
-    $sha256 = [Security.Cryptography.SHA256]::Create()
-    try {
-        $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($reportBytes)).Replace('-', '')
-    } finally {
-        $sha256.Dispose()
-        $reportBytes.Dispose()
-    }
     Show-ScanStatus 100 'Done' -Stage
     if ($interactive) { Write-Host '' }
     Write-Host ('  {0}  |  {1:0.0}s' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
     Write-Output "Saved read-only report to $path"
+    Write-Output "SHA-256 (report content): $bodyFingerprint"
     Write-Output "SHA-256: $fingerprint"
     if ($OpenDownloads) {
         try {
@@ -556,6 +559,17 @@ namespace RainsAltChecker {
             var target = new StringBuilder(1024);
             return QueryDosDevice(drive, target, target.Capacity) > 0 ? target.ToString().Split('\0')[0] : null;
         }
+        public static string FindDuplicateCodeEntry(ZipArchive archive, string[] metadataPaths) {
+            var metadata = new HashSet<string>(metadataPaths, StringComparer.Ordinal);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if ((path.EndsWith(".class", StringComparison.Ordinal) || metadata.Contains(path)) && !seen.Add(path)) {
+                    return path;
+                }
+            }
+            return null;
+        }
         public static string FabricContentDigest(ZipArchive archive) {
             if (archive.Entries.Count > 2000) throw new InvalidDataException("Library archive limit.");
             var entries = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -823,6 +837,8 @@ namespace RainsAltChecker {
     $loaderRecords = @{}
     $latestLogRecords = @{}
     $latestLogListings = @{}
+    $latestLogLimits = @{}
+    $modMetadataPaths = @('fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml')
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $standaloneRuleset = @()
     if (-not $StandaloneRules) { $StandaloneRules = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\standalone.csv' }
@@ -914,9 +930,25 @@ namespace RainsAltChecker {
             } catch { $issues.Add("Folder could not be read: $directory") }
         }
     }
-    function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget) {
+    function Get-ModMetadataEntries($Archive, [string]$Path, [bool]$HasDuplicates) {
+        if (-not $HasDuplicates) {
+            foreach ($metadataPath in $modMetadataPaths) {
+                $entry = $Archive.GetEntry($metadataPath)
+                if ($entry) { $entry }
+            }
+            return
+        }
+        $counts = @{}
         foreach ($entry in $Archive.Entries) {
-            if ($entry.FullName -notmatch '(?i)\.(jar|zip)$') { continue }
+            if ($entry.FullName -cnotin $modMetadataPaths) { continue }
+            $counts[$entry.FullName]++
+            if ($counts[$entry.FullName] -le 8) { $entry }
+            elseif ($counts[$entry.FullName] -eq 9) { $issues.Add("Duplicate metadata inspection limit reached: $Path") }
+        }
+    }
+    function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget, $DeclaredArchives) {
+        foreach ($entry in $Archive.Entries) {
+            if ($entry.FullName -notmatch '(?i)\.(jar|zip)$' -and -not $DeclaredArchives.Contains($entry.FullName)) { continue }
             $location = $Prefix + ($entry.FullName -replace '[\r\n|]', '_')
             if ($Depth -gt 2 -or $Budget.Count -ge 16 -or $entry.Length -gt 16MB -or ($Budget.Bytes + $entry.Length) -gt 64MB) {
                 $issues.Add("Bundled archive skipped by inspection limits: $OuterPath > $location")
@@ -939,9 +971,14 @@ namespace RainsAltChecker {
                 $nested = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
                 if ($nested.Entries.Count -gt 8000) { throw 'Nested entry limit.' }
                 $Budget.Inspected++
-                foreach ($metadataPath in 'fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml') {
-                    $meta = $nested.GetEntry($metadataPath)
-                    if (-not $meta) { continue }
+                $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($nested, $modMetadataPaths)
+                if ($duplicate) {
+                    $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
+                    $review.Add("Duplicate archive entries | Bundled $location > $safeName | $OuterPath")
+                }
+                $nestedDeclared = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($meta in (Get-ModMetadataEntries $nested "$OuterPath > $location" ([bool]$duplicate))) {
+                    $metadataPath = $meta.FullName
                     if ($meta.Length -gt 65536) { $issues.Add("Bundled mod metadata exceeds the read limit: $OuterPath > $location"); continue }
                     $reader = [IO.StreamReader]::new($meta.Open())
                     try {
@@ -950,7 +987,13 @@ namespace RainsAltChecker {
                         if ($count -eq $buffer.Length) { throw 'Nested metadata exceeded the read limit.' }
                         $metadata = [string]::new($buffer, 0, $count)
                         $modIds = @(
-                            if ($metadataPath -eq 'fabric.mod.json') { ($metadata | ConvertFrom-Json).id }
+                            if ($metadataPath -eq 'fabric.mod.json') {
+                                $manifest = $metadata | ConvertFrom-Json
+                                foreach ($child in $manifest.jars) {
+                                    if ($child.file -is [string] -and $child.file) { [void]$nestedDeclared.Add($child.file) }
+                                }
+                                $manifest.id
+                            }
                             elseif ($metadataPath -eq 'quilt.mod.json') { ($metadata | ConvertFrom-Json).quilt_loader.id }
                             elseif ($metadataPath -eq 'mcmod.info') {
                                 $legacy = $metadata | ConvertFrom-Json
@@ -990,7 +1033,7 @@ namespace RainsAltChecker {
                         if ($packages[$i]) { $review.Add("Bundled client package indicator | $($catalog[$i].Name) in $location | $OuterPath") }
                     }
                 }
-                Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget
+                Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget $nestedDeclared
             } catch { $issues.Add("Bundled archive could not be inspected: $OuterPath > $location") }
             finally {
                 if ($nested) { $nested.Dispose() }
@@ -1140,7 +1183,7 @@ namespace RainsAltChecker {
             $stream = $null
             $archive = $null
             try {
-                $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+                $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
                 $knownLibrary = $false
                 $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
                 if ($libraryHash -or $hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
@@ -1163,6 +1206,11 @@ namespace RainsAltChecker {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
                 }
+                $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($archive, $modMetadataPaths)
+                if ($duplicate) {
+                    $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
+                    $review.Add("Duplicate archive entries | $safeName | $path")
+                }
                 $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
                     $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
                     $archive.GetEntry('net/minecraft/client/main/Main.class')
@@ -1184,21 +1232,18 @@ namespace RainsAltChecker {
                         $label = $codeLabels[$kind]
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
                         $codeReview.Add("$label | $class | $path")
-                        if ($class -ne '(unusual class name)') {
+                        if ($class -ne '(unusual class name)' -and -not $duplicate) {
                             $priority = if ($kind -in 'TOTEM', 'PACKET', 'ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
                     }
                 }
-                $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0 }
-                Inspect-NestedArchives $archive $path '' 1 $budget
-                $nestedInspected += $budget.Inspected
                 $modIds = @()
                 $entrypoints = @()
                 $descriptions = @()
-                foreach ($metadataPath in 'fabric.mod.json', 'quilt.mod.json', 'mcmod.info', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml') {
-                    $entry = $archive.GetEntry($metadataPath)
-                    if (-not $entry) { continue }
+                $declaredArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                foreach ($entry in (Get-ModMetadataEntries $archive $path ([bool]$duplicate))) {
+                    $metadataPath = $entry.FullName
                     if ($entry.Length -gt 128KB) {
                         $issues.Add("Oversized mod metadata skipped ($metadataPath): $path")
                         continue
@@ -1213,6 +1258,9 @@ namespace RainsAltChecker {
                             $manifest = $metadata | ConvertFrom-Json
                             $modIds += [string]$manifest.id
                             $descriptions += [string]$manifest.description
+                            foreach ($child in $manifest.jars) {
+                                if ($child.file -is [string] -and $child.file) { [void]$declaredArchives.Add($child.file) }
+                            }
                             foreach ($group in $manifest.entrypoints.PSObject.Properties) {
                                 foreach ($point in $group.Value) {
                                     if ($point -is [string]) { $entrypoints += $point }
@@ -1236,6 +1284,9 @@ namespace RainsAltChecker {
                     } catch { $issues.Add("Mod metadata could not be read ($metadataPath): $path") }
                     finally { $reader.Dispose() }
                 }
+                $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0 }
+                Inspect-NestedArchives $archive $path '' 1 $budget $declaredArchives
+                $nestedInspected += $budget.Inspected
                 $described = $descriptions -join ' '
                 if ($inventoryItem) { $inventoryItem.Ids = @($modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Sort-Object -Unique) }
                 if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
@@ -1390,6 +1441,7 @@ namespace RainsAltChecker {
                 $seenAt = [datetime]::MinValue
                 $dateSource = ''
                 $isLatestLog = $log.Name -ieq 'latest.log'
+                $completeResourceListing = $false
                 while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                     $lineNumber++
                     if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
@@ -1416,6 +1468,7 @@ namespace RainsAltChecker {
                             if ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName))) { continue }
                             $loaderRecords[$key] = $record
                         }
+                        $completeResourceListing = $true
                         break
                     }
                     if ($line.Contains(' mods:') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] (?:\[main/INFO\]: Loading \d+ mods:|\[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\] Loading \d+ external mods:)\s*$') {
@@ -1450,6 +1503,10 @@ namespace RainsAltChecker {
                         $loaderRecords[$key] = $record
                     }
                 }
+                if ($isLatestLog -and -not $completeResourceListing -and $lineNumber -ge 2000 -and $reader.Peek() -ge 0) {
+                    $latestLogLimits[$root] = $log.FullName
+                    $issues.Add("Latest launch log reached the 2,000-line inspection limit: $($log.FullName)")
+                }
             } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
             finally {
                 if ($reader) { $reader.Dispose() }
@@ -1465,6 +1522,7 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
             '^Shield timing' { 'The mod declares that it removes or changes shield blocking delay.'; break }
             '^Attack packet' { 'The same class references an attack packet and a send API. This can also occur in event libraries.'; break }
@@ -1487,14 +1545,23 @@ namespace RainsAltChecker {
     $suspects = @{}
     $evidenceByFile = @{}
     $inventoryByFile = @{}
-    foreach ($mod in $inventory) { $inventoryByFile[$mod.File] = $mod }
+    $modIdCounts = @{}
+    foreach ($mod in $inventory) {
+        $inventoryByFile[$mod.File] = $mod
+        foreach ($id in $mod.Ids) { $modIdCounts["$($mod.Root)|$id"]++ }
+    }
     function Get-LatestModLogStatus($Mod) {
         if (-not $Mod -or -not $Mod.Ids.Count) { return 'Unknown. No mod ID linked to this file.' }
         $matchesInLog = @($Mod.Ids | ForEach-Object { $latestLogRecords["$($Mod.Root)|$_"] } | Where-Object { $_ } | Sort-Object Id)
         if ($matchesInLog.Count) {
-            $sources = $matchesInLog | ForEach-Object { "$($_.Kind) listed $($_.Id) at $($_.Source)" }
+            $sources = $matchesInLog | ForEach-Object {
+                $count = $modIdCounts["$($Mod.Root)|$($_.Id)"]
+                $ambiguity = if ($count -gt 1) { " ($count local archives declare this ID)" } else { '' }
+                "$($_.Kind) listed $($_.Id) at $($_.Source)$ambiguity"
+            }
             return ($sources -join ' / ')
         }
+        if ($latestLogLimits.ContainsKey($Mod.Root)) { return "Unknown. Reached the inspection limit in $($latestLogLimits[$Mod.Root])." }
         if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
@@ -1502,6 +1569,7 @@ namespace RainsAltChecker {
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
+            '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
             '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
             '^Shield timing' { 'Shield timing change'; break }
             '^Inventory interaction' { 'Inventory interaction'; break }
@@ -1683,9 +1751,10 @@ try {
         }
     } catch { $bamStatus = 'Registry read failed' }
 
+    $sysmonStatus = 'Checked'
     try {
         $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
-        if ($events.Count -eq 3000) { $issues.Add('Sysmon history reached the 3,000-event read limit.') }
+        if ($events.Count -eq 3000) { $sysmonStatus = 'Read limit reached'; $issues.Add('Sysmon history reached the 3,000-event read limit.') }
         $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $parsed = foreach ($ev in $events) {
             $data = @{}
@@ -1713,8 +1782,11 @@ try {
             }
         }
     } catch {
-        if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') { $issues.Add('Sysmon history unavailable because the event log is missing.') }
-        elseif ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $issues.Add('Sysmon history could not be read.') }
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') {
+            $sysmonStatus = 'Event log missing'
+            $issues.Add('Sysmon history unavailable because the event log is missing.')
+        } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sysmonStatus = 'No matching Windows events' }
+        else { $sysmonStatus = 'Could not be read'; $issues.Add('Sysmon history could not be read.') }
     }
 
     if (-not $FileHistoryCsv) { $FileHistoryCsv = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\file-history.csv' }
@@ -1763,6 +1835,11 @@ try {
     if ($history.Count -gt 150) { $issues.Add('The report shows only the 150 most recent matching history records.') }
     $history = @($history | Sort-Object At -Descending | Select-Object -First 150)
     $scanIssues = @($issues | Sort-Object -Unique)
+    $archiveLimits = @($scanIssues | Where-Object { $_ -like 'Bundled archive skipped by inspection limits:*' })
+    $moduleResults = @($liveEvidence | Where-Object { $_ -match '^  Loaded DLLs(?: unavailable|:)' })
+    $liveStatus = if (-not $moduleResults.Count) { 'No live inspection completed' }
+        elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
+        else { 'Loaded DLLs checked' }
     function Format-History($Record) {
         $window = if ($Record.At -ge $testWindow) { ' [test window]' } else { '' }
         "$($Record.At.ToString('yyyy-MM-dd HH:mm:ss'))$window | $($Record.Action) | $($Record.Source)"
@@ -1771,6 +1848,7 @@ try {
         'Rains Cheat Finder'
         '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+        "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         ''
         "Suspected mods and tools ($($suspects.Count))"
         '-------------------------'
@@ -1875,11 +1953,14 @@ try {
         if ($hasStandalone) { 'Standalone hashes checked in Downloads, Desktop, and discovered Minecraft folders.' }
         else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
         if ($standaloneRuleset.Count) { "Standalone publisher and product rules: $($standaloneRuleset.Count)" }
-        if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
+        if ($FullScan) {
+            "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
+            $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
+            if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
+        }
         if ($scanIssues.Count) {
             "Scan limits or read issues: $($scanIssues.Count)"
             if ($DetailedReport) {
-                $archiveLimits = @($scanIssues | Where-Object { $_ -like 'Bundled archive skipped by inspection limits:*' })
                 if ($ShowAllSkippedArchives) {
                     $archiveLimits | ForEach-Object { "  - $_" }
                 } elseif ($archiveLimits.Count) {
