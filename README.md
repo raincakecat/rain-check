@@ -38,7 +38,7 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 ### Reviewing a mod
 
-The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Last launch seen uses the latest matching mod ID in that instance's retained Fabric or Lunar loader or startup resource listings, including compressed archives. Each entry names its source and indicates whether its date came from the log, archive name, or file date. A listing does not identify the exact archive when multiple files declare the same ID and does not establish when a mod feature ran. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits.
+The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Last launch seen uses the latest matching mod ID in that instance's retained Fabric or Lunar loader or startup resource listings, including compressed archives. Each entry names its source and indicates whether its date came from the log, archive name, or file date. A listing does not identify the exact archive when multiple files declare the same ID and does not establish when a mod feature ran. ZIP containers with unusual extensions in mod folders are inspected and reported separately. The report includes the full mod inventory, loader references, and scan limits by default.
 
 Verified Fabric API dependencies are excluded from packet heuristics. The checker can identify pinned builds by SHA-256. For flagged modules with a supported Fabric API ID and version, it fetches the matching public Maven artifact and compares archive contents, including executable manifest attributes, apart from signing metadata. Copying a mod ID or modifying a class does not inherit the exception. An unavailable reference leaves the finding in review.
 
@@ -48,9 +48,9 @@ The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Des
 
 ### Live process evidence
 
-Keep Minecraft open before starting Cheat Finder. It checks recognized Java client processes for loaded DLL paths and explicit JVM startup agents. It reports agent paths without arguments or account tokens. The default report samples DLLs outside Windows and the Java runtime, with signature status where available. `-DetailedReport` lists all readable DLL paths.
+Keep Minecraft open before starting Cheat Finder. It checks recognized Java client processes for loaded DLL paths and explicit JVM startup agents. It reports agent paths without arguments or account tokens. The report lists all readable DLL paths and checks signature status for modules outside the Windows and Java runtime folders.
 
-If Sysmon was already active and configured, the checker reads retained module-load, remote-thread, and process-access events tied to that process and its start time. Remote-thread records appear in the main report. Module loads and process-access records appear in the detailed report. The checker does not install or change Sysmon settings. A closed game, blocked access, or missing events limits what the scan can observe.
+If Sysmon was already active and configured, the checker reads retained module-load, remote-thread, and process-access events tied to that process and its start time. Remote-thread, module-load, and process-access records appear in the report. The checker does not install or change Sysmon settings. A closed game, blocked access, or missing events limits what the scan can observe.
 
 To compare DLL locations against a trusted clean launch, run `AccountReport.ps1 -CheatScan -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline` with one verified clean Minecraft instance open, then run again with the same `-LiveBaseline` value and omit `-RecordLiveBaseline`. This compares paths. It does not verify that files at existing paths have unchanged contents.
 

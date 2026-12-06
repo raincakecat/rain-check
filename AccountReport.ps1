@@ -7,7 +7,7 @@ param(
     [switch]$CheatScan,
     [switch]$NoDecompile,
     [switch]$KeepReviewZip,
-    [switch]$DetailedReport,
+    [switch]$DetailedReport = $true,
     [string]$LiveBaseline,
     [switch]$RecordLiveBaseline,
     [string]$CheatCatalog,
