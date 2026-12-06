@@ -1,9 +1,10 @@
-# Report local Minecraft Java launch names and check current registrations.
+# Report local Minecraft Java account evidence and inspect mods and tools.
 [CmdletBinding()]
 param(
     [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
     [switch]$Offline,
     [switch]$FullScan,
+    [switch]$Combined,
     [switch]$CheatScan,
     [switch]$NoDecompile,
     [switch]$KeepReviewZip,
@@ -28,10 +29,18 @@ $elapsed = [Diagnostics.Stopwatch]::StartNew()
 $interactive = -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
+$progressSection = ''
+$productName = "Raincake's Checker"
+$scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+if ($Combined) { $CheatScan = $true }
 $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
     else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
 function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     if (-not $interactive -and -not $Stage) { return }
+    if ($Combined) {
+        if ($progressSection -eq 'Mods') { $Percent = 64 + [int][Math]::Floor(23 * ($Percent - 64) / 32) }
+        elseif ($progressSection -eq 'Accounts') { $Percent = 88 + [int][Math]::Floor(10 * ($Percent - 65) / 33) }
+    }
     $now = [DateTime]::UtcNow
     if (-not $Stage -and ($now - $script:lastStatusAt).TotalMilliseconds -lt 180) { return }
     $script:lastStatusAt = $now
@@ -49,7 +58,7 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-$title = if ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
+$title = if ($Combined) { $productName } elseif ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
 $frame = '  +' + ('-' * ($title.Length + 4)) + '+'
 Write-Host $frame -ForegroundColor DarkCyan
 Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
@@ -65,6 +74,13 @@ if (-not $DownloadsDirectory) {
     } else {
         $DownloadsDirectory = Join-Path $env:USERPROFILE 'Downloads'
     }
+}
+function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
+    $currentPath = Join-Path (Join-Path $env:LOCALAPPDATA $productName) $FileName
+    if (Test-Path -LiteralPath $currentPath -PathType Leaf) { return $currentPath }
+    $legacyPath = Join-Path (Join-Path $env:LOCALAPPDATA $LegacyFolder) $FileName
+    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { return $legacyPath }
+    $currentPath
 }
 
 function Save-ScanReport([string]$ReportName, [string[]]$Report, [string]$ResultSummary) {
@@ -229,7 +245,7 @@ namespace RainsAltChecker {
                         }
                     }
                 } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
-                if ($CheatScan) { continue }
+                if ($CheatScan -and -not $Combined) { continue }
                 try {
                     $profiles = [RainsAltChecker.ModrinthSettings]::Profiles($database)
                     for ($index = 0; $index -lt $profiles.Length; $index += 2) {
@@ -420,6 +436,11 @@ namespace RainsAltChecker {
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 if ($CheatScan) {
+    if ($Combined) {
+        $progressSection = 'Mods'
+        $accountIssues = $issues
+        $issues = [Collections.Generic.List[string]]::new()
+    }
     if (-not ('RainsAltChecker.JavaArguments' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -559,7 +580,7 @@ namespace RainsAltChecker {
         }
     }
     $configuredSignatures = @{}
-    if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
+    if (-not $CheatCatalog) { $CheatCatalog = Get-CheckerConfigPath 'hashes.csv' 'Rains Cheat Finder' }
     try {
         if (Test-Path -LiteralPath $CheatCatalog -PathType Leaf) {
             foreach ($row in (Import-Csv -LiteralPath $CheatCatalog)) {
@@ -1113,7 +1134,7 @@ namespace RainsAltChecker {
     $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $standaloneRuleset = @()
-    if (-not $StandaloneRules) { $StandaloneRules = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\standalone.csv' }
+    if (-not $StandaloneRules) { $StandaloneRules = Get-CheckerConfigPath 'standalone.csv' 'Rains Cheat Finder' }
     try {
         if (Test-Path -LiteralPath $StandaloneRules -PathType Leaf) {
             if ((Get-Item -LiteralPath $StandaloneRules).Length -gt 1MB) { throw 'Standalone rules exceed 1 MiB.' }
@@ -1171,6 +1192,7 @@ namespace RainsAltChecker {
         } finally { $Stream.Position = 0 }
     }
     function Test-FabricReference($Archive) {
+        if ($Offline) { return $false }
         $metadata = $Archive.GetEntry('fabric.mod.json')
         if (-not $metadata -or $metadata.Length -gt 64KB) { return $false }
         $reader = [IO.StreamReader]::new($metadata.Open())
@@ -1802,7 +1824,9 @@ namespace RainsAltChecker {
     }
     $sourceReviews = [Collections.Generic.List[string]]::new()
     $behaviorByFile = @{}
-    if ($decompileTargets.Count -and -not $NoDecompile) {
+    if ($decompileTargets.Count -and -not $NoDecompile -and $Offline) {
+        $issues.Add('Source reconstruction skipped in offline mode.')
+    } elseif ($decompileTargets.Count -and -not $NoDecompile) {
         Show-ScanStatus 93 'Decompiling selected classes' -Stage
         $java = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $java) { $issues.Add('Source review unavailable. Java 17 or later is required.') }
@@ -1895,7 +1919,8 @@ namespace RainsAltChecker {
                 $sourceReviews.Insert(0, "Java source reconstructed for $javaFiles selected files.")
                 if ($KeepReviewZip) {
                     [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
-                    $destination = Join-Path $DownloadsDirectory ("Rains Cheat Review " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
+                    $reviewName = if ($Combined) { "$productName Source Review" } else { 'Rains Cheat Review' }
+                    $destination = Join-Path $DownloadsDirectory ("$reviewName " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
                     [IO.File]::Copy($outputZip, $destination)
                     $sourceReviews.Insert(0, "Decompiled source archive: $destination")
                 }
@@ -2320,7 +2345,7 @@ try {
         else { $sysmonStatus = 'Could not be read'; $issues.Add('Sysmon history could not be read.') }
     }
 
-    if (-not $FileHistoryCsv) { $FileHistoryCsv = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\file-history.csv' }
+    if (-not $FileHistoryCsv) { $FileHistoryCsv = Get-CheckerConfigPath 'file-history.csv' 'Rains Cheat Finder' }
     try {
         if (Test-Path -LiteralPath $FileHistoryCsv -PathType Leaf) {
             $csv = Get-Item -LiteralPath $FileHistoryCsv
@@ -2385,11 +2410,16 @@ try {
         $window = if ($Record.At -ge $testWindow) { ' [test window]' } else { '' }
         "$($Record.At.ToString('yyyy-MM-dd HH:mm:ss'))$window | $($Record.Action) | $($Record.Source)"
     }
-    $report = @(
-        'Rains Cheat Finder'
-        '=================='
-        "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
-        $buildDescription
+    $modReport = @(
+        if ($Combined) {
+            'Mods and tools'
+            '=============='
+        } else {
+            $title
+            '=================='
+            "Scan date: $scanDate"
+            $buildDescription
+        }
         "Catalog SHA-256: $catalogFingerprint"
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives." }
@@ -2556,7 +2586,7 @@ try {
         }
         'Coverage'
         '--------'
-        if ($FullScan) {
+        if ($FullScan -and -not $Combined) {
             "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
             $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
             if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
@@ -2595,8 +2625,13 @@ try {
             'Use -DetailedReport for class names and file evidence.'
         }
     )
-    Save-ScanReport $title $report "$($findingPaths.Count) findings, $($reviewGroups.Count) generic review groups"
-    return
+    $modSummary = "$($findingPaths.Count) findings, $($reviewGroups.Count) generic review groups"
+    if (-not $Combined) {
+        Save-ScanReport $title $modReport $modSummary
+        return
+    }
+    $issues = $accountIssues
+    $progressSection = 'Accounts'
 }
 $folderIndex = 0
 Show-ScanStatus 65 'Reading game logs' -Stage
@@ -2768,7 +2803,7 @@ foreach ($oldName in $missing) {
         }
     }
 }
-$renamePath = Join-Path $env:LOCALAPPDATA 'Rains Alt Checker\renames.json'
+$renamePath = Get-CheckerConfigPath 'renames.json' 'Rains Alt Checker'
 try {
     if (Test-Path -LiteralPath $renamePath -PathType Leaf) {
         $entries = Get-Content -LiteralPath $renamePath -Raw | ConvertFrom-Json
@@ -2788,11 +2823,16 @@ $evidenceNames = @((@($current.ToArray()) + @($renames.Keys) + @($unverified.ToA
 $checked = @($checkedDrives | Sort-Object)
 $unchecked = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
 
-$report = @(
-    'Rains Alt Checker'
-    '================='
-    "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
-    $buildDescription
+$accountReport = @(
+    if ($Combined) {
+        'Minecraft accounts'
+        '=================='
+    } else {
+        $title
+        '================='
+        "Scan date: $scanDate"
+        $buildDescription
+    }
     ''
     'Current Minecraft Java IGNs'
     if ($current.Count) {
@@ -2884,4 +2924,9 @@ $report = @(
 $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else { "$($current.Count) verified" }
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
-Save-ScanReport 'Rains Alt Checker' $report $resultSummary
+if ($Combined) {
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $accountReport + @('') + $modReport
+    $resultSummary += "  |  $modSummary"
+} else { $report = $accountReport }
+$progressSection = ''
+Save-ScanReport $title $report $resultSummary
