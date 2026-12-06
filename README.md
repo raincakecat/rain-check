@@ -74,6 +74,8 @@ The report header summarizes live module, BAM, Sysmon, and bundled archive cover
 
 Missing bundle coverage and unavailable official version references are reported as scan limits. Standalone code patterns such as inventory API calls and packet hooks appear under Generic review signals unless the same file has stronger evidence. Byte-identical generic findings share one evidence block with separate paths and launch records. An exact mod catalog match, specific behavior evidence, or a verified version hash mismatch remains in Findings that need review.
 
+Selected public mod releases that triggered generic flags are verified by exact SHA-256 and file size. `-ShowCoverageDetails` names the matching publisher release. An edited JAR goes through regular inspection, even if its filename and size match. A renamed vanilla JAR can also verify against Mojang using the archive's embedded version ID. These checks establish the file's provenance. Whether a mod or its features are permitted depends on the applicable tier rules.
+
 To include rename records from a file-history export, place a normalized CSV at `%LOCALAPPDATA%\Rains Cheat Finder\file-history.csv` or pass its path with `-FileHistoryCsv`. Use columns `Timestamp,Action,Path,PreviousPath`. `Timestamp` uses ISO 8601 with a UTC offset or `Z`. `Action` is `Renamed`, `Deleted`, or `Created`. For a rename, `Path` is the destination and `PreviousPath` is the original. These entries are attributed to the supplied export. The checker does not read the raw NTFS journal.
 
 For up to 100 flagged files, the scan lists additional NTFS streams, excluding the normal Windows download marker. It compares streams up to 4 MiB against the hash catalog. An unfamiliar stream is listed for review.

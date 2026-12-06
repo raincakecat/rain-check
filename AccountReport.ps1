@@ -1056,6 +1056,26 @@ namespace RainsAltChecker {
     $loaded = [Collections.Generic.List[string]]::new()
     $verifiedLibraries = [Collections.Generic.List[string]]::new()
     $verifiedVanilla = [Collections.Generic.List[string]]::new()
+    $verifiedPublisherFiles = [Collections.Generic.List[string]]::new()
+    # SHA-256 of published archives whose Modrinth SHA-512 was independently checked.
+    $publisherReleases = @{
+        '0FAEEF984050724DAC008E6A84A00C71E83F41419C9F151D1325E2804A99E91D' = @{ Bytes = 2252467; Name = 'Analog 1.2.2+1.21'; Version = 'GjJv8AUc' }
+        'AB17D5C7D8D8C93CC713437ED426F0FF0D6F802A48FFF0C579A9BD3AAA833EFD' = @{ Bytes = 600921; Name = 'Architectury API 13.0.11 Fabric'; Version = 'Pzc2FP5K' }
+        '7208BFAD1123D8B2DA0A843E9054731A731C94ECFF5711F30AFACE1E887031BE' = @{ Bytes = 1811687; Name = 'Carpet TIS Addition 1.79.1'; Version = 'm7J0NBUy' }
+        'A971659253C173DAEF06FEA77E25261551F7124AA6D907CFF9099382E9C16077' = @{ Bytes = 2385171; Name = 'Fabric API 0.115.0+1.21.1'; Version = '9YVrKY0Z' }
+        'B791DE6F6DCE9C58D4EA2AF6C713BBCC6DC64D0A5995A8BAD6F225EE58CF17D2' = @{ Bytes = 2426356; Name = 'Fabric API 0.116.11+1.21.1'; Version = 'IpaMcBLh' }
+        '79AC44B40780ACBD884B34C50BE1E39AF682847E5F5CB3B1FDDEEAA768DCE800' = @{ Bytes = 2452735; Name = 'Fabric API 0.116.17+1.21.1'; Version = 'Mys3P7lK' }
+        '86C453A86139662E775697D03B0CA7867F547374868C0CB3E3DC06F98DBFEEF5' = @{ Bytes = 2412693; Name = 'Fabric API 0.141.3+1.21.11'; Version = 'i5tSkVBH' }
+        'E2610DBDE8B377C36015FF484E058E635CAE0EC5FEA5707F206CA5B562CBE16A' = @{ Bytes = 2408600; Name = 'Fabric API 0.146.0+26.1.2'; Version = 'Jj2SOUMp' }
+        'EC104717B9004702706ADF3E3EDEDDF15288C2E4C3191045D9B38D8D3BB69297' = @{ Bytes = 211524256; Name = 'Flashback 0.39.5 for 1.21.11'; Version = 'AGkqd25Y' }
+        '044969FC3A6055386DC7F572C105496ADB1FE16E541655C11E13DB37BF0E15A2' = @{ Bytes = 210810969; Name = 'Flashback 0.39.8 for 1.21'; Version = 'd1dppNas' }
+        '93789892F45D03BEC95894AB644F9F909868E84F1A0755A61BDF22AE378629F5' = @{ Bytes = 1282450; Name = 'LibJF 3.17.5'; Version = 'WRFFw4eh' }
+        '81B66009D4E0868E9E3E2E1593E0942BA0C651DDD8300586AE1FFBD227B6BA24' = @{ Bytes = 1642590; Name = 'Litematica 0.19.61 for 1.21'; Version = 'o7i8oi1Z' }
+        '40DB5838E88F9EADE5F5117D0D103F3023DBAE56811332BFA522F4A55C4DFE87' = @{ Bytes = 1958708; Name = 'Litematica 0.26.13 for 1.21.11'; Version = 'q9KTHqNV' }
+        'FED24701279ED7D55EA9E1BCE9D4528E3F679EF9883C1AB7FB7A8C6A3FCD2915' = @{ Bytes = 1411200; Name = 'MaLiLib 0.21.10 for 1.21'; Version = 'C99LEy6r' }
+        '020948BC4922FF0724457AA8910E864FFE8064FEBBC0B72BB0A6D12F852D618E' = @{ Bytes = 2149012; Name = 'MaLiLib 0.27.18 for 1.21.11'; Version = 'F023wiL7' }
+    }
+    $publisherSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($publisherReleases.Values | ForEach-Object Bytes))
     $fabricReferences = @{}
     $macroEvidence = [Collections.Generic.List[string]]::new()
     $macroFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -1107,6 +1127,7 @@ namespace RainsAltChecker {
     $catalogRows = [string[]]@(
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes) -join '|' }
+        foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
         foreach ($rule in $standaloneRuleset) { @('Standalone',$rule.Name,$rule.Publisher,$rule.Product,$rule.Marker) -join '|' }
     )
     [Array]::Sort($catalogRows,[StringComparer]::Ordinal)
@@ -1367,6 +1388,11 @@ namespace RainsAltChecker {
                     if ($signatures.ContainsKey($nestedHash)) {
                         $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
                     }
+                    $publisherRelease = $publisherReleases[$nestedHash]
+                    if ($publisherRelease -and $publisherRelease.Bytes -eq $memory.Length) {
+                        $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
+                        continue
+                    }
                 }
                 $nestedHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested))
                 if ($nestedHits -match '^(?!SKIP|LIMIT)' -and (Test-FabricReference $nested)) {
@@ -1554,12 +1580,19 @@ namespace RainsAltChecker {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
                 $knownLibrary = $false
                 $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
-                if ($libraryHash -or $hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
+                $checkPublisher = $candidate.Inspect -and $publisherSizes.Contains($stream.Length)
+                if ($libraryHash -or $checkPublisher -or $hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
                     $knownLibrary = $libraryHash -and $id -ceq $libraryHash
                     if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
                         $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
                         if (-not $candidate.Inspect) { continue }
+                    }
+                    $publisherRelease = if ($checkPublisher) { $publisherReleases[$id] }
+                    if ($publisherRelease -and $publisherRelease.Bytes -eq $stream.Length) {
+                        if ($candidate.UnexpectedExtension) { $archiveNames.Add("ZIP archive with an unexpected extension | $path") }
+                        $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $path")
+                        continue
                     }
                     $stream.Position = 0
                 }
@@ -1580,11 +1613,24 @@ namespace RainsAltChecker {
                     $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
                     $review.Add("Duplicate archive entries | $safeName | $path")
                 }
+                $versionEntry = $archive.GetEntry('version.json')
                 $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
-                    $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
+                    $file.BaseName -eq $file.Directory.Name -and $versionEntry -and
                     $archive.GetEntry('net/minecraft/client/main/Main.class')
                 if ($vanillaLayout) {
                     $vanillaStatus = Get-VanillaArchiveStatus $stream $file.BaseName
+                    if ($vanillaStatus -eq 'Reference unavailable' -and -not $Offline -and $versionEntry.Length -le 16KB) {
+                        $reader = [IO.StreamReader]::new($versionEntry.Open())
+                        try {
+                            $buffer = New-Object char[] 16385
+                            $count = $reader.ReadBlock($buffer,0,$buffer.Length)
+                            $embeddedVersion = if ($count -lt $buffer.Length) { ([string]::new($buffer,0,$count) | ConvertFrom-Json).id }
+                            if ($embeddedVersion -is [string] -and $embeddedVersion -cne $file.BaseName -and
+                                (Get-VanillaArchiveStatus $stream $embeddedVersion) -eq 'Verified official client') {
+                                $vanillaStatus = 'Verified official client'
+                            }
+                        } catch {} finally { $reader.Dispose() }
+                    }
                     if ($vanillaStatus -eq 'Verified official client') {
                         $verifiedVanilla.Add($path)
                         continue
@@ -2518,6 +2564,7 @@ try {
         "Candidate files: $($files.Count) | Catalog: $($catalog.Count) mod IDs, $($signatures.Count) hashes"
         "Bundled archives: $nestedInspected inspected, $($archiveLimits.Count) skipped by limits"
         "Verified archives: $($verifiedVanilla.Count) official Minecraft clients, $($verifiedLibraries.Count) Fabric dependencies"
+        if ($verifiedPublisherFiles.Count) { "Exact publisher release matches: $($verifiedPublisherFiles.Count)" }
         $standaloneHashStatus = if ($hasStandalone) { "$(@($signatures.Values | Where-Object Kind -eq 'Standalone').Count) hashes configured" } else { 'no reference hashes' }
         "Standalone tools: $standaloneHashStatus, $($standaloneRuleset.Count) publisher rules"
         if ($otherIssues.Count) {
@@ -2535,6 +2582,7 @@ try {
             '----------------'
             $verifiedVanilla | ForEach-Object { "  - Official Minecraft client verified: $_" }
             $verifiedLibraries | ForEach-Object { "  - $_" }
+            $verifiedPublisherFiles | ForEach-Object { "  - Publisher release verified: $_" }
             $folderChecks | ForEach-Object { "  - Mod folder $_" }
             $scanIssues | ForEach-Object { "  - $_" }
         } elseif ($ShowAllSkippedArchives -and $archiveLimits.Count) {
