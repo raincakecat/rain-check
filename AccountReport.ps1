@@ -1630,7 +1630,10 @@ namespace RainsAltChecker {
     }
     $publisherSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($publisherReleases.Values | ForEach-Object Bytes))
     $fabricReferences = @{}
-    $macroEvidence = [Collections.Generic.List[string]]::new()
+    $macroEvidence = [Collections.Generic.List[object]]::new()
+    function Add-MacroEvidence($File, [string]$Details) {
+        $macroEvidence.Add([pscustomobject]@{ Path=$File.FullName; Modified=$File.LastWriteTimeUtc; Details=$Details })
+    }
     $macroFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # Both builds have identical non-signing entries. Lunar repackages the upstream Fabric module.
     $libraryHashes = @{
@@ -2070,7 +2073,7 @@ namespace RainsAltChecker {
                                 $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
                                 $delays = $macro.SelectNodes(".//*[local-name()='delay' or local-name()='pause' or @delay]")
                                 if ($steps.Count -ge 2 -and $delays.Count) {
-                                    $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
+                                    Add-MacroEvidence $script 'Exported Logitech profile contains a macro with multiple recorded steps and timing.'
                                     break
                                 }
                             }
@@ -2089,7 +2092,7 @@ namespace RainsAltChecker {
                     if ($lines[$line] -match '^\s*(?:repeat\b|while\b|for\b)|\bSleep\s*\(' -and -not $scheduleLine) { $scheduleLine = $line + 1 }
                 }
                 if ($eventLine -and $actionLine -and $scheduleLine) {
-                    $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
+                    Add-MacroEvidence $script "Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine"
                 }
                 continue
             }
@@ -2117,14 +2120,14 @@ namespace RainsAltChecker {
             if ($repeat -and ($click -or $keyboard)) {
                 $description = if ($click) { "Repeated-click indicators at lines $repeat and $click" } else { "Repeated-keyboard-input indicators at lines $repeat and $keyboard" }
                 if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | $description")
+                Add-MacroEvidence $script $description
             } elseif ($hotkey -and ($actionLines.Count -ge 2 -or $sequence)) {
                 $inputLines = if ($sequence) { [string]$sequence } else { $actionLines[0..1] -join ', ' }
                 $description = "Hotkey definition at line $hotkey | Multiple synthetic input indicators at lines $inputLines"
                 if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | $description")
+                Add-MacroEvidence $script $description
             } elseif ($minecraftContext -and ($click -or $keyboard)) {
-                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
+                Add-MacroEvidence $script "Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext"
             }
         } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
@@ -2791,6 +2794,41 @@ namespace RainsAltChecker {
     $binRemovals = [Collections.Generic.List[object]]::new()
     $binStates = [Collections.Generic.List[string]]::new()
     $since = (Get-Date).AddHours(-$HistoryHours)
+    $macroPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $macroEvidence) {
+        if ($entry.Path -match '\.ahk2?$') { [void]$macroPaths.Add($entry.Path) }
+    }
+    $macroLaunches = @{}
+    $interpreterPattern = '(?:^|\\)AutoHotkey(?:U32|U64|A32|32|64|UX)?\.exe$'
+    function Add-MacroLaunch([string]$Image, [string]$Command, [string]$WorkingDirectory, [datetime]$At, [string]$Source) {
+        if (-not $macroPaths.Count -or $Image -notmatch $interpreterPattern -or -not $Command -or $At -gt (Get-Date).AddMinutes(5)) { return }
+        $argv = [RainsAltChecker.JavaArguments]::FromCommandLine($Command)
+        for ($index=1; $index -lt $argv.Count; $index++) {
+            $arg = $argv[$index]
+            if ($arg -match '^/(?:validate|iLib|launch|run)(?:$|[ =])') { return }
+            if ($arg -match '^/(?:force|f|restart|r|ErrorStdOut(?:=.*)?|Debug(?:=.*)?|CP\d+|script)$') { continue }
+            if ($arg -ieq '/include') { $index++; continue }
+            if ($arg -notmatch '\.ahk2?$') { return }
+            $path = $arg.Replace('/','\')
+            if ($path -notmatch '^[A-Z]:\\' -and $path -notmatch '^[:\\]|:' -and $WorkingDirectory -match '^[A-Z]:\\') {
+                $path = [IO.Path]::Combine($WorkingDirectory, $path)
+            }
+            $path = Get-LocalJavaPath $path
+            if ($path -and $macroPaths.Contains($path) -and (-not $macroLaunches[$path] -or $macroLaunches[$path].At -lt $At)) {
+                $macroLaunches[$path] = [pscustomobject]@{ At=$At; Source=$Source }
+            }
+            return
+        }
+    }
+    $macroLiveStatus = 'Unavailable'
+    if ($macroPaths.Count) {
+        try {
+            foreach ($running in (Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'AutoHotkey%.exe'" -ErrorAction Stop)) {
+                if ($running.CreationDate) { Add-MacroLaunch $running.ExecutablePath $running.CommandLine '' $running.CreationDate "Running AutoHotkey (PID $($running.ProcessId))" }
+            }
+            $macroLiveStatus = 'Checked'
+        } catch {}
+    }
     $testWindow = (Get-Date).AddMinutes(-$TestWindowMinutes)
     $instancePrefixes = @($roots | ForEach-Object { $_.TrimEnd('\') + '\' })
     function Test-TrackedPath([string]$Path, [switch]$IncludeGameFiles) {
@@ -3012,6 +3050,7 @@ try {
             if ($ev.Id -eq 1 -and $data['Image'] -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b' -and $data['ProcessGuid']) {
                 [void]$gameGuids.Add($data['ProcessGuid'])
             }
+            if ($ev.Id -eq 1 -and $ev.TimeCreated) { Add-MacroLaunch $data['Image'] $data['CommandLine'] $data['CurrentDirectory'] $ev.TimeCreated 'Sysmon event 1' }
             $data.Remove('CommandLine')
             $data.Remove('ParentCommandLine')
             [pscustomobject]@{ Id=$ev.Id; Time=$ev.TimeCreated; Data=$data }
@@ -3044,6 +3083,27 @@ try {
             $issues.Add('Sysmon history unavailable because the event log is missing.')
         } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sysmonStatus = 'No matching Windows events' }
         else { $sysmonStatus = 'Could not be read'; $issues.Add('Sysmon history could not be read.') }
+    }
+
+    $macroSecurityStatus = 'Unavailable'
+    if ($macroPaths.Count) {
+        try {
+            $securityEvents = @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4688;StartTime=$since} -MaxEvents 2000 -ErrorAction Stop)
+            $macroSecurityStatus = if ($securityEvents.Count -eq 2000) { '2,000-event limit reached' } else { 'Checked' }
+            $withArguments = 0
+            foreach ($event in $securityEvents) {
+                if ($event.Id -ne 4688 -or -not $event.TimeCreated) { continue }
+                $fields = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                if ($fields['CommandLine']) {
+                    $withArguments++
+                    Add-MacroLaunch $fields['NewProcessName'] $fields['CommandLine'] '' $event.TimeCreated 'Windows Security event 4688'
+                }
+            }
+            if (-not $withArguments -and $securityEvents.Count) { $macroSecurityStatus += ', command lines unavailable' }
+        } catch {
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $macroSecurityStatus = 'No process creation events' }
+        }
     }
 
     if (-not $FileHistoryCsv) { $FileHistoryCsv = Get-CheckerConfigPath 'file-history.csv' 'Rains Cheat Finder' }
@@ -3295,8 +3355,17 @@ try {
         '--------------'
         if ($FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
         if ($macroEvidence.Count) {
-            $macroEvidence.ToArray()
-            'Script references can indicate automation. They do not show whether it ran during a test.'
+            foreach ($entry in $macroEvidence) {
+                "$($entry.Path) | Modified $(Format-LocalTimestamp $entry.Modified) | $($entry.Details)"
+                $launch = $macroLaunches[$entry.Path]
+                if ($launch) { "  Last run seen: $(Format-LocalTimestamp $launch.At) | $($launch.Source)" }
+                elseif ($macroPaths.Contains($entry.Path)) { '  Last run seen: Unknown. No launch record naming this script was found.' }
+                else { '  Last run seen: Unknown. Per-macro execution history is unavailable for this format.' }
+            }
+            if ($macroPaths.Count) {
+                "AutoHotkey launch sources: Live processes - $macroLiveStatus | Sysmon - $sysmonStatus | Windows Security - $macroSecurityStatus"
+                'A script launch can precede any macro input. These sources do not record individual hotkey presses.'
+            }
         } else { "No matching macro patterns in $($macroFiles.Count) scripts checked." }
         if ($macroProcesses.Count) {
             'Automation programs running (context only):'

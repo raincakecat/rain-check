@@ -50,6 +50,8 @@ Verified Fabric API dependencies skip the packet heuristics. Pinned builds use S
 
 ### Macro evidence
 
+For each reported AutoHotkey script, **Last run seen** shows the newest matching process start from a running AutoHotkey process, Sysmon, or Windows Security event 4688. The process command line must identify the actual script path. Windows Security command-line auditing must already be enabled for that source to identify a script. BAM can give the interpreter's last activity time. That timestamp applies to the executable. Logitech exports and scripts without a matching launch record show **Unknown**. A launch time does not establish that a hotkey fired.
+
 The CMD full scan finds `.ahk` and `.ahk2` scripts on the same drive walk it uses to find game installs. It can pick up scripts outside Downloads, Desktop, and Minecraft folders. Drive exclusions apply, and the walk takes up to 4,096 AutoHotkey paths. The scanner also looks for these scripts, exported `.lua`, and supported Logitech Gaming Software XML in Downloads, Desktop, the AutoHotkey folder in Documents, and discovered Minecraft roots, macro folders, and config folders. It gives line numbers for repeated input, keybinds that send several inputs, and Logitech-style handlers with timing or loops. Running automation programs appear separately. Compiled, proprietary, and hardware-stored profiles can be outside coverage.
 
 ### Live process evidence
