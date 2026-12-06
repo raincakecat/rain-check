@@ -6,6 +6,8 @@ param(
     [switch]$FullScan,
     [switch]$CheatScan,
     [switch]$NoDecompile,
+    [switch]$KeepReviewZip,
+    [switch]$DetailedReport,
     [string]$CheatCatalog,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
@@ -458,6 +460,7 @@ namespace RainsAltChecker {
                             }
                         }
                         bool totem = false, click = false, packet = false, send = false;
+                        bool target = false, use = false, block = false, slot = false;
                         for (int i = 1; i < count; i++) {
                             if (tag[i] != 9 && tag[i] != 10 && tag[i] != 11) continue;
                             string owner = text[a[a[i]]] ?? "";
@@ -474,6 +477,22 @@ namespace RainsAltChecker {
                             if (member == "<init>" && owner.StartsWith("net/minecraft/", StringComparison.Ordinal) && (owner == "net/minecraft/class_2813" ||
                                 owner.EndsWith("/ClickSlotC2SPacket", StringComparison.Ordinal) ||
                                 owner.EndsWith("/ServerboundContainerClickPacket", StringComparison.Ordinal))) packet = true;
+                            if (owner.StartsWith("net/minecraft/", StringComparison.Ordinal)) {
+                                if ((owner == "net/minecraft/class_2824" || owner.EndsWith("/PlayerInteractEntityC2SPacket", StringComparison.Ordinal) ||
+                                    owner.EndsWith("/ServerboundInteractPacket", StringComparison.Ordinal)) &&
+                                    (member == "attack" || member == "createAttackPacket" || member == "method_34206")) target = true;
+                                if (member == "<init>") {
+                                    if (owner == "net/minecraft/class_2886" || owner.EndsWith("/PlayerInteractItemC2SPacket", StringComparison.Ordinal) ||
+                                        owner.EndsWith("/ServerboundUseItemPacket", StringComparison.Ordinal)) use = true;
+                                    if (owner == "net/minecraft/class_2885" || owner == "net/minecraft/class_2846" ||
+                                        owner.EndsWith("/PlayerInteractBlockC2SPacket", StringComparison.Ordinal) ||
+                                        owner.EndsWith("/ServerboundUseItemOnPacket", StringComparison.Ordinal) ||
+                                        owner.EndsWith("/PlayerActionC2SPacket", StringComparison.Ordinal) ||
+                                        owner.EndsWith("/ServerboundPlayerActionPacket", StringComparison.Ordinal)) block = true;
+                                    if (owner == "net/minecraft/class_2868" || owner.EndsWith("/UpdateSelectedSlotC2SPacket", StringComparison.Ordinal) ||
+                                        owner.EndsWith("/ServerboundSetCarriedItemPacket", StringComparison.Ordinal)) slot = true;
+                                }
+                            }
                             if ((owner == "net/minecraft/class_2535" || owner == "net/minecraft/class_634" ||
                                 owner == "net/minecraft/class_8673" ||
                                 owner.StartsWith("net/minecraft/client/network/", StringComparison.Ordinal) ||
@@ -483,6 +502,10 @@ namespace RainsAltChecker {
                         if (totem && (click || packet)) hits.Add("TOTEM|" + path);
                         else if (click) hits.Add("INVENTORY|" + path);
                         if (packet && send) hits.Add("PACKET|" + path);
+                        if (target && send) hits.Add("ATTACK|" + path);
+                        if (use && send) hits.Add("ITEMUSE|" + path);
+                        if (block && send) hits.Add("BLOCKACTION|" + path);
+                        if (slot && send) hits.Add("SLOTSELECT|" + path);
                     }
                 } catch (IOException) { hits.Add("SKIP|" + path); }
                 catch (IndexOutOfRangeException) { hits.Add("SKIP|" + path); }
@@ -682,11 +705,15 @@ namespace RainsAltChecker {
                             'TOTEM' { 'Totem reference and inventory action in the same class' }
                             'INVENTORY' { 'Inventory interaction API reference' }
                             'PACKET' { 'Inventory packet and send API in the same class' }
+                            'ATTACK' { 'Attack packet and send API in the same class' }
+                            'ITEMUSE' { 'Item-use packet and send API in the same class' }
+                            'BLOCKACTION' { 'Block interaction or player-action packet and send API in the same class' }
+                            'SLOTSELECT' { 'Hotbar-selection packet and send API in the same class' }
                         }
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
                         $codeReview.Add("$label | $class | $path")
                         if ($class -ne '(unusual class name)') {
-                            $priority = if ($kind -in 'TOTEM', 'PACKET') { 0 } else { 1 }
+                            $priority = if ($kind -in 'TOTEM', 'PACKET', 'ATTACK') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
                     }
@@ -833,10 +860,20 @@ namespace RainsAltChecker {
                     if (-not $process.WaitForExit(45000)) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
                     if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($outputZip)) { throw 'Decompiler could not create source output.' }
                 } finally { $process.Dispose() }
-                [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
-                $destination = Join-Path $DownloadsDirectory ("Rains Cheat Review " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
-                [IO.File]::Copy($outputZip, $destination)
-                $sourceReviews.Insert(0, "Decompiled source archive: $destination")
+                $sourceFile = [IO.File]::OpenRead($outputZip)
+                try {
+                    $sources = [IO.Compression.ZipArchive]::new($sourceFile, 'Read', $true)
+                    try { $javaFiles = @($sources.Entries | Where-Object FullName -like '*.java').Count }
+                    finally { $sources.Dispose() }
+                } finally { $sourceFile.Dispose() }
+                if (-not $javaFiles) { throw 'Decompiler returned no Java files.' }
+                $sourceReviews.Insert(0, "Java source reconstructed for $javaFiles selected files.")
+                if ($KeepReviewZip) {
+                    [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
+                    $destination = Join-Path $DownloadsDirectory ("Rains Cheat Review " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
+                    [IO.File]::Copy($outputZip, $destination)
+                    $sourceReviews.Insert(0, "Decompiled source archive: $destination")
+                }
             } catch {
                 $sourceReviews.Clear()
                 $issues.Add('Java source review could not complete. Bytecode evidence is still in the report.')
@@ -872,36 +909,41 @@ namespace RainsAltChecker {
             }
         } catch { $issues.Add("Launch log could not be read: $path") }
     }
+    $reviewByFile = @{}
+    foreach ($line in (@($review.ToArray()) + @($codeReview.ToArray()))) {
+        $parts = $line -split ' \| '
+        $file = $parts[-1]
+        if (-not $reviewByFile.ContainsKey($file)) { $reviewByFile[$file] = [Collections.Generic.List[string]]::new() }
+        $reviewByFile[$file].Add(($parts[0..($parts.Count-2)] -join ' | '))
+    }
+    $scanIssues = @($issues | Sort-Object -Unique)
     $report = @(
         'Rains Cheat Finder'
+        '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+        "$($found.Count) exact matches | $($identifiers.Count) ID matches | $($reviewByFile.Count) files to review"
         ''
-        'Known files (exact SHA-256 match)'
-        if ($found.Count) { $found.ToArray() } else { 'No exact hash matches in checked files.' }
-        ''
-        'Mod identifier matches'
-        if ($identifiers.Count) { $identifiers.ToArray() } else { 'No cataloged mod IDs found.' }
-        ''
-        'Needs review'
-        if ($review.Count) { $review.ToArray() } else { 'No review indicators matched.' }
-        ''
-        'Combat and inventory bytecode'
-        if ($codeReview.Count) { $codeReview.ToArray() } else { 'No supported combat or inventory call patterns found.' }
-        ''
-        'Decompiled source review'
-        if ($sourceReviews.Count) { $sourceReviews.ToArray() }
-        elseif ($NoDecompile) { 'Source decompilation disabled for this scan.' }
-        else { 'No source archive generated.' }
-        if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes. Additional indicators remain in the bytecode section.' }
-        ''
-        'Launch evidence (latest client logs)'
-        if ($loaded.Count) { $loaded.ToArray() } else { 'No matching loader entries found.' }
-        ''
-        'Archives with unexpected extensions'
-        if ($archiveNames.Count) { $archiveNames.ToArray() } else { 'None found in scanned mod folders.' }
+        if (-not ($found.Count + $identifiers.Count + $reviewByFile.Count)) { 'No catalog matches or review indicators in inspected files.' }
+        if ($found.Count) { 'Exact SHA-256 matches'; $found.ToArray(); '' }
+        if ($identifiers.Count) { 'Mod ID matches'; $identifiers.ToArray(); '' }
+        if ($reviewByFile.Count) {
+            'Files to review'
+            foreach ($file in ($reviewByFile.Keys | Sort-Object)) {
+                $file
+                foreach ($reason in ($reviewByFile[$file] | Sort-Object -Unique)) { "  $reason" }
+            }
+            ''
+        }
+        if ($loaded.Count) { 'Catalog matches in the latest launch logs'; $loaded.ToArray(); '' }
+        if ($archiveNames.Count) { 'Archives with unexpected extensions'; $archiveNames.ToArray(); '' }
+        if ($sourceReviews.Count) {
+            if ($DetailedReport) { $sourceReviews.ToArray() }
+            else { $sourceReviews | Where-Object { $_ -match '^(Java source reconstructed|Decompiled source archive):?' } }
+        }
+        if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
+        if ($DetailedReport) {
         ''
         'Mod inventory'
-        if (-not $inventory.Count) { 'No candidate files found in scanned mod folders.' }
         foreach ($mod in $inventory) {
             $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
             "$ids | $($mod.File)"
@@ -909,6 +951,7 @@ namespace RainsAltChecker {
                 $key = "$($mod.Root)|$id"
                 if ($loaderRecords.ContainsKey($key)) { "  Loader listed ID $id | $($loaderRecords[$key])" }
             }
+        }
         }
         ''
         'Coverage'
@@ -919,13 +962,17 @@ namespace RainsAltChecker {
         'Standalone filename checks: Prestige and Doomsday. Filename matches require review.'
         if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
         'A file match shows presence. A loader entry is evidence from a local log.'
-        if ($issues.Count) {
+        if ($scanIssues.Count) {
             ''
-            'Skipped or unreadable'
-            $issues | Sort-Object -Unique
+            "Scan limits and unreadable items ($($scanIssues.Count))"
+            if ($DetailedReport) { $scanIssues }
+            else {
+                $scanIssues | Select-Object -First 8
+                if ($scanIssues.Count -gt 8) { 'Use -DetailedReport to list all scan limits and the mod inventory.' }
+            }
         }
     )
-    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($review.Count + $codeReview.Count) to review"
+    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($reviewByFile.Count) files to review"
     return
 }
 $folderIndex = 0
