@@ -82,7 +82,7 @@ The default scan looks back seven days in Windows PCA, current-user BAM, Sysmon,
 
 **Windows Prefetch** adds retained executable launch times for matching files. The checker downloads and verifies the pinned PECmd release when it finds candidates and downloads are enabled. It uses temporary copies and reports access or parsing limits. If a record only gives an executable name, the report labels it a filename lead. [PECmd](https://github.com/EricZimmerman/PECmd)
 
-If Prefetch reports **Access denied by Windows**, open Command Prompt with **Run as administrator** and run the same command. The separate BAM prompt grants access only to the BAM registry reader.
+If Windows blocks Prefetch access, the checker can prompt for permission to run a small read-only helper. That helper returns only matching Prefetch files to the scanner. The parser and the rest of the scan run in the original session. Use `-NoPrefetchPrompt` to skip this prompt in scripts. Running the checker from an administrator Command Prompt also allows direct reads where Windows permits them.
 
 **Test-window timeline** lists up to 60 recent Minecraft and Windows evidence entries along with their sources. It keeps separate records that corroborate one another and lists a total when more entries match the window.
 

@@ -18,6 +18,7 @@ param(
     [string]$StandaloneRules,
     [string]$JvmClassLog,
     [switch]$NoBamPrompt,
+    [switch]$NoPrefetchPrompt,
     [switch]$ShowAllSkippedArchives,
     [switch]$ShowCoverageDetails,
     [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
@@ -3316,26 +3317,139 @@ namespace RainsAltChecker {
             Add-Timeline $At $Action $Path $Source
         }
     }
+    $readPrefetchFiles = {
+        param([string]$Directory, [string[]]$ExeNames, [string]$NamePattern)
+        $names = [Collections.Generic.HashSet[string]]::new($ExeNames,[StringComparer]::OrdinalIgnoreCase)
+        $candidates = @(foreach ($path in [IO.Directory]::EnumerateFiles($Directory,'*.pf')) {
+            if ([IO.Path]::GetFileName($path) -notmatch '^(?<exe>.+\.exe)-[a-f0-9]{8}\.pf$') { continue }
+            $name = $Matches.exe
+            if ($names.Contains($name) -or [IO.Path]::GetFileNameWithoutExtension($name) -match $NamePattern) {
+                $file = [IO.FileInfo]::new($path)
+                if (-not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $file }
+            }
+        })
+        $total = 0L
+        $records = @(foreach ($file in ($candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 256)) {
+            try {
+                $stream = [IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
+                try {
+                    $length = $stream.Length
+                    if ($length -lt 1 -or $length -gt 4MB -or $total + $length -gt 32MB) { continue }
+                    $reader = [IO.BinaryReader]::new($stream)
+                    $bytes = $reader.ReadBytes([int]$length)
+                    if ($bytes.Length -ne $length) { continue }
+                    $total += $length
+                    [pscustomobject]@{ Name=$file.Name; Bytes=$bytes }
+                } finally { $stream.Dispose() }
+            } catch {}
+        })
+        [pscustomobject]@{ Candidates=$candidates.Count; Records=$records }
+    }
+
+    function Read-ProtectedPrefetch([string[]]$ExeNames) {
+        $pipeName = 'RaincakePrefetch-' + [guid]::NewGuid().ToString('N')
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $user = $identity.User } finally { $identity.Dispose() }
+        $acl = [IO.Pipes.PipeSecurity]::new()
+        foreach ($sid in $user,([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+            $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($sid,'ReadWrite','Allow'))
+        }
+        $pipe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            [IO.Pipes.NamedPipeServerStream]::new($pipeName,'In',1,'Byte','Asynchronous',0,0,$acl)
+        } else {
+            [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName,'In',1,'Byte','Asynchronous',0,0,$acl)
+        }
+        $filterNames = @($ExeNames | Select-Object -First 256)
+        $json = ConvertTo-Json -InputObject @{ Names=$filterNames; Pattern=$standaloneNames } -Compress
+        while ([Text.Encoding]::UTF8.GetByteCount($json) -gt 4500) {
+            $filterNames = @($filterNames | Select-Object -First ([int]($filterNames.Count / 2)))
+            $json = ConvertTo-Json -InputObject @{ Names=$filterNames; Pattern=$standaloneNames } -Compress
+        }
+        $filters = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+        # The elevated process can only read matching Prefetch files, and never runs the parser or writes files.
+        $command = @"
+`$ErrorActionPreference = 'Stop'
+`$client = [IO.Pipes.NamedPipeClientStream]::new('.', '$pipeName', 'Out')
+try {
+    `$client.Connect(8000)
+    `$writer = [IO.BinaryWriter]::new(`$client)
+    try {
+        `$filter = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$filters')) | ConvertFrom-Json
+        `$dir = Join-Path ([Environment]::GetFolderPath('Windows')) 'Prefetch'
+        `$snapshot = & { $readPrefetchFiles } `$dir ([string[]]`$filter.Names) `$filter.Pattern
+        `$writer.Write([int]`$snapshot.Candidates)
+        `$writer.Write([int]`$snapshot.Records.Count)
+        foreach (`$row in `$snapshot.Records) {
+            `$writer.Write([string]`$row.Name)
+            `$writer.Write([int]`$row.Bytes.Length)
+            `$writer.Write([byte[]]`$row.Bytes)
+        }
+    } finally { `$writer.Dispose() }
+} finally { `$client.Dispose() }
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $memory = [IO.MemoryStream]::new()
+        try {
+            $connection = $pipe.WaitForConnectionAsync()
+            $hostPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+            Start-Process -FilePath $hostPath -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
+            if (-not $connection.Wait(10000)) { throw 'The elevated Prefetch reader did not connect.' }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $buffer = New-Object byte[] 65536
+            while ($true) {
+                $remaining = 25000 - [int]$timer.ElapsedMilliseconds
+                if ($remaining -le 0) { throw 'The elevated Prefetch reader timed out.' }
+                $read = $pipe.ReadAsync($buffer,0,$buffer.Length)
+                if (-not $read.Wait($remaining)) { throw 'The elevated Prefetch reader timed out.' }
+                $count = $read.Result
+                if (-not $count) { break }
+                if ($memory.Length + $count -gt 33MB) { throw 'Invalid Prefetch reader output size.' }
+                $memory.Write($buffer,0,$count)
+            }
+            $memory.Position = 0
+            $reader = [IO.BinaryReader]::new($memory)
+            $candidates = $reader.ReadInt32()
+            $count = $reader.ReadInt32()
+            if ($count -lt 0 -or $count -gt 256 -or $candidates -lt $count) { throw 'Invalid Prefetch reader record count.' }
+            $records = @(for ($i=0; $i -lt $count; $i++) {
+                $name = $reader.ReadString()
+                $size = $reader.ReadInt32()
+                if ($name -notmatch '^[^\\/:\p{C}|]+\.exe-[a-f0-9]{8}\.pf$' -or $size -lt 1 -or $size -gt 4MB) { throw 'Invalid Prefetch reader record.' }
+                $bytes = $reader.ReadBytes($size)
+                if ($bytes.Length -ne $size) { throw 'Incomplete Prefetch reader record.' }
+                [pscustomobject]@{ Name=$name; Bytes=$bytes }
+            })
+            [pscustomobject]@{ Candidates=$candidates; Records=$records; FilterLimited=($filterNames.Count -lt $ExeNames.Count) }
+        } finally { $pipe.Dispose(); $memory.Dispose() }
+    }
+
     function Read-PrefetchLaunches {
         $directory = Join-Path $env:WINDIR 'Prefetch'
         $scratch = $null
         $stage = 'listing Prefetch files'
         try {
-            $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            foreach ($path in $suspects.Keys) {
-                if ($path -like '*.exe') { [void]$names.Add([IO.Path]::GetFileName($path)) }
-            }
-            $candidates = @(foreach ($path in [IO.Directory]::EnumerateFiles($directory,'*.pf')) {
-                if ([IO.Path]::GetFileName($path) -notmatch '^(?<exe>.+\.exe)-[a-f0-9]{8}\.pf$') { continue }
-                $name = $Matches.exe
-                if ($names.Contains($name) -or [IO.Path]::GetFileNameWithoutExtension($name) -match $standaloneNames) {
-                    $file = [IO.FileInfo]::new($path)
-                    if (-not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $file }
-                }
-            })
-            $candidates = @($candidates | Sort-Object LastWriteTimeUtc -Descending)
-            if (-not $candidates.Count) { return 'No matching Prefetch files' }
+            $names = [string[]]@($suspects.Keys | Where-Object { $_ -like '*.exe' } | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
             if ($Offline) { return 'Unavailable in offline mode (Prefetch parser download skipped)' }
+            $elevatedRead = $false
+            try { $snapshot = & $readPrefetchFiles $directory $names $standaloneNames }
+            catch {
+                if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException] -or -not $interactive -or $NoPrefetchPrompt) { throw }
+                Write-Host "`n  Prefetch is protected. Approve the Windows prompt to let the checker read matching Prefetch files."
+                try {
+                    $snapshot = Read-ProtectedPrefetch $names
+                    $elevatedRead = $true
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {
+                        return 'Access denied by Windows (Prefetch permission was declined)'
+                    }
+                    return 'Unavailable (the elevated Prefetch reader did not return usable data)'
+                }
+            }
+            $access = if ($elevatedRead) { ' via the elevated reader' } else { '' }
+            $filterNote = if ($snapshot.FilterLimited) { ' Candidate executable names were capped.' } else { '' }
+            if (-not $snapshot.Candidates) { return "No matching Prefetch files found$access.$filterNote" }
+            if (-not $snapshot.Records.Count) { return "Matching Prefetch files could not be read within the scan limits$access.$filterNote" }
             $stage = 'preparing temporary files'
             $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('Raincake-Prefetch-' + [guid]::NewGuid().ToString('N')))).FullName
             $inputDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'input')).FullName
@@ -3359,15 +3473,12 @@ namespace RainsAltChecker {
                     try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
                 } finally { $package.Dispose() }
             } finally { $zipStream.Dispose(); $hash.Dispose() }
-            $total = 0L
             $copied = 0
             $stage = 'copying Prefetch files'
-            foreach ($file in ($candidates | Select-Object -First 256)) {
-                if ($file.Length -gt 4MB -or $total + $file.Length -gt 32MB) { continue }
+            foreach ($file in $snapshot.Records) {
                 try {
-                    [IO.File]::Copy($file.FullName,(Join-Path $inputDir $file.Name))
+                    [IO.File]::WriteAllBytes((Join-Path $inputDir $file.Name),$file.Bytes)
                     $copied++
-                    $total += $file.Length
                 } catch {}
             }
             if (-not $copied) { return 'Matching Prefetch files could not be copied within the scan limits' }
@@ -3382,12 +3493,12 @@ namespace RainsAltChecker {
             $stage = 'reading PECmd output'
             if (-not (Test-Path -LiteralPath $csv -PathType Leaf)) { return 'No matching Prefetch files could be decoded' }
             $results = @(Import-Csv -LiteralPath $csv)
-            $skipped = $candidates.Count - $copied
+            $skipped = $snapshot.Candidates - $copied
             $errors = 0
             foreach ($row in $results) {
                 if ($row.ParsingError -and $row.ParsingError -ne 'False') { $errors++ }
                 if ($row.ExecutableName -notmatch '^[^\\/:\p{C}|]+\.exe$' -or
-                    (-not $names.Contains($row.ExecutableName) -and [IO.Path]::GetFileNameWithoutExtension($row.ExecutableName) -notmatch $standaloneNames)) { continue }
+                    ($row.ExecutableName -notin $names -and [IO.Path]::GetFileNameWithoutExtension($row.ExecutableName) -notmatch $standaloneNames)) { continue }
                 $full = Get-LocalJavaPath ([string]$row.FullPath)
                 if ($full -and [IO.Path]::GetFileName($full) -ine $row.ExecutableName) { $full = $null }
                 $name = if ($full) { $full } else { $row.ExecutableName }
@@ -3399,7 +3510,7 @@ namespace RainsAltChecker {
                     }
                 }
             }
-            "Parsed $($results.Count) matching files. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors."
+            "Parsed $($results.Count) matching files$access. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors.$filterNote"
         } catch {
             $cause = $_.Exception.GetBaseException()
             if ($stage -eq 'listing Prefetch files' -and $cause -is [UnauthorizedAccessException]) {
