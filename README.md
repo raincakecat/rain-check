@@ -24,7 +24,9 @@ For a local run without online lookups or a decompiler download, use `AccountRep
 
 ## Mods and tools
 
-The scanner opens JAR and ZIP archives in game folders and their `mods` and `versions` directories without running them. It reads Fabric, Quilt, Forge, NeoForge, and legacy `mcmod.info` metadata. Reports distinguish a matching file hash from a matching mod ID, package, or entrypoint. The scanner also looks for cataloged Fabric mod IDs in current client logs.
+The scanner opens JAR and ZIP archives in game folders and their `mods` and `versions` directories without running them. For readable, unverified archives, it decodes JVM instructions even if the JAR has a made-up name or no mod metadata. It follows up to three direct calls between methods in the same archive. The rules look for client tick code that targets and attacks, switches slots and sends combat input, equips totems, changes aim or movement in combat, or builds and sends gameplay packets. They also look for reach-attribute writes connected to combat code and packet type checks alongside Mixin cancellation or return overrides. Findings show a class and method where available. The analysis describes code relationships. Actual execution, reflection, and calls outside the inspected archive can require other evidence.
+
+The checker also reads Fabric, Quilt, Forge, NeoForge, and legacy `mcmod.info` metadata. Reports distinguish a matching file hash from a matching mod ID, package, or entrypoint. Current client logs can show cataloged Fabric mod IDs.
 
 The mod scan follows local junctions and directory symlinks under `mods` and visits each target once. Use `-ShowCoverageDetails` for the full list of folders. For a version JAR, the size and SHA-1 must match [Mojang's version metadata](https://piston-meta.mojang.com/mc/game/version_manifest_v2.json) to skip bytecode analysis. A mismatch goes to review. An unavailable reference goes under coverage.
 
@@ -46,7 +48,7 @@ Verified Fabric API dependencies skip the packet heuristics. Pinned builds use S
 
 ### Macro evidence
 
-The scanner looks for `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Desktop, the AutoHotkey folder in Documents, and the Minecraft folders it found, including their macro and config folders. It gives line numbers for repeated input, keybinds that send several inputs, and Logitech-style event handlers with timing or loops. It checks supported Logitech Gaming Software XML exports in the same locations for sequences of inputs and delays. Running automation programs appear separately. Compiled, proprietary, and hardware-stored profiles can be outside coverage.
+The CMD full scan finds `.ahk` and `.ahk2` scripts on the same drive walk it uses to find game installs. It can pick up scripts outside Downloads, Desktop, and Minecraft folders. Drive exclusions apply, and the walk takes up to 4,096 AutoHotkey paths. The scanner also looks for these scripts, exported `.lua`, and supported Logitech Gaming Software XML in Downloads, Desktop, the AutoHotkey folder in Documents, and discovered Minecraft roots, macro folders, and config folders. It gives line numbers for repeated input, keybinds that send several inputs, and Logitech-style handlers with timing or loops. Running automation programs appear separately. Compiled, proprietary, and hardware-stored profiles can be outside coverage.
 
 ### Live process evidence
 

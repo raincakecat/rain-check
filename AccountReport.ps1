@@ -301,6 +301,8 @@ $logDirectories = @(
     }
 )
 $configuredLogDirectories = @($logDirectories)
+$driveMacroPaths = @()
+$driveMacroLimit = $false
 if ($FullScan) {
     $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
     if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
@@ -344,9 +346,10 @@ namespace RainsAltChecker {
         private static extern bool FindClose(IntPtr handle);
 
         public readonly ConcurrentBag<string> Logs = new ConcurrentBag<string>();
+        public readonly ConcurrentBag<string> AutoHotkey = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
-        public int Completed, Visited;
+        public int Completed, Visited, MacroFilesFound;
         public bool IncludeModFolders;
 
         public Task Start(string[] roots) {
@@ -389,14 +392,20 @@ namespace RainsAltChecker {
             try {
                 do {
                     string name = data.Name;
-                    if ((data.Attributes & FileAttributes.Directory) == 0 || name == "." || name == ".." ||
-                        IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
+                    if ((data.Attributes & FileAttributes.Directory) == 0) {
+                        if (IncludeModFolders && (data.Attributes & FileAttributes.ReparsePoint) == 0 &&
+                            (name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase)) &&
+                            Interlocked.Increment(ref MacroFilesFound) <= 4096) AutoHotkey.Add(prefix + name);
+                        continue;
+                    }
+                    if (name == "." || name == ".." || IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
                     string child = prefix + name;
                     if (IncludeModFolders && IsNamed(name, "mods") && IsGameFolder(directory))
                         Logs.Add(prefix + "logs");
-                    else if ((data.Attributes & FileAttributes.ReparsePoint) == 0) {
-                        if (IsNamed(name, "logs") && IsGameFolder(directory)) Logs.Add(child);
-                        else pending.Push(child);
+                    if ((data.Attributes & FileAttributes.ReparsePoint) == 0) {
+                        bool gameLogs = IsNamed(name, "logs") && IsGameFolder(directory);
+                        if (gameLogs) Logs.Add(child);
+                        if (IncludeModFolders || !gameLogs) pending.Push(child);
                     }
                 } while (FindNextFile(handle, out data));
                 return Marshal.GetLastWin32Error() == NoMoreFiles;
@@ -432,6 +441,8 @@ namespace RainsAltChecker {
     $null = $search.GetAwaiter().GetResult()
     $checkedDrives.UnionWith($scanner.Checked)
     $logDirectories += @($scanner.Logs)
+    $driveMacroPaths = @($scanner.AutoHotkey)
+    $driveMacroLimit = $scanner.MacroFilesFound -gt 4096
 }
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
@@ -441,6 +452,7 @@ if ($CheatScan) {
         $accountIssues = $issues
         $issues = [Collections.Generic.List[string]]::new()
     }
+    if ($driveMacroLimit) { $issues.Add('AutoHotkey drive discovery reached the 4,096-file limit.') }
     if (-not ('RainsAltChecker.JavaArguments' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -886,8 +898,313 @@ namespace RainsAltChecker {
             for (int i = 0; i < count; i++) Byte(reader);
         }
 
+        [Flags]
+        private enum GameAction {
+            None = 0, Tick = 1, Target = 2, Attack = 4, Use = 8, Slot = 16, Inventory = 32,
+            Input = 64, Totem = 128, Reach = 256, AttributeWrite = 512, Movement = 1024, Aim = 2048,
+            GamePacket = 4096, Send = 8192, TickRegister = 16384, TickHandler = 32768, CombatKey = 65536,
+            PacketTypeCheck = 131072, Cancel = 262144
+        }
+
+        private sealed class MethodActions {
+            public string Key, Name, Path;
+            public GameAction Actions;
+            public List<string> Calls;
+            public List<int> TickCallbacks;
+        }
+
+        private sealed class ClassSymbols {
+            public string[] Text;
+            public byte[] Tag;
+            public int[] A, B;
+            public string Name(int index) { return Text[A[index]]; }
+            public string MethodKey(int index) {
+                return Name(A[index]) + "." + Text[A[B[index]]] + Text[B[B[index]]];
+            }
+        }
+
+        private static int Int32BE(BinaryReader reader) { return (Short(reader) << 16) | Short(reader); }
+        private static int Int32BE(byte[] code, int i) {
+            return (code[i] << 24) | (code[i + 1] << 16) | (code[i + 2] << 8) | code[i + 3];
+        }
+        private static int EndOfAttribute(BinaryReader reader, int length) {
+            long end = reader.BaseStream.Position + length;
+            if (length < 0 || end > reader.BaseStream.Length) throw new InvalidDataException("Truncated class attribute.");
+            return (int)end;
+        }
+
+        private static int OpcodeEnd(byte[] code, int i) {
+            int op = code[i];
+            if (op == 170 || op == 171) {
+                int data = (i + 4) & ~3;
+                long count = op == 170 ? (long)Int32BE(code, data + 8) - Int32BE(code, data + 4) + 1 : Int32BE(code, data + 4);
+                long end = data + (op == 170 ? 12 : 8) + count * (op == 170 ? 4 : 8);
+                if (count < 0 || end > code.Length) throw new InvalidDataException("Invalid switch table.");
+                return (int)end;
+            }
+            if (op == 196) {
+                int nested = code[i + 1];
+                if (nested == 132) return i + 6;
+                if ((nested >= 21 && nested <= 25) || (nested >= 54 && nested <= 58) || nested == 169) return i + 4;
+                throw new InvalidDataException("Invalid wide instruction.");
+            }
+            if (op == 185 || op == 186 || op == 200 || op == 201) return i + 5;
+            if (op == 197) return i + 4;
+            if (op == 17 || op == 19 || op == 20 || op == 132 || (op >= 153 && op <= 168) ||
+                (op >= 178 && op <= 184) || op == 187 || op == 189 || op == 192 || op == 193 || op == 198 || op == 199) return i + 3;
+            if (op == 16 || op == 18 || (op >= 21 && op <= 25) || (op >= 54 && op <= 58) || op == 169 || op == 188) return i + 2;
+            if (op > 201) throw new InvalidDataException("Reserved bytecode instruction.");
+            return i + 1;
+        }
+
+        private static GameAction IdentifyAction(string owner, string name, int opcode) {
+            if ((owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
+                 owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable") &&
+                (name == "cancel" || name == "setReturnValue")) return GameAction.Cancel;
+            if (owner == "net/fabricmc/fabric/api/event/Event" && name == "register") return GameAction.TickRegister;
+            if (owner == "net/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents" &&
+                (name == "START_CLIENT_TICK" || name == "END_CLIENT_TICK")) return GameAction.Tick;
+            if (!owner.StartsWith("net/minecraft/", StringComparison.Ordinal)) return GameAction.None;
+            bool write = opcode == 179 || opcode == 181;
+            if ((owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") &&
+                (name == "field_8288" || name == "TOTEM_OF_UNDYING")) return GameAction.Totem;
+            if ((owner == "net/minecraft/class_5134" || owner.EndsWith("/EntityAttributes", StringComparison.Ordinal) ||
+                 owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
+                (name == "field_47759" || name == "ENTITY_INTERACTION_RANGE" || name == "PLAYER_ENTITY_INTERACTION_RANGE")) return GameAction.Reach;
+            if (owner == "net/minecraft/class_310" || owner == "net/minecraft/client/MinecraftClient" || owner == "net/minecraft/client/Minecraft") {
+                if (name == "field_1765" || name == "field_1692" || name == "crosshairTarget" || name == "targetedEntity" ||
+                    name == "hitResult" || name == "crosshairPickEntity") return GameAction.Target;
+                if (name == "method_1536" || name == "doAttack" || name == "startAttack") return GameAction.Attack;
+                if (name == "method_1583" || name == "doItemUse" || name == "startUseItem") return GameAction.Use;
+            }
+            if (owner == "net/minecraft/class_636" || owner.EndsWith("/ClientPlayerInteractionManager", StringComparison.Ordinal) ||
+                owner.EndsWith("/MultiPlayerGameMode", StringComparison.Ordinal)) {
+                if (name == "method_2918" || name == "method_75407" || name == "attackEntity" || name == "attackWithPiercingWeapon" || name == "attack") return GameAction.Attack;
+                if (name == "method_2919" || name == "interactItem" || name == "useItem") return GameAction.Use;
+                if (name == "method_2906" || name == "clickSlot" || name == "handleInventoryMouseClick") return GameAction.Inventory;
+            }
+            if (owner == "net/minecraft/class_1661" || owner.EndsWith("/PlayerInventory", StringComparison.Ordinal) ||
+                owner == "net/minecraft/world/entity/player/Inventory") {
+                if (name == "method_61496" || name == "setSelectedSlot" || name == "setSelectedItemSlot" ||
+                    (write && (name == "field_7545" || name == "selectedSlot" || name == "selected"))) return GameAction.Slot;
+            }
+            if ((owner == "net/minecraft/class_304" || owner.EndsWith("/KeyBinding", StringComparison.Ordinal) ||
+                 owner.EndsWith("/KeyMapping", StringComparison.Ordinal)) &&
+                (name == "method_23481" || name == "setPressed" || name == "setDown" || name == "onKeyPressed")) return GameAction.Input;
+            if ((owner == "net/minecraft/class_315" || owner.EndsWith("/GameOptions", StringComparison.Ordinal) ||
+                 owner == "net/minecraft/client/Options") &&
+                (name == "field_1886" || name == "field_1904" || name == "attackKey" || name == "useKey" || name == "keyAttack" || name == "keyUse")) return GameAction.CombatKey;
+            if ((owner == "net/minecraft/class_1324" || owner.EndsWith("/EntityAttributeInstance", StringComparison.Ordinal) ||
+                 owner.EndsWith("/AttributeInstance", StringComparison.Ordinal)) && (name == "method_6192" || name == "setBaseValue")) return GameAction.AttributeWrite;
+            if (owner == "net/minecraft/class_1297" || owner == "net/minecraft/class_746" || owner == "net/minecraft/class_1657" ||
+                owner.EndsWith("/Entity", StringComparison.Ordinal) || owner.EndsWith("/LocalPlayer", StringComparison.Ordinal) ||
+                owner.EndsWith("/ClientPlayerEntity", StringComparison.Ordinal) || owner.EndsWith("/PlayerEntity", StringComparison.Ordinal)) {
+                if (name == "method_36456" || name == "method_36457" || name == "setYaw" || name == "setPitch" || name == "setYRot" || name == "setXRot") return GameAction.Aim;
+                if (name == "method_18799" || name == "method_18800" || name == "setVelocity" || name == "setDeltaMovement") return GameAction.Movement;
+            }
+            if ((owner == "net/minecraft/class_2535" || owner == "net/minecraft/class_634" || owner == "net/minecraft/class_8673" ||
+                 owner.EndsWith("/Connection", StringComparison.Ordinal) || owner.EndsWith("/ClientConnection", StringComparison.Ordinal) ||
+                 owner.EndsWith("/ClientPacketListener", StringComparison.Ordinal) || owner.EndsWith("/ClientPlayNetworkHandler", StringComparison.Ordinal)) &&
+                (name == "method_10743" || name == "method_52787" || name == "send" || name == "sendPacket")) return GameAction.Send;
+            if ((name == "<init>" || name == "attack" || name == "createAttackPacket" || name == "method_34206") &&
+                (owner == "net/minecraft/class_2824" || owner == "net/minecraft/class_2813" || owner == "net/minecraft/class_2886" ||
+                 owner == "net/minecraft/class_2868" || owner.EndsWith("/ServerboundInteractPacket", StringComparison.Ordinal) ||
+                 owner.EndsWith("/ServerboundContainerClickPacket", StringComparison.Ordinal) || owner.EndsWith("/ServerboundUseItemPacket", StringComparison.Ordinal) ||
+                 owner.EndsWith("/ServerboundSetCarriedItemPacket", StringComparison.Ordinal) || owner.EndsWith("/PlayerInteractEntityC2SPacket", StringComparison.Ordinal) ||
+                 owner.EndsWith("/ClickSlotC2SPacket", StringComparison.Ordinal) || owner.EndsWith("/PlayerInteractItemC2SPacket", StringComparison.Ordinal) ||
+                 owner.EndsWith("/UpdateSelectedSlotC2SPacket", StringComparison.Ordinal))) return GameAction.GamePacket;
+            return GameAction.None;
+        }
+
+        private static MethodActions ReadMethodCode(BinaryReader reader, ClassSymbols symbols, string owner, string name, string descriptor, string path) {
+            Skip(reader, 4); // max_stack and max_locals
+            int length = Int32BE(reader);
+            if (length <= 0 || length > 65535 || length > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException("Invalid code length.");
+            byte[] code = reader.ReadBytes(length);
+            var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path };
+            for (int i = 0; i < code.Length;) {
+                int next = OpcodeEnd(code, i);
+                if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
+                int op = code[i];
+                if (op >= 178 && op <= 185) {
+                    int index = (code[i + 1] << 8) | code[i + 2];
+                    string targetOwner = symbols.Name(symbols.A[index]);
+                    int signature = symbols.B[index];
+                    string target = symbols.Text[symbols.A[signature]];
+                    string type = symbols.Text[symbols.B[signature]];
+                    if (targetOwner == null || target == null || type == null) throw new InvalidDataException("Invalid bytecode reference.");
+                    method.Actions |= IdentifyAction(targetOwner, target, op);
+                    if (op >= 182 && !targetOwner.StartsWith("java/", StringComparison.Ordinal) && !targetOwner.StartsWith("net/minecraft/", StringComparison.Ordinal)) {
+                        if (method.Calls == null) method.Calls = new List<string>();
+                        if (method.Calls.Count < 48) method.Calls.Add(targetOwner + "." + target + type);
+                    }
+                } else if (op == 186) {
+                    int index = (code[i + 1] << 8) | code[i + 2];
+                    string type = symbols.Text[symbols.B[symbols.B[index]]];
+                    if (type != null && (type.EndsWith("Lnet/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents$StartTick;", StringComparison.Ordinal) ||
+                        type.EndsWith("Lnet/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents$EndTick;", StringComparison.Ordinal))) {
+                        if (method.TickCallbacks == null) method.TickCallbacks = new List<int>();
+                        method.TickCallbacks.Add(symbols.A[index]);
+                    }
+                } else if (op == 192 || op == 193) {
+                    string type = symbols.Name((code[i + 1] << 8) | code[i + 2]);
+                    if (type != null && (type.StartsWith("net/minecraft/network/packet/c2s/play/", StringComparison.Ordinal) ||
+                        type.StartsWith("net/minecraft/network/protocol/game/Serverbound", StringComparison.Ordinal) ||
+                        type == "net/minecraft/class_2824" || type == "net/minecraft/class_2813" || type == "net/minecraft/class_2886" ||
+                        type == "net/minecraft/class_2868" || type == "net/minecraft/class_2828")) method.Actions |= GameAction.PacketTypeCheck;
+                }
+                i = next;
+            }
+            return method;
+        }
+
+        private static void ReadClassMethods(BinaryReader reader, ClassSymbols symbols, string path,
+            Dictionary<string, MethodActions> methods, HashSet<string> tickTargets) {
+            Short(reader); // access flags
+            string owner = symbols.Name(Short(reader));
+            Short(reader); // superclass
+            int interfaces = Short(reader);
+            bool tickListener = false;
+            for (int i = 0; i < interfaces; i++) {
+                string type = symbols.Name(Short(reader));
+                if (type == "net/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents$StartTick" ||
+                    type == "net/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents$EndTick") tickListener = true;
+            }
+            int fields = Short(reader);
+            for (int i = 0; i < fields; i++) {
+                Skip(reader, 6);
+                int attributes = Short(reader);
+                for (int j = 0; j < attributes; j++) {
+                    Short(reader);
+                    reader.BaseStream.Position = EndOfAttribute(reader, Int32BE(reader));
+                }
+            }
+            var parsed = new List<MethodActions>();
+            var callbacks = new HashSet<int>();
+            int count = Short(reader);
+            for (int i = 0; i < count; i++) {
+                Short(reader);
+                string name = symbols.Text[Short(reader)], descriptor = symbols.Text[Short(reader)];
+                int attributes = Short(reader);
+                for (int j = 0; j < attributes; j++) {
+                    string attribute = symbols.Text[Short(reader)];
+                    int end = EndOfAttribute(reader, Int32BE(reader));
+                    if (attribute == "Code") {
+                        var method = ReadMethodCode(reader, symbols, owner, name, descriptor, path);
+                        if (reader.BaseStream.Position > end) throw new InvalidDataException("Code exceeded its attribute.");
+                        if ((tickListener && (name == "onStartTick" || name == "onEndTick")) ||
+                            descriptor == "(Lnet/minecraftforge/event/TickEvent$ClientTickEvent;)V" ||
+                            descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Pre;)V" ||
+                            descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Post;)V") method.Actions |= GameAction.TickHandler;
+                        if (method.TickCallbacks != null && Has(method.Actions, GameAction.Tick | GameAction.TickRegister)) callbacks.UnionWith(method.TickCallbacks);
+                        parsed.Add(method);
+                    }
+                    reader.BaseStream.Position = end;
+                }
+            }
+            int classAttributes = Short(reader);
+            for (int i = 0; i < classAttributes && callbacks.Count > 0; i++) {
+                string attribute = symbols.Text[Short(reader)];
+                int end = EndOfAttribute(reader, Int32BE(reader));
+                if (attribute == "BootstrapMethods") {
+                    int bootstrapCount = Short(reader);
+                    for (int j = 0; j < bootstrapCount; j++) {
+                        int bootstrap = symbols.A[Short(reader)];
+                        int args = Short(reader);
+                        bool lambda = callbacks.Contains(j) && symbols.MethodKey(bootstrap).StartsWith("java/lang/invoke/LambdaMetafactory.", StringComparison.Ordinal);
+                        for (int k = 0; k < args; k++) {
+                            int argument = Short(reader);
+                            if (lambda && k == 1 && symbols.Tag[argument] == 15) tickTargets.Add(symbols.MethodKey(symbols.A[argument]));
+                        }
+                    }
+                    if (reader.BaseStream.Position > end) throw new InvalidDataException("Invalid bootstrap table.");
+                }
+                reader.BaseStream.Position = end;
+            }
+            foreach (var method in parsed) if (!methods.ContainsKey(method.Key)) methods.Add(method.Key, method);
+        }
+
+        private static bool Has(GameAction actions, GameAction required) { return (actions & required) == required; }
+
+        private static GameAction BehaviorActions(string behavior) {
+            switch (behavior) {
+                case "TICKATTACK": return GameAction.Target | GameAction.Attack;
+                case "TICKTOTEM": return GameAction.Totem | GameAction.Inventory;
+                case "TICKSWAP": return GameAction.Slot | GameAction.Attack | GameAction.Use | GameAction.Input | GameAction.Target;
+                case "TICKINPUT": return GameAction.CombatKey | GameAction.Input | GameAction.Target;
+                case "AIMATTACK": return GameAction.Aim | GameAction.Target | GameAction.Attack;
+                case "REACHWRITE": return GameAction.Reach | GameAction.AttributeWrite;
+                case "MOVECOMBAT": return GameAction.Movement | GameAction.Target | GameAction.Attack;
+                case "TICKPACKET": return GameAction.GamePacket | GameAction.Send;
+                case "PACKETFILTER": return GameAction.PacketTypeCheck | GameAction.Cancel;
+                default: return GameAction.None;
+            }
+        }
+
+        private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
+            var actions = new Dictionary<string, GameAction>(StringComparer.Ordinal);
+            GameAction observed = GameAction.None;
+            foreach (var method in methods.Values) {
+                actions[method.Key] = method.Actions;
+                observed |= method.Actions;
+            }
+            if (tickTargets.Count == 0 && !Has(observed, GameAction.TickHandler) &&
+                !Has(observed, GameAction.Reach | GameAction.AttributeWrite) && !Has(observed, GameAction.PacketTypeCheck | GameAction.Cancel)) return;
+            // Three synchronous passes keep cycles bounded and allow helpers in other classes of the same archive.
+            for (int depth = 0; depth < 3; depth++) {
+                var next = new Dictionary<string, GameAction>(methods.Count, StringComparer.Ordinal);
+                foreach (var method in methods.Values) {
+                    GameAction combined = actions[method.Key];
+                    GameAction called;
+                    if (method.Calls != null) {
+                        foreach (var call in method.Calls) if (actions.TryGetValue(call, out called)) combined |= called & ~(GameAction.Tick | GameAction.TickRegister | GameAction.TickHandler);
+                    }
+                    next.Add(method.Key, combined);
+                }
+                actions = next;
+            }
+            var reported = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var method in methods.Values) {
+                GameAction flags = actions[method.Key];
+                bool tick = tickTargets.Contains(method.Key) || Has(method.Actions, GameAction.TickHandler);
+                bool packetFilter = Has(flags, GameAction.PacketTypeCheck | GameAction.Cancel) &&
+                    method.Key.IndexOf("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo", StringComparison.Ordinal) >= 0;
+                if (!tick && !packetFilter && !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
+                string evidence = method.Path + "|" + method.Name;
+                var signals = new List<string>();
+                if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
+                if (tick && Has(flags, GameAction.Totem | GameAction.Inventory)) signals.Add("TICKTOTEM");
+                if (tick && Has(flags, GameAction.Slot) && ((flags & (GameAction.Attack | GameAction.Use)) != 0) && ((flags & (GameAction.Target | GameAction.Input)) != 0)) signals.Add("TICKSWAP");
+                if (tick && Has(flags, GameAction.CombatKey | GameAction.Input | GameAction.Target)) signals.Add("TICKINPUT");
+                if (tick && Has(flags, GameAction.Aim | GameAction.Target | GameAction.Attack)) signals.Add("AIMATTACK");
+                if (Has(flags, GameAction.Reach | GameAction.AttributeWrite) && (tick || Has(flags, GameAction.Target | GameAction.Attack))) signals.Add("REACHWRITE");
+                if (tick && Has(flags, GameAction.Movement | GameAction.Target | GameAction.Attack)) signals.Add("MOVECOMBAT");
+                if (tick && Has(flags, GameAction.GamePacket | GameAction.Send) && (flags & (GameAction.Input | GameAction.Slot | GameAction.Target)) != 0) signals.Add("TICKPACKET");
+                if (packetFilter) signals.Add("PACKETFILTER");
+                foreach (var kind in signals) {
+                    if (reported.Count == 120) { hits.Add("METHODLIMIT"); return; }
+                    if (!reported.Add(kind + "|" + evidence)) continue;
+                    string helper = "";
+                    GameAction called;
+                    GameAction relevant = BehaviorActions(kind);
+                    if (method.Calls != null) {
+                        foreach (var call in method.Calls) {
+                            if (actions.TryGetValue(call, out called) && (called & ~method.Actions & relevant) != 0) {
+                                helper = " via " + methods[call].Name;
+                                break;
+                            }
+                        }
+                    }
+                    hits.Add(kind + "|" + evidence + helper);
+                }
+            }
+        }
+
         public static string[] FindCombatCode(ZipArchive archive) {
             var hits = new List<string>();
+            var methods = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
+            var tickTargets = new HashSet<string>(StringComparer.Ordinal);
+            bool methodLimit = false;
             long bytes = 0;
             int classes = 0;
             foreach (var entry in archive.Entries) {
@@ -899,7 +1216,10 @@ namespace RainsAltChecker {
                 }
                 if (entry.Length > 512 * 1024) { hits.Add("SKIP|" + path); continue; }
                 try {
-                    using (var reader = new BinaryReader(entry.Open())) {
+                    byte[] content;
+                    using (var input = new BinaryReader(entry.Open())) content = input.ReadBytes((int)entry.Length + 1);
+                    if (content.Length != entry.Length) throw new InvalidDataException("Class length mismatch.");
+                    using (var reader = new BinaryReader(new MemoryStream(content, false))) {
                         if (Short(reader) != 0xCAFE || Short(reader) != 0xBABE) continue;
                         Skip(reader, 4);
                         int count = Short(reader);
@@ -921,7 +1241,7 @@ namespace RainsAltChecker {
                                     a[i] = Short(reader); b[i] = Short(reader); break;
                                 case 3: case 4: Skip(reader, 4); break;
                                 case 5: case 6: Skip(reader, 8); i++; break;
-                                case 15: Skip(reader, 3); break;
+                                case 15: Byte(reader); a[i] = Short(reader); break;
                                 default: throw new InvalidDataException("Invalid constant pool tag.");
                             }
                         }
@@ -1034,10 +1354,15 @@ namespace RainsAltChecker {
                         if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
                         if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
                         if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
+                        if (methods.Count < 40000) ReadClassMethods(reader, new ClassSymbols { Text = text, Tag = tag, A = a, B = b }, path, methods, tickTargets);
+                        else methodLimit = true;
                     }
                 } catch (IOException) { hits.Add("SKIP|" + path); }
+                catch (InvalidDataException) { hits.Add("SKIP|" + path); }
                 catch (IndexOutOfRangeException) { hits.Add("SKIP|" + path); }
             }
+            if (methodLimit) hits.Add("METHODLIMIT");
+            ReportMethodBehaviors(methods, tickTargets, hits);
             return hits.ToArray();
         }
         public static bool[] FindPackages(ZipArchive archive, string[] prefixes) {
@@ -1148,6 +1473,15 @@ namespace RainsAltChecker {
     $archiveNames = [Collections.Generic.List[string]]::new()
     $nestedInspected = 0
     $codeLabels = @{
+        TICKATTACK = 'Bytecode behavior: target access and attack from a client tick'
+        TICKTOTEM = 'Bytecode behavior: totem access and inventory action from a client tick'
+        TICKSWAP = 'Bytecode behavior: slot switching with combat or use input from a client tick'
+        TICKINPUT = 'Bytecode behavior: attack or use key changes with targeting from a client tick'
+        AIMATTACK = 'Bytecode behavior: aim changes with target access and attacks from a client tick'
+        REACHWRITE = 'Bytecode behavior: reach attribute and attribute write in connected game code'
+        MOVECOMBAT = 'Bytecode behavior: movement changes with targeting and attacks from a client tick'
+        TICKPACKET = 'Bytecode behavior: gameplay packet creation and send from a client tick'
+        PACKETFILTER = 'Bytecode behavior: gameplay packet type check and Mixin cancellation or return override'
         MACE = 'Mace references with combat control and automated slot or input signals in the same class'
         SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
         TOTEM = 'Totem reference and inventory action in the same class'
@@ -1480,12 +1814,13 @@ namespace RainsAltChecker {
                     }
                 }
                 $nestedHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested))
-                if ($nestedHits -match '^(?!SKIP|LIMIT)' -and (Test-FabricReference $nested)) {
+                if ($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and (Test-FabricReference $nested)) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $OuterPath > $location")
                 } else {
                     foreach ($hit in $nestedHits) {
-                        $kind, $class = $hit.Split('|', 2)
-                        if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\r\n|]', '_') | $OuterPath") }
+                        $kind, $class, $method = $hit.Split('|', 3)
+                        $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
+                        if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
                     }
                     $packages = [RainsAltChecker.ArchiveIndicators]::FindPackages($nested, $prefixes)
@@ -1536,86 +1871,94 @@ namespace RainsAltChecker {
         if ([Environment]::GetFolderPath('MyDocuments')) { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AutoHotkey' }
         foreach ($root in $roots) { $root; Join-Path $root 'macros'; Join-Path $root 'config' }
     ) | Where-Object { $_ } | Sort-Object -Unique
-    foreach ($folder in $macroFolders) {
+    $macroCandidates = @(
+        $driveMacroPaths
+        foreach ($folder in $macroFolders) {
+            try {
+                if (Test-Path -LiteralPath $folder -PathType Container) {
+                    Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.lua','.xml' | Select-Object -ExpandProperty FullName
+                }
+            } catch { $issues.Add("Macro scripts could not be listed: $folder") }
+        }
+    )
+    foreach ($scriptPath in ($macroCandidates | Sort-Object -Unique)) {
         try {
-            if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
-            foreach ($script in (Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.lua','.xml')) {
-                if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
-                if ($script.Length -gt 256KB) { $issues.Add("Macro script skipped above 256 KiB: $($script.FullName)"); continue }
-                if ($script.Extension -ieq '.xml') {
-                    $settings = [Xml.XmlReaderSettings]::new()
-                    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
-                    $settings.XmlResolver = $null
-                    $settings.MaxCharactersInDocument = 262144
+            $script = Get-Item -LiteralPath $scriptPath
+            if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
+            if ($script.Length -gt 256KB) { $issues.Add("Macro script skipped above 256 KiB: $($script.FullName)"); continue }
+            if ($script.Extension -ieq '.xml') {
+                $settings = [Xml.XmlReaderSettings]::new()
+                $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+                $settings.XmlResolver = $null
+                $settings.MaxCharactersInDocument = 262144
+                try {
+                    $xml = [Xml.XmlReader]::Create($script.FullName, $settings)
                     try {
-                        $xml = [Xml.XmlReader]::Create($script.FullName, $settings)
-                        try {
-                            $document = [Xml.XmlDocument]::new()
-                            $document.XmlResolver = $null
-                            $document.Load($xml)
-                            foreach ($profile in $document.SelectNodes("//*[local-name()='profile' and namespace-uri()='http://www.logitech.com/Cassandra/2010.1/Profile']")) {
-                                foreach ($macro in $profile.SelectNodes(".//*[local-name()='macro']")) {
-                                    $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
-                                    $delays = $macro.SelectNodes(".//*[local-name()='delay' or local-name()='pause' or @delay]")
-                                    if ($steps.Count -ge 2 -and $delays.Count) {
-                                        $macroEvidence.Add("$($script.FullName) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
-                                        break
-                                    }
+                        $document = [Xml.XmlDocument]::new()
+                        $document.XmlResolver = $null
+                        $document.Load($xml)
+                        foreach ($profile in $document.SelectNodes("//*[local-name()='profile' and namespace-uri()='http://www.logitech.com/Cassandra/2010.1/Profile']")) {
+                            foreach ($macro in $profile.SelectNodes(".//*[local-name()='macro']")) {
+                                $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
+                                $delays = $macro.SelectNodes(".//*[local-name()='delay' or local-name()='pause' or @delay]")
+                                if ($steps.Count -ge 2 -and $delays.Count) {
+                                    $macroEvidence.Add("$($script.FullName) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
+                                    break
                                 }
                             }
-                        } finally { $xml.Dispose() }
-                    } catch [Xml.XmlException] {}
-                    continue
-                }
-                $lines = [IO.File]::ReadAllLines($script.FullName)
-                if ($script.Extension -ieq '.lua') {
-                    $eventLine = 0; $actionLine = 0; $scheduleLine = 0
-                    for ($line = 0; $line -lt $lines.Length; $line++) {
-                        if ($lines[$line] -match '^\s*--') { continue }
-                        if ($lines[$line] -match '^\s*function\s+OnEvent\s*\(' -and -not $eventLine) { $eventLine = $line + 1 }
-                        if ($lines[$line] -match '\b(?:PressAndReleaseMouseButton|PressMouseButton|PressAndReleaseKey|PressKey)\s*\(' -and -not $actionLine) { $actionLine = $line + 1 }
-                        if ($lines[$line] -match '^\s*(?:repeat\b|while\b|for\b)|\bSleep\s*\(' -and -not $scheduleLine) { $scheduleLine = $line + 1 }
-                    }
-                    if ($eventLine -and $actionLine -and $scheduleLine) {
-                        $macroEvidence.Add("$($script.FullName) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
-                    }
-                    continue
-                }
-                $repeat = 0; $click = 0; $keyboard = 0; $minecraftContext = 0; $hotkey = 0
-                $actionLines = [Collections.Generic.List[int]]::new()
-                $sequence = 0
-                $inComment = $false
-                for ($line = 0; $line -lt $lines.Length; $line++) {
-                    $statement = $lines[$line].Trim()
-                    if ($inComment) { if ($statement -match '\*/') { $inComment = $false }; continue }
-                    if ($statement.StartsWith('/*')) { $inComment = $statement -notmatch '\*/'; continue }
-                    if ($statement -match '^(?:;|/\*|\*)') { continue }
-                    if ($statement -match '^[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::' -and -not $hotkey) { $hotkey = $line + 1 }
-                    if ($statement -match '(?i)\b(?:SetTimer|Loop|While)\b' -and -not $repeat) { $repeat = $line + 1 }
-                    $clickCommand = $statement -match '(?i)\b(?:Click|MouseClick|ControlClick)(?:\s*[,(]|\s*$)|\{[LRM]Button\b'
-                    $sendCommand = $statement -match '(?i)\b(?:Send|SendInput|SendEvent|ControlSend)(?:\s*[,(]|\s+["'']|\s*$)'
-                    if ($clickCommand -and -not $click) { $click = $line + 1 }
-                    if ($sendCommand -and -not $keyboard) { $keyboard = $line + 1 }
-                    if ($clickCommand -or $sendCommand) { $actionLines.Add($line + 1) }
-                    if ($sendCommand -and ([regex]::Matches($statement, '\{[^{}]+\}').Count -ge 2 -or $statement -match '\{[^{}]+\s(?:[2-9]|[1-9][0-9]+)\}')) {
-                        if (-not $sequence) { $sequence = $line + 1 }
-                    }
-                    if ($statement -match '(?i)^(?:#HotIf|#IfWinActive|#If)\b.*\b(?:Minecraft|Lunar Client|Prism Launcher)\b' -and -not $minecraftContext) { $minecraftContext = $line + 1 }
-                }
-                if ($repeat -and ($click -or $keyboard)) {
-                    $description = if ($click) { "Repeated-click indicators at lines $repeat and $click" } else { "Repeated-keyboard-input indicators at lines $repeat and $keyboard" }
-                    if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                    $macroEvidence.Add("$($script.FullName) | $description")
-                } elseif ($hotkey -and ($actionLines.Count -ge 2 -or $sequence)) {
-                    $inputLines = if ($sequence) { [string]$sequence } else { $actionLines[0..1] -join ', ' }
-                    $description = "Hotkey definition at line $hotkey | Multiple synthetic input indicators at lines $inputLines"
-                    if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                    $macroEvidence.Add("$($script.FullName) | $description")
-                } elseif ($minecraftContext -and ($click -or $keyboard)) {
-                    $macroEvidence.Add("$($script.FullName) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
-                }
+                        }
+                    } finally { $xml.Dispose() }
+                } catch [Xml.XmlException] {}
+                continue
             }
-        } catch { $issues.Add("Macro scripts could not be checked: $folder") }
+            $lines = [IO.File]::ReadAllLines($script.FullName)
+            if ($script.Extension -ieq '.lua') {
+                $eventLine = 0; $actionLine = 0; $scheduleLine = 0
+                for ($line = 0; $line -lt $lines.Length; $line++) {
+                    if ($lines[$line] -match '^\s*--') { continue }
+                    if ($lines[$line] -match '^\s*function\s+OnEvent\s*\(' -and -not $eventLine) { $eventLine = $line + 1 }
+                    if ($lines[$line] -match '\b(?:PressAndReleaseMouseButton|PressMouseButton|PressAndReleaseKey|PressKey)\s*\(' -and -not $actionLine) { $actionLine = $line + 1 }
+                    if ($lines[$line] -match '^\s*(?:repeat\b|while\b|for\b)|\bSleep\s*\(' -and -not $scheduleLine) { $scheduleLine = $line + 1 }
+                }
+                if ($eventLine -and $actionLine -and $scheduleLine) {
+                    $macroEvidence.Add("$($script.FullName) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
+                }
+                continue
+            }
+            $repeat = 0; $click = 0; $keyboard = 0; $minecraftContext = 0; $hotkey = 0
+            $actionLines = [Collections.Generic.List[int]]::new()
+            $sequence = 0
+            $inComment = $false
+            for ($line = 0; $line -lt $lines.Length; $line++) {
+                $statement = $lines[$line].Trim()
+                if ($inComment) { if ($statement -match '\*/') { $inComment = $false }; continue }
+                if ($statement.StartsWith('/*')) { $inComment = $statement -notmatch '\*/'; continue }
+                if ($statement -match '^(?:;|/\*|\*)') { continue }
+                if ($statement -match '^[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::' -and -not $hotkey) { $hotkey = $line + 1 }
+                if ($statement -match '(?i)\b(?:SetTimer|Loop|While)\b' -and -not $repeat) { $repeat = $line + 1 }
+                $clickCommand = $statement -match '(?i)\b(?:Click|MouseClick|ControlClick)(?:\s*[,(]|\s*$)|\{[LRM]Button\b'
+                $sendCommand = $statement -match '(?i)\b(?:Send|SendInput|SendEvent|ControlSend)(?:\s*[,(]|\s+["'']|\s*$)'
+                if ($clickCommand -and -not $click) { $click = $line + 1 }
+                if ($sendCommand -and -not $keyboard) { $keyboard = $line + 1 }
+                if ($clickCommand -or $sendCommand) { $actionLines.Add($line + 1) }
+                if ($sendCommand -and ([regex]::Matches($statement, '\{[^{}]+\}').Count -ge 2 -or $statement -match '\{[^{}]+\s(?:[2-9]|[1-9][0-9]+)\}')) {
+                    if (-not $sequence) { $sequence = $line + 1 }
+                }
+                if ($statement -match '(?i)^(?:#HotIf|#IfWinActive|#If)\b.*\b(?:Minecraft|Lunar Client|Prism Launcher)\b' -and -not $minecraftContext) { $minecraftContext = $line + 1 }
+            }
+            if ($repeat -and ($click -or $keyboard)) {
+                $description = if ($click) { "Repeated-click indicators at lines $repeat and $click" } else { "Repeated-keyboard-input indicators at lines $repeat and $keyboard" }
+                if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
+                $macroEvidence.Add("$($script.FullName) | $description")
+            } elseif ($hotkey -and ($actionLines.Count -ge 2 -or $sequence)) {
+                $inputLines = if ($sequence) { [string]$sequence } else { $actionLines[0..1] -join ', ' }
+                $description = "Hotkey definition at line $hotkey | Multiple synthetic input indicators at lines $inputLines"
+                if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
+                $macroEvidence.Add("$($script.FullName) | $description")
+            } elseif ($minecraftContext -and ($click -or $keyboard)) {
+                $macroEvidence.Add("$($script.FullName) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
+            }
+        } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
     $macroProcesses = @(Get-Process -ErrorAction SilentlyContinue | Where-Object ProcessName -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$' |
         Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
@@ -1727,21 +2070,23 @@ namespace RainsAltChecker {
                 $bytecodeHits = @()
                 if (-not $knownLibrary) {
                     $bytecodeHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive))
-                    if ($bytecodeHits -match '^(?!SKIP|LIMIT)' -and
+                    if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and
                         (Test-FabricReference $archive)) { $knownLibrary = $true }
                 }
                 if ($knownLibrary) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $path")
                 } else {
                     foreach ($hit in $bytecodeHits) {
-                        $kind, $class = $hit.Split('|', 2)
+                        $kind, $class, $method = $hit.Split('|', 3)
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
+                        if ($kind -eq 'METHODLIMIT') { $issues.Add("Method behavior inspection limit reached: $path"); continue }
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
                         $label = $codeLabels[$kind]
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
-                        $codeReview.Add("$label | $class | $path")
+                        $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
+                        $codeReview.Add("$label | $class$routine | $path")
                         if ($class -ne '(unusual class name)' -and -not $duplicate) {
-                            $priority = if ($kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
+                            $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
                     }
@@ -2133,6 +2478,7 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
             '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
@@ -2182,6 +2528,7 @@ namespace RainsAltChecker {
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
+            '^Bytecode behavior:' { $parts[0]; break }
             '^Mace references with combat control' { 'Mace combat automation indicators'; break }
             '^Spear references with combat control' { 'Spear combat automation indicators'; break }
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
@@ -2624,6 +2971,7 @@ try {
         ''
         'Macro evidence'
         '--------------'
+        if ($FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
         if ($macroEvidence.Count) {
             $macroEvidence.ToArray()
             'Script references can indicate automation. They do not show whether it ran during a test.'
