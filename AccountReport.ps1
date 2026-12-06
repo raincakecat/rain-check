@@ -1589,7 +1589,9 @@ namespace RainsAltChecker {
                         $verifiedVanilla.Add($path)
                         continue
                     }
-                    $review.Add("Minecraft version archive integrity | $vanillaStatus | $path")
+                    if ($vanillaStatus -eq 'Official hash mismatch') {
+                        $review.Add("Minecraft version archive integrity | $vanillaStatus | $path")
+                    } else { $issues.Add("Version reference unavailable: $path") }
                 }
                 $bytecodeHits = @()
                 if (-not $knownLibrary) {
@@ -1662,9 +1664,6 @@ namespace RainsAltChecker {
                 $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0 }
                 Inspect-NestedArchives $archive $path '' 1 $budget $declaredArchives
                 $nestedInspected += $budget.Inspected
-                if ($incompleteDeclaredBundles.Contains($path)) {
-                    $review.Add("Loader-declared bundle inspection incomplete | Check coverage for missing or unreadable entries | $path")
-                }
                 $described = $descriptions -join ' '
                 if ($inventoryItem) { $inventoryItem.Ids = @($modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Sort-Object -Unique) }
                 if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
@@ -2001,7 +2000,6 @@ namespace RainsAltChecker {
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
-            '^Loader-declared bundle inspection incomplete$' { 'An archive declared by the loader was missing, unreadable, or beyond the inspection limits.'; break }
             '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
             '^Shield timing' { 'The mod declares that it removes or changes shield blocking delay.'; break }
@@ -2050,7 +2048,6 @@ namespace RainsAltChecker {
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
-            '^Loader-declared bundle inspection incomplete$' { $parts[0]; break }
             '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
             '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
             '^Shield timing' { 'Shield timing change'; break }
@@ -2077,6 +2074,12 @@ namespace RainsAltChecker {
         if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
+    $genericReasonPattern = '^(?:Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
+    $findingPaths = @($suspects.Keys | Where-Object { $behaviorByFile.ContainsKey($_) -or @($suspects[$_] -notmatch $genericReasonPattern).Count })
+    $findingPathSet = [Collections.Generic.HashSet[string]]::new([string[]]$findingPaths,[StringComparer]::OrdinalIgnoreCase)
+    $reviewPaths = @($suspects.Keys | Where-Object { -not $findingPathSet.Contains($_) })
+    $reviewGroups = @($reviewPaths | Group-Object { if ($archiveFingerprints.ContainsKey($_)) { $archiveFingerprints[$_] } else { $_ } } |
+        Sort-Object { [IO.Path]::GetFileName((($_.Group | Sort-Object)[0])) },Name)
     Show-ScanStatus 96 'Checking Windows history' -Stage
     $history = [Collections.Generic.List[object]]::new()
     $since = (Get-Date).AddHours(-$HistoryHours)
@@ -2343,12 +2346,12 @@ try {
         $buildDescription
         "Catalog SHA-256: $catalogFingerprint"
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
-        if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives. See the affected file tickets." }
+        if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives." }
         ''
-        "Suspected mods and tools ($($suspects.Count))"
-        '-------------------------'
-        if (-not $suspects.Count) { 'No matches in inspected files.' }
-        foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
+        "Findings that need review ($($findingPaths.Count))"
+        '-----------------------------'
+        if (-not $findingPaths.Count) { 'No catalog matches or specific behavior indicators in inspected files.' }
+        foreach ($file in ($findingPaths | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
             [IO.Path]::GetFileName($file)
             "  Path: $file"
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
@@ -2401,6 +2404,43 @@ try {
             if ($behaviorByFile.ContainsKey($file)) {
                 '  Behavior seen in reconstructed source:'
                 foreach ($note in ($behaviorByFile[$file] | Sort-Object)) { "    - $note" }
+            }
+            ''
+        }
+        if ($reviewGroups.Count) {
+            "Generic review signals ($($reviewGroups.Count) groups, $($reviewPaths.Count) paths)"
+            '----------------------'
+            'These signals can occur in ordinary mods. They indicate code or file patterns to review.'
+            foreach ($group in $reviewGroups) {
+                $paths = @($group.Group | Sort-Object)
+                $firstPath = $paths[0]
+                "  $([IO.Path]::GetFileName($firstPath)) | $($paths.Count) path(s)"
+                $reasons = @($paths | ForEach-Object { $suspects[$_] } | Sort-Object -Unique)
+                "    Signals: $($reasons -join ', ')"
+                if ($archiveFingerprints.ContainsKey($firstPath)) { "    Scan SHA-256: $($archiveFingerprints[$firstPath])" }
+                if ($DetailedReport) {
+                    foreach ($evidence in ($paths | ForEach-Object { $evidenceByFile[$_] } | Sort-Object -Unique)) { "    Evidence: $evidence" }
+                }
+                foreach ($path in $paths) {
+                    "    Path: $path"
+                    if ($javaArchivePaths.ContainsKey($path)) { "      Live Java reference: $($javaArchivePaths[$path].Role)" }
+                    if ($changedSourceFiles.Contains($path)) { '      Source review: Withheld because the scanned file could no longer be verified.' }
+                    if ($incompleteDeclaredBundles.Contains($path)) { '      Loader-declared bundle coverage incomplete.' }
+                    $mod = $inventoryByFile[$path]
+                    if ($mod -and $mod.Ids.Count) {
+                        $latest = $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
+                            Sort-Object SeenAt -Descending | Select-Object -First 1
+                        if ($latest) { "      Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource)) | $($latest.Source)" }
+                        "      Latest log: $(Get-LatestModLogStatus $mod)"
+                        foreach ($id in $mod.Ids) {
+                            $origin = $modOriginRecords["$($mod.Root)|$id|$path"]
+                            if ($origin) { "      Loader discovery named this archive for $id at $origin" }
+                        }
+                    }
+                    foreach ($record in ($history | Where-Object { $_.Path -eq $path -or $_.PreviousPath -eq $path } | Select-Object -First 8)) {
+                        "      History: $(Format-History $record)"
+                    }
+                }
             }
             ''
         }
@@ -2507,7 +2547,7 @@ try {
             'Use -DetailedReport for class names and file evidence.'
         }
     )
-    Save-ScanReport $title $report "$($suspects.Count) suspected mods or tools"
+    Save-ScanReport $title $report "$($findingPaths.Count) findings, $($reviewGroups.Count) generic review groups"
     return
 }
 $folderIndex = 0
