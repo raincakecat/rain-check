@@ -280,8 +280,9 @@ $logDirectories = @(
         }
     }
 )
+$configuredLogDirectories = @($logDirectories)
 if ($FullScan) {
-    $drives = @($systemDrives | Where-Object { $_.DriveType -eq 'Fixed' -and $_.IsReady })
+    $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
     if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -367,15 +368,16 @@ namespace RainsAltChecker {
             }
             try {
                 do {
-                    const FileAttributes mask = FileAttributes.Directory | FileAttributes.ReparsePoint;
                     string name = data.Name;
-                    if ((data.Attributes & mask) != FileAttributes.Directory || name == "." || name == ".." ||
+                    if ((data.Attributes & FileAttributes.Directory) == 0 || name == "." || name == ".." ||
                         IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
                     string child = prefix + name;
-                    if (IsNamed(name, "logs") && IsGameFolder(directory)) Logs.Add(child);
-                    else if (IncludeModFolders && IsNamed(name, "mods") && IsGameFolder(directory))
+                    if (IncludeModFolders && IsNamed(name, "mods") && IsGameFolder(directory))
                         Logs.Add(prefix + "logs");
-                    else pending.Push(child);
+                    else if ((data.Attributes & FileAttributes.ReparsePoint) == 0) {
+                        if (IsNamed(name, "logs") && IsGameFolder(directory)) Logs.Add(child);
+                        else pending.Push(child);
+                    }
                 } while (FindNextFile(handle, out data));
                 return Marshal.GetLastWin32Error() == NoMoreFiles;
             } finally {
@@ -414,7 +416,21 @@ namespace RainsAltChecker {
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 if ($CheatScan) {
+    $configuredSignatures = @{}
+    if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
+    try {
+        if (Test-Path -LiteralPath $CheatCatalog -PathType Leaf) {
+            foreach ($row in (Import-Csv -LiteralPath $CheatCatalog)) {
+                if ($row.SHA256 -notmatch '^[a-f0-9]{64}$' -or $row.Kind -notin 'Jar', 'Standalone' -or $row.Name -notmatch '^[\p{L}\p{N} ._()\-]{1,100}$') {
+                    $issues.Add('A hash catalog row was skipped. Expected Name, SHA256, and Kind (Jar or Standalone).')
+                    continue
+                }
+                $configuredSignatures[$row.SHA256] = $row
+            }
+        }
+    } catch { $issues.Add('The optional hash catalog could not be read.') }
     $liveEvidence = [Collections.Generic.List[string]]::new()
+    $moduleChecks = @{}
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
         $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'")
@@ -435,9 +451,9 @@ if ($CheatScan) {
             try {
                 $baselineFile = Get-Item -LiteralPath $LiveBaseline -ErrorAction Stop
                 if ($baselineFile.Length -gt 1MB) { throw 'Baseline exceeds the read limit.' }
-                $baselinePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                $baselinePaths = @{}
                 foreach ($line in (Get-Content -LiteralPath $baselineFile.FullName)) {
-                    if ($line -match '^[A-Za-z]:\\.+\.dll$') { [void]$baselinePaths.Add($line) }
+                    if ($line -match '^([A-Za-z]:\\[^\t]+\.dll)(?:\t([a-f0-9]{64}))?$') { $baselinePaths[$Matches[1]] = $Matches[2] }
                 }
                 if (-not $baselinePaths.Count) { throw 'No DLL paths in baseline.' }
             } catch {
@@ -481,31 +497,56 @@ if ($CheatScan) {
                 } | Sort-Object FileName -Unique)
                 $liveEvidence.Add("  Loaded DLLs: $($modules.Count) | Outside Windows and Java folders: $($reviewModules.Count)")
                 if ($baselinePaths) {
-                    $newPaths = @($modules.FileName | Where-Object { -not $baselinePaths.Contains($_) } | Sort-Object -Unique)
+                    $newPaths = @($modules.FileName | Where-Object { -not $baselinePaths.ContainsKey($_) } | Sort-Object -Unique)
                     $liveEvidence.Add("  DLL paths absent from clean-launch baseline: $($newPaths.Count)")
                     foreach ($path in ($newPaths | Select-Object -First 25)) { $liveEvidence.Add("    New path: $path") }
                 }
+                $moduleRecords = @(foreach ($path in ($modules.FileName | Sort-Object -Unique)) {
+                    if (-not $moduleChecks.ContainsKey($path)) {
+                        $signature = 'Unavailable'
+                        $digest = $null
+                        $moduleStream = $null
+                        if ($path -match '^[A-Za-z]:\\') {
+                            try {
+                                $moduleStream = [IO.File]::OpenRead($path)
+                                try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop).Status } catch {}
+                                $digest = (Get-FileHash -InputStream $moduleStream -Algorithm SHA256 -ErrorAction Stop).Hash
+                            } catch {} finally {
+                                if ($moduleStream) { $moduleStream.Dispose() }
+                            }
+                        }
+                        $moduleChecks[$path] = [pscustomobject]@{ Path = $path; Signature = $signature; Hash = $digest }
+                    }
+                    $moduleChecks[$path]
+                })
                 if ($RecordLiveBaseline -and $games.Count -eq 1 -and $LiveBaseline) {
                     try {
                         $baselineOutput = [IO.File]::Open($LiveBaseline, 'CreateNew', 'Write', 'None')
                         $baselineWriter = [IO.StreamWriter]::new($baselineOutput)
                         try {
-                            foreach ($path in ($modules.FileName | Sort-Object -Unique)) { $baselineWriter.WriteLine($path) }
+                            foreach ($module in $moduleRecords) {
+                                if ($module.Hash) { $baselineWriter.WriteLine("$($module.Path)`t$($module.Hash)") }
+                                else { $baselineWriter.WriteLine($module.Path) }
+                            }
                         } finally { $baselineWriter.Dispose() }
                         $liveEvidence.Add("  Clean-launch baseline saved: $LiveBaseline")
                     } catch { $liveEvidence.Add('  Clean-launch baseline was not saved. Check the path and use a new filename.') }
                 }
-                $selected = if ($DetailedReport) { $modules | Sort-Object FileName -Unique }
-                    else { $reviewModules | Select-Object -First 25 }
-                foreach ($module in $selected) {
-                    $signature = 'signature not checked'
-                    if ($reviewModules.FileName -contains $module.FileName -and $module.FileName -match '^[A-Za-z]:\\') {
-                        try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $module.FileName -ErrorAction Stop).Status }
-                        catch { $signature = 'signature unavailable' }
-                    }
-                    $liveEvidence.Add("    $($module.FileName) | $signature")
+                if ($baselinePaths -and -not @($baselinePaths.Values | Where-Object { $_ }).Count) {
+                    $liveEvidence.Add('  Existing baseline has paths only. Record a new baseline to compare file hashes.')
                 }
-                if (-not $DetailedReport -and $reviewModules.Count -gt 25) { $liveEvidence.Add('  Use -DetailedReport to list the remaining DLLs.') }
+                foreach ($module in $moduleRecords) {
+                    $notes = @(if ($module.Signature -ne 'Valid') { "Review: signature $($module.Signature)" } else { 'Valid signature' })
+                    $expected = if ($baselinePaths) { $baselinePaths[$module.Path] }
+                    $known = if ($module.Hash) { $configuredSignatures[$module.Hash] }
+                    if ($known.Kind -eq 'Standalone') { $notes += "Exact catalog hash: $($known.Name)" }
+                    if (-not $module.Hash) { $notes += 'File hash unavailable' }
+                    elseif ($expected -and $module.Hash -ne $expected) { $notes += 'Review: SHA-256 differs from clean baseline' }
+                    elseif ($expected) { $notes += 'SHA-256 matches clean baseline' }
+                    if ($DetailedReport -or $module.Signature -ne 'Valid' -or $notes -match 'Review|Exact catalog|unavailable') {
+                        $liveEvidence.Add("    $($module.Path) | $($notes -join ' | ')")
+                    }
+                }
             } catch { $liveEvidence.Add('  Loaded DLLs unavailable. The process may have closed or Windows denied access.') }
             finally { if ($process) { $process.Dispose() } }
 
@@ -541,7 +582,7 @@ if ($CheatScan) {
 
     Add-Type -AssemblyName System.IO.Compression
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
-        Add-Type -ReferencedAssemblies ([IO.Compression.ZipArchive].Assembly.Location) -TypeDefinition @'
+        $archiveIndicatorSource = @'
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -549,15 +590,36 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace RainsAltChecker {
     public static class ArchiveIndicators {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int QueryDosDevice(string name, StringBuilder target, int capacity);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
 
         public static string DevicePath(string drive) {
             var target = new StringBuilder(1024);
             return QueryDosDevice(drive, target, target.Capacity) > 0 ? target.ToString().Split('\0')[0] : null;
+        }
+        public static string LocalDirectoryTarget(string path) {
+            const uint readAttributes = 0x80, shareAll = 7, openExisting = 3, directoryHandle = 0x02000000;
+            using (var handle = CreateFile(path, readAttributes, shareAll, IntPtr.Zero, openExisting, directoryHandle, IntPtr.Zero)) {
+                if (handle.IsInvalid) return null;
+                var canonical = new StringBuilder(512);
+                uint length = GetFinalPathNameByHandle(handle, canonical, (uint)canonical.Capacity, 0);
+                if (length >= canonical.Capacity && length < 32768) {
+                    canonical = new StringBuilder((int)length + 1);
+                    length = GetFinalPathNameByHandle(handle, canonical, (uint)canonical.Capacity, 0);
+                }
+                if (length < 7 || length >= canonical.Capacity) return null;
+                string resolved = canonical.ToString();
+                if (!resolved.StartsWith(@"\\?\", StringComparison.Ordinal) || resolved[5] != ':' || resolved[6] != '\\') return null;
+                return resolved.Substring(4);
+            }
         }
         public static string FindDuplicateCodeEntry(ZipArchive archive, string[] metadataPaths) {
             var metadata = new HashSet<string>(metadataPaths, StringComparer.Ordinal);
@@ -569,6 +631,18 @@ namespace RainsAltChecker {
                 }
             }
             return null;
+        }
+        public static IEnumerable<ZipArchiveEntry> PrioritizedBundles(ZipArchive archive, HashSet<string> declared) {
+            if (declared.Count > 0) {
+                foreach (var entry in archive.Entries) {
+                    if (declared.Contains(entry.FullName)) yield return entry;
+                }
+            }
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if (!declared.Contains(path) && (path.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) ||
+                    path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))) yield return entry;
+            }
         }
         public static string FabricContentDigest(ZipArchive archive) {
             if (archive.Entries.Count > 2000) throw new InvalidDataException("Library archive limit.");
@@ -765,6 +839,11 @@ namespace RainsAltChecker {
     }
 }
 '@
+        if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            Add-Type -ReferencedAssemblies ([IO.Compression.ZipArchive].Assembly.Location) -TypeDefinition $archiveIndicatorSource
+        } else {
+            Add-Type -TypeDefinition $archiveIndicatorSource
+        }
     }
     $catalog = @(
         @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
@@ -786,18 +865,7 @@ namespace RainsAltChecker {
         '660c2679a30be51a7e4cbf38b73e563de9d08997c92f8f6dc0c180bb17d8cb81' = @{ Name = 'Lambda 0.0.2+1.21.5'; Kind = 'Jar'; Bytes = 19072154 }
         '035e71c95a755ef7aa1abe0815d652c8f99bcaa5fb421a7fd940d33e3ba070a5' = @{ Name = 'Lambda 0.0.1+1.21.5'; Kind = 'Jar'; Bytes = 18841405 }
     }
-    if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
-    try {
-        if (Test-Path -LiteralPath $CheatCatalog -PathType Leaf) {
-            foreach ($row in (Import-Csv -LiteralPath $CheatCatalog)) {
-                if ($row.SHA256 -notmatch '^[a-f0-9]{64}$' -or $row.Kind -notin 'Jar', 'Standalone' -or $row.Name -notmatch '^[\p{L}\p{N} ._()\-]{1,100}$') {
-                    $issues.Add('A hash catalog row was skipped. Expected Name, SHA256, and Kind (Jar or Standalone).')
-                    continue
-                }
-                $signatures[$row.SHA256] = $row
-            }
-        }
-    } catch { $issues.Add('The optional hash catalog could not be read.') }
+    foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
     $hasStandalone = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count -gt 0
     $jarSignatures = @($signatures.Values | Where-Object Kind -eq 'Jar')
@@ -811,6 +879,7 @@ namespace RainsAltChecker {
     $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
     $verifiedLibraries = [Collections.Generic.List[string]]::new()
+    $verifiedVanilla = [Collections.Generic.List[string]]::new()
     $fabricReferences = @{}
     $macroEvidence = [Collections.Generic.List[string]]::new()
     $macroFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -839,6 +908,12 @@ namespace RainsAltChecker {
     $latestLogListings = @{}
     $latestLogLimits = @{}
     $modMetadataPaths = @('fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml')
+    $configuredFolderChecks = [Collections.Generic.List[string]]::new()
+    $followedModLinks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $incompleteDeclaredBundles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $archiveFingerprints = @{}
+    $changedSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $standaloneRuleset = @()
     if (-not $StandaloneRules) { $StandaloneRules = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\standalone.csv' }
@@ -853,6 +928,40 @@ namespace RainsAltChecker {
         }
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    function Get-VanillaArchiveStatus($Stream, [string]$Version) {
+        if ($Offline -or $Version -notmatch '^[0-9A-Za-z._+-]{1,80}$') { return 'Reference unavailable' }
+        if (-not $mojangManifest.Attempted) {
+            $mojangManifest.Attempted = $true
+            try {
+                $manifest = (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json').Content | ConvertFrom-Json
+                foreach ($release in $manifest.versions) { $mojangManifest.Versions[$release.id] = $release }
+            } catch { $issues.Add('Official Minecraft version manifest could not be read.') }
+        }
+        $release = $mojangManifest.Versions[$Version]
+        if (-not $release -or $release.id -cne $Version) { return 'Reference unavailable' }
+        if (-not $mojangManifest.Clients.ContainsKey($Version)) {
+            if ($mojangManifest.Clients.Count -ge 48) { return 'Reference unavailable' }
+            $mojangManifest.Clients[$Version] = $null
+            if ($release.sha1 -notmatch '^[a-f0-9]{40}$' -or $release.url -notmatch '^https://piston-meta\.mojang\.com/v1/packages/[a-f0-9]{40}/[A-Za-z0-9._+-]+\.json$') {
+                return 'Reference unavailable'
+            }
+            try {
+                $metadata = Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri $release.url
+                $metadataHash = (Get-FileHash -InputStream $metadata.RawContentStream -Algorithm SHA1).Hash
+                if ($metadataHash -ne $release.sha1) { return 'Reference unavailable' }
+                $client = ($metadata.Content | ConvertFrom-Json).downloads.client
+                if ($client.sha1 -match '^[a-f0-9]{40}$' -and $client.size -gt 0) { $mojangManifest.Clients[$Version] = $client }
+            } catch { return 'Reference unavailable' }
+        }
+        $client = $mojangManifest.Clients[$Version]
+        if (-not $client) { return 'Reference unavailable' }
+        if ($Stream.Length -ne $client.size) { return 'Official hash mismatch' }
+        try {
+            $Stream.Position = 0
+            if ((Get-FileHash -InputStream $Stream -Algorithm SHA1).Hash -eq $client.sha1) { return 'Verified official client' }
+            'Official hash mismatch'
+        } finally { $Stream.Position = 0 }
+    }
     function Test-FabricReference($Archive) {
         $metadata = $Archive.GetEntry('fabric.mod.json')
         if (-not $metadata -or $metadata.Length -gt 64KB) { return $false }
@@ -885,19 +994,42 @@ namespace RainsAltChecker {
     }
     function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot) {
         $pending = [Collections.Generic.Stack[string]]::new()
+        $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $configured = $ModRoot -and (Join-Path $ModRoot 'logs') -in $configuredLogDirectories -and (Test-Path -LiteralPath $ModRoot -PathType Container)
         $pending.Push($Path)
         while ($pending.Count) {
             $directory = $pending.Pop()
+            $reportedPath = $directory
             try {
                 $item = Get-Item -LiteralPath $directory -ErrorAction Stop
                 if (-not $item.PSIsContainer) { continue }
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $linked = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
+                if ($linked -and -not $ModRoot) {
                     $issues.Add("Linked folder skipped: $directory")
+                    continue
+                }
+                if ($ModRoot -and ($linked -or $directory -eq $Path)) {
+                    if ($linked -and @($item.Target | Where-Object { $_ -match '^\\\\(?!\?\\[A-Za-z]:\\)' }).Count) {
+                        $configuredFolderChecks.Add("Linked target outside local drives: $reportedPath")
+                        continue
+                    }
+                    $target = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($directory)
+                    if (-not $target -or -not ($systemDrives | Where-Object { $_.Name -eq [IO.Path]::GetPathRoot($target) -and $_.IsReady -and $_.DriveType -in 'Fixed','Removable' })) {
+                        $configuredFolderChecks.Add("Unavailable local target: $reportedPath")
+                        continue
+                    }
+                    $directory = $target
+                    if ($linked) { [void]$followedModLinks.Add($reportedPath) }
+                }
+                if (-not $visited.Add($directory.TrimEnd('\'))) {
+                    if ($linked) { $configuredFolderChecks.Add("Already checked: $reportedPath -> $directory") }
                     continue
                 }
                 foreach ($child in (Get-ChildItem -LiteralPath $directory -Force)) {
                     if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        if (($child.PSIsContainer -and $Recurse) -or $child.Extension -in $Extensions) {
+                        if ($ModRoot -and $child.PSIsContainer -and $Recurse -and $child.LinkType -in 'Junction','SymbolicLink') {
+                            $pending.Push($child.FullName)
+                        } elseif ((($child.PSIsContainer -and $Recurse) -or $child.Extension -in $Extensions) -and -not $followedModLinks.Contains($child.FullName)) {
                             $issues.Add("Linked item skipped: $($child.FullName)")
                         }
                         continue
@@ -925,9 +1057,16 @@ namespace RainsAltChecker {
                         if ($disguised) { $files[$child.FullName].UnexpectedExtension = $true }
                     }
                 }
+                if (($configured -and $reportedPath -eq $Path) -or $linked) {
+                    $configuredFolderChecks.Add("Checked: $reportedPath$(if ($reportedPath -ne $directory) { " -> $directory" })")
+                }
             } catch [System.Management.Automation.ItemNotFoundException] {
+                if ($configured -and $reportedPath -eq $Path) { $configuredFolderChecks.Add("Not present: $reportedPath") }
                 if ($directory -ne $Path) { $issues.Add("Folder disappeared during scan: $directory") }
-            } catch { $issues.Add("Folder could not be read: $directory") }
+            } catch {
+                if ($ModRoot) { $configuredFolderChecks.Add("Could not read: $reportedPath") }
+                $issues.Add("Folder could not be read: $directory")
+            }
         }
     }
     function Get-ModMetadataEntries($Archive, [string]$Path, [bool]$HasDuplicates) {
@@ -946,12 +1085,35 @@ namespace RainsAltChecker {
             elseif ($counts[$entry.FullName] -eq 9) { $issues.Add("Duplicate metadata inspection limit reached: $Path") }
         }
     }
-    function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget, $DeclaredArchives) {
-        foreach ($entry in $Archive.Entries) {
-            if ($entry.FullName -notmatch '(?i)\.(jar|zip)$' -and -not $DeclaredArchives.Contains($entry.FullName)) { continue }
-            $location = $Prefix + ($entry.FullName -replace '[\r\n|]', '_')
-            if ($Depth -gt 2 -or $Budget.Count -ge 16 -or $entry.Length -gt 16MB -or ($Budget.Bytes + $entry.Length) -gt 64MB) {
+    function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget, $DeclaredArchives,
+        [int]$ReservedCount = 0, [long]$ReservedBytes = 0) {
+        $pendingDeclared = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
+        $pendingBytes = [long]0
+        foreach ($declaredPath in $DeclaredArchives) {
+            $declaredEntry = $Archive.GetEntry($declaredPath)
+            if (-not $declaredEntry) {
+                [void]$incompleteDeclaredBundles.Add($OuterPath)
+                $safeName = $declaredPath -replace '[\x00-\x1f|]', '_'
+                $issues.Add("Loader-declared archive missing: $OuterPath > $Prefix$safeName")
+            } elseif ($Depth -le 2 -and $declaredEntry.Length -le 16MB) {
+                $pendingDeclared[$declaredPath] = $declaredEntry.Length
+                $pendingBytes += $declaredEntry.Length
+            }
+        }
+        foreach ($entry in [RainsAltChecker.ArchiveIndicators]::PrioritizedBundles($Archive, $DeclaredArchives)) {
+            $location = $Prefix + ($entry.FullName -replace '[\x00-\x1f|]', '_')
+            $isDeclared = $DeclaredArchives.Contains($entry.FullName)
+            if ($pendingDeclared.ContainsKey($entry.FullName)) {
+                $pendingBytes -= $pendingDeclared[$entry.FullName]
+                [void]$pendingDeclared.Remove($entry.FullName)
+            }
+            if ($Depth -gt 2 -or ($Budget.Count + $ReservedCount) -ge 16 -or $entry.Length -gt 16MB -or
+                ($Budget.Bytes + $entry.Length + $ReservedBytes) -gt 64MB) {
                 $issues.Add("Bundled archive skipped by inspection limits: $OuterPath > $location")
+                if ($isDeclared) {
+                    [void]$incompleteDeclaredBundles.Add($OuterPath)
+                    $issues.Add("Loader-declared archive reached inspection limits: $OuterPath > $location")
+                }
                 continue
             }
             $Budget.Count++
@@ -1033,8 +1195,12 @@ namespace RainsAltChecker {
                         if ($packages[$i]) { $review.Add("Bundled client package indicator | $($catalog[$i].Name) in $location | $OuterPath") }
                     }
                 }
-                Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget $nestedDeclared
-            } catch { $issues.Add("Bundled archive could not be inspected: $OuterPath > $location") }
+                Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget $nestedDeclared `
+                    ($ReservedCount + $pendingDeclared.Count) ($ReservedBytes + $pendingBytes)
+            } catch {
+                if ($isDeclared) { [void]$incompleteDeclaredBundles.Add($OuterPath) }
+                $issues.Add("Bundled archive could not be inspected: $OuterPath > $location")
+            }
             finally {
                 if ($nested) { $nested.Dispose() }
                 $memory.Dispose()
@@ -1206,6 +1372,7 @@ namespace RainsAltChecker {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
                 }
+                $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
                 $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($archive, $modMetadataPaths)
                 if ($duplicate) {
                     $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
@@ -1214,16 +1381,22 @@ namespace RainsAltChecker {
                 $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
                     $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
                     $archive.GetEntry('net/minecraft/client/main/Main.class')
+                if ($vanillaLayout) {
+                    $vanillaStatus = Get-VanillaArchiveStatus $stream $file.BaseName
+                    if ($vanillaStatus -eq 'Verified official client') {
+                        $verifiedVanilla.Add($path)
+                        continue
+                    }
+                    $review.Add("Minecraft version archive integrity | $vanillaStatus | $path")
+                }
                 $bytecodeHits = @()
-                if (-not $knownLibrary -and -not $vanillaLayout) {
+                if (-not $knownLibrary) {
                     $bytecodeHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive))
                     if ($bytecodeHits -match '^(?!SKIP|LIMIT)' -and
                         (Test-FabricReference $archive)) { $knownLibrary = $true }
                 }
                 if ($knownLibrary) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $path")
-                } elseif ($vanillaLayout) {
-                    $issues.Add("Base-game layout skipped for bytecode analysis: $path")
                 } else {
                     foreach ($hit in $bytecodeHits) {
                         $kind, $class = $hit.Split('|', 2)
@@ -1287,6 +1460,9 @@ namespace RainsAltChecker {
                 $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0 }
                 Inspect-NestedArchives $archive $path '' 1 $budget $declaredArchives
                 $nestedInspected += $budget.Inspected
+                if ($incompleteDeclaredBundles.Contains($path)) {
+                    $review.Add("Loader-declared bundle inspection incomplete | Check coverage for missing or unreadable entries | $path")
+                }
                 $described = $descriptions -join ' '
                 if ($inventoryItem) { $inventoryItem.Ids = @($modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Sort-Object -Unique) }
                 if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
@@ -1316,6 +1492,10 @@ namespace RainsAltChecker {
                     )
                     if ($labels.Count -ge 2) { $review.Add("Module class names | $($labels -join ', ') | $path") }
                 }
+                if (($review.Count + $identifiers.Count + $codeReview.Count) -gt $archiveEvidenceStart) {
+                    $stream.Position = 0
+                    $archiveFingerprints[$path] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+                }
             } catch { $issues.Add("File could not be inspected: $path") }
             finally {
                 if ($archive) { $archive.Dispose() }
@@ -1324,6 +1504,26 @@ namespace RainsAltChecker {
         }
     } finally { $sha256.Dispose() }
 
+    function Open-VerifiedSourceArchive([string]$Path, [string]$ExpectedHash) {
+        $original = $null
+        try {
+            $original = [IO.File]::OpenRead($Path)
+            if (-not $ExpectedHash -or (Get-FileHash -InputStream $original -Algorithm SHA256).Hash -ne $ExpectedHash) {
+                [void]$changedSourceFiles.Add($Path)
+                $issues.Add("File SHA-256 changed or was unavailable at source review: $Path")
+                return
+            }
+            $original.Position = 0
+            $verified = $original
+            $original = $null
+            return $verified
+        } catch {
+            [void]$changedSourceFiles.Add($Path)
+            $issues.Add("File could not be reopened for source verification: $Path")
+        } finally {
+            if ($original) { $original.Dispose() }
+        }
+    }
     $sourceReviews = [Collections.Generic.List[string]]::new()
     if ($decompileTargets.Count -and -not $NoDecompile) {
         Show-ScanStatus 93 'Decompiling selected classes' -Stage
@@ -1350,30 +1550,34 @@ namespace RainsAltChecker {
                 $classZip = [IO.Compression.ZipArchive]::new($targetStream, 'Create')
                 $classNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 try {
-                    foreach ($target in $targets) {
-                        if (-not $classNames.Add($target.Class)) { continue }
-                        $original = [IO.File]::OpenRead($target.File)
+                    foreach ($group in ($targets | Group-Object File)) {
+                        $path = $group.Group[0].File
+                        $original = Open-VerifiedSourceArchive $path $archiveFingerprints[$path]
+                        if (-not $original) { continue }
                         try {
                             $z = [IO.Compression.ZipArchive]::new($original, 'Read', $true)
                             try {
-                                $entry = $z.GetEntry($target.Class)
-                                if (-not $entry -or $entry.Length -gt 512KB) { continue }
-                                $from = $entry.Open()
-                                $to = $classZip.CreateEntry($target.Class).Open()
-                                try {
-                                    $buffer = New-Object byte[] 8192
-                                    $total = 0
-                                    while (($read = $from.Read($buffer, 0, $buffer.Length)) -gt 0) {
-                                        $total += $read
-                                        if ($total -gt 512KB) { throw 'Class exceeded inspection limit.' }
-                                        $to.Write($buffer, 0, $read)
-                                    }
-                                } finally { $to.Dispose(); $from.Dispose() }
-                                $sourceReviews.Add("$($target.Class) | $($target.File)")
+                                foreach ($target in $group.Group) {
+                                    $entry = $z.GetEntry($target.Class)
+                                    if (-not $entry -or $entry.Length -gt 512KB -or -not $classNames.Add($target.Class)) { continue }
+                                    $from = $entry.Open()
+                                    $to = $classZip.CreateEntry($target.Class).Open()
+                                    try {
+                                        $buffer = New-Object byte[] 8192
+                                        $total = 0
+                                        while (($read = $from.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                                            $total += $read
+                                            if ($total -gt 512KB) { throw 'Class exceeded inspection limit.' }
+                                            $to.Write($buffer, 0, $read)
+                                        }
+                                    } finally { $to.Dispose(); $from.Dispose() }
+                                    $sourceReviews.Add("$($target.Class) | $path")
+                                }
                             } finally { $z.Dispose() }
                         } finally { $original.Dispose() }
                     }
                 } finally { $classZip.Dispose() }
+                if (-not $sourceReviews.Count) { throw 'No classes were available from verified archives.' }
                 $start = [Diagnostics.ProcessStartInfo]::new()
                 $start.FileName = $java.Source
                 $start.Arguments = '-Xmx384m -jar "{0}" --file --log-level=ERROR "{1}" "{2}"' -f $tool, $inputZip, $outputZip
@@ -1522,6 +1726,8 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
+            '^Loader-declared bundle inspection incomplete$' { 'An archive declared by the loader was missing, unreadable, or beyond the inspection limits.'; break }
             '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
             '^Shield timing' { 'The mod declares that it removes or changes shield blocking delay.'; break }
@@ -1569,6 +1775,8 @@ namespace RainsAltChecker {
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
+            '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
+            '^Loader-declared bundle inspection incomplete$' { $parts[0]; break }
             '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
             '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
             '^Shield timing' { 'Shield timing change'; break }
@@ -1849,6 +2057,7 @@ try {
         '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
+        if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives. See the affected file tickets." }
         ''
         "Suspected mods and tools ($($suspects.Count))"
         '-------------------------'
@@ -1856,6 +2065,8 @@ try {
         foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
             [IO.Path]::GetFileName($file)
             "  Path: $file"
+            if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
+            if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $mod = $inventoryByFile[$file]
             $latest = if ($mod) {
                 $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
@@ -1946,6 +2157,14 @@ try {
         '--------'
         "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
         "Bundled archives inspected: $nestedInspected"
+        if ($verifiedVanilla.Count) {
+            "Official Minecraft client archives verified: $($verifiedVanilla.Count)"
+            if ($DetailedReport) { $verifiedVanilla.ToArray() }
+        }
+        if ($configuredFolderChecks.Count) {
+            'Configured and linked mod-folder coverage:'
+            $configuredFolderChecks | Sort-Object -Unique | ForEach-Object { "  - $_" }
+        }
         if ($verifiedLibraries.Count) {
             "Verified Fabric dependency files excluded from bytecode heuristics: $($verifiedLibraries.Count)"
             if ($DetailedReport) { $verifiedLibraries.ToArray() }
