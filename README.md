@@ -58,13 +58,17 @@ The checker reads supported [Java argument files](https://docs.oracle.com/en/jav
 
 When Sysmon was already configured and running, the scan lists retained module loads, remote threads, and process access for that process and start time. It reads existing records without changing Sysmon. A closed game, blocked access, or missing events limits the evidence available.
 
+Each finding shows the file's creation and modification times. **Current instance** gives the Minecraft PID and time for a loaded DLL, a JVM argument referencing the file, or a mod ID listed in `latest.log` during that process's lifetime. Mod ID entries require the live game directory to match. If multiple archives declare the same ID, the report gives the count. Running standalone executables are labeled by exact path and show their PID, start time, and observation time.
+
 With one verified clean Minecraft instance open, run `AccountReport.ps1 -Combined -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline` to save DLL paths and SHA-256 hashes. For the comparison run, use the same `-LiveBaseline` and omit `-RecordLiveBaseline`. Older baselines still compare paths. Record a new one to compare bytes.
 
 ### Windows history
 
-The default scan looks back seven days in Windows PCA, current-user BAM, and Sysmon. Those records can show executable activity after a file disappears, or a DLL load after Minecraft closes. A historical DLL load needs a Sysmon process-start event and a module-load event with the same process GUID. A recorded SHA-256 can match the catalog. A path or filename on its own is a lead to review. Sysmon can also show file creation, overwrites, and deletions. The report treats the last two hours as the test window. Change these defaults with `-HistoryHours` or `-TestWindowMinutes`.
+The default scan looks back seven days in Windows PCA, current-user BAM, Sysmon, and retained Recycle Bin metadata. The report shows times with the local UTC offset. BAM gives the last retained activity time per matching executable path. A historical DLL load needs a Sysmon process-start event and a module-load event with the same process GUID. A recorded SHA-256 can match the catalog. A path or filename on its own is a lead to review. The report treats the last two hours as the test window. Change these defaults with `-HistoryHours` or `-TestWindowMinutes`.
 
 Start in a normal Command Prompt. If Windows blocks BAM access, the prompt elevates a helper that reads the original user's BAM key. The main scan keeps its original permissions. If you decline, the report still opens and lists the BAM status under Windows history. Use `-NoBamPrompt` to skip the prompt in scripts. The report marks a missing Sysmon log separately.
+
+**Deleted files and Recycle Bin** lists matching paths and timestamps from retained [Sysmon deletion events](https://learn.microsoft.com/en-us/windows/security/operating-system-security/sysmon/sysmon-events), imported history, and [Recycle Bin `$I` metadata](https://github.com/danielmarschall/recyclebinunit/blob/master/FORMAT.md). The checker also shows the current user's bin state by drive and timestamps for any retained Sysmon events that removed bin entries. A complete emptying may leave no readable history. The bin folder's modification time alone only shows directory activity.
 
 Coverage shows the state of the live module, BAM, Sysmon, and bundled archive checks. It groups repeated warnings and counts skipped archives and verified dependencies. File findings keep their paths, classes, and evidence. Run `AccountReport.ps1 -Combined -ShowCoverageDetails` for all coverage paths or use `-ShowAllSkippedArchives` for the list of skipped bundles.
 

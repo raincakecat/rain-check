@@ -32,6 +32,10 @@ $lastStatusAt = [DateTime]::MinValue
 $progressSection = ''
 $productName = "Raincake's Checker"
 $scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
+function Format-LocalTimestamp([datetime]$Time) {
+    if ($Time.Kind -eq [DateTimeKind]::Utc) { $Time = $Time.ToLocalTime() }
+    $Time.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)
+}
 if ($Combined) { $CheatScan = $true }
 $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
     else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
@@ -554,8 +558,11 @@ namespace RainsAltChecker {
         [pscustomobject]@{ Args = $result.ToArray(); Files = $argFiles.ToArray(); Unavailable = $unavailable }
     }
     $javaArchivePaths = @{}
+    $liveInstances = @{}
+    $liveReferences = @{}
+    $liveModules = @{}
     $javaPathNotes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    function Add-JavaLaunchPath([string]$Path, [string]$Role, [string]$Instance) {
+    function Add-JavaLaunchPath([string]$Path, [string]$Role, [string]$Instance, [int]$ProcessId) {
         $value = $Path.Replace('/','\')
         $wildcard = $value.EndsWith('\*') -and $Role -eq 'Classpath'
         $local = if ($wildcard) { Get-LocalJavaPath $value.Substring(0,$value.Length - 2) } else { Get-LocalJavaPath $value }
@@ -583,6 +590,10 @@ namespace RainsAltChecker {
                     break
                 }
                 if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Extension -notin '.jar','.zip','.dll') { continue }
+                if (-not $liveReferences.ContainsKey($file.FullName)) { $liveReferences[$file.FullName] = @{} }
+                if (-not $liveReferences[$file.FullName].ContainsKey($ProcessId) -or $Role -in 'Java agent','Native agent') {
+                    $liveReferences[$file.FullName][$ProcessId] = $Role
+                }
                 if (-not $javaArchivePaths.ContainsKey($file.FullName) -or $Role -in 'Java agent','Native agent') {
                     $javaArchivePaths[$file.FullName] = [pscustomobject]@{ File = $file; Role = $Role; Instance = $Instance; AlreadyDiscovered = $false }
                 }
@@ -644,14 +655,19 @@ namespace RainsAltChecker {
         }
         foreach ($game in $games) {
             $gamePid = [int]$game.ProcessId
-            $liveEvidence.Add("Minecraft Java process | PID $gamePid")
+            $observedAt = Get-Date
+            $processStart = if ($game.CreationDate) { [datetime]$game.CreationDate }
             $launch = $game.RainsLaunch
-            foreach ($argFile in $launch.Files) { $liveEvidence.Add("  Java argument file read: $argFile") }
-            if ($launch.Unavailable) { $liveEvidence.Add("  Java argument files unavailable or outside limits: $($launch.Unavailable)") }
             $instancePosition = [Array]::IndexOf($launch.Args,'--gameDir')
             $instance = if ($instancePosition -ge 0 -and $instancePosition + 1 -lt $launch.Args.Count) {
                 Get-LocalJavaPath $launch.Args[$instancePosition + 1].Replace('/','\')
             }
+            $liveInstances[$gamePid] = [pscustomobject]@{ Root=$instance; Start=$processStart; Observed=$observedAt; Invalid=$false }
+            $startText = if ($processStart) { Format-LocalTimestamp $processStart } else { 'unavailable' }
+            $liveEvidence.Add("Minecraft Java process | PID $gamePid | Started: $startText | Observed: $(Format-LocalTimestamp $observedAt)")
+            if ($instance) { $liveEvidence.Add("  Instance: $instance") }
+            foreach ($argFile in $launch.Files) { $liveEvidence.Add("  Java argument file read: $argFile") }
+            if ($launch.Unavailable) { $liveEvidence.Add("  Java argument files unavailable or outside limits: $($launch.Unavailable)") }
             if ($instance -and (Test-Path -LiteralPath $instance -PathType Container -ErrorAction SilentlyContinue)) {
                 $instanceLogs = Join-Path $instance 'logs'
                 if ($instanceLogs -notin $logDirectories) { $logDirectories += $instanceLogs }
@@ -670,7 +686,7 @@ namespace RainsAltChecker {
                         $role = if ($type -eq 'javaagent') { 'Java agent' } else { 'Native agent' }
                         $agentPath = Get-LocalJavaPath $value.Replace('/','\')
                         if ($agentPath) { $liveEvidence.Add("  Explicit ${role}: $agentPath") }
-                        Add-JavaLaunchPath $value $role $instance
+                        Add-JavaLaunchPath $value $role $instance $gamePid
                     }
                     continue
                 }
@@ -682,7 +698,7 @@ namespace RainsAltChecker {
                 $role = if ($option -in '-cp','-classpath','--class-path') { 'Classpath' } elseif ($option -eq '-jar') { 'Launch archive' } else { 'Module path' }
                 if ($option -eq '--patch-module') { $value = ($value -split '=',2)[1] }
                 foreach ($path in ($value -split ';')) {
-                    if ($path) { Add-JavaLaunchPath $path $role $instance }
+                    if ($path) { Add-JavaLaunchPath $path $role $instance $gamePid }
                 }
                 if ($option -eq '-jar') { break }
             }
@@ -694,8 +710,10 @@ namespace RainsAltChecker {
                 $gameStart = $process.StartTime
                 if ($game.CreationDate -and [Math]::Abs(($gameStart - [datetime]$game.CreationDate).TotalSeconds) -gt 2) {
                     $gameStart = $null
+                    $liveInstances[$gamePid].Invalid = $true
                     throw 'The process ID changed.'
                 }
+                $liveInstances[$gamePid].Start = $gameStart
                 $modules = @($process.Modules | Where-Object { $_.FileName -like '*.dll' })
                 if (-not $modules.Count) { throw 'No readable module list.' }
                 $windowsRoot = $env:WINDIR.TrimEnd('\') + '\'
@@ -704,13 +722,16 @@ namespace RainsAltChecker {
                     -not $_.FileName.StartsWith($windowsRoot, [StringComparison]::OrdinalIgnoreCase) -and
                     (-not $javaRoot -or -not $_.FileName.StartsWith($javaRoot, [StringComparison]::OrdinalIgnoreCase))
                 } | Sort-Object FileName -Unique)
-                $liveEvidence.Add("  Loaded DLLs: $($modules.Count) | Outside Windows and Java folders: $($reviewModules.Count)")
+                $moduleObserved = Get-Date
+                $liveEvidence.Add("  Loaded DLLs: $($modules.Count) | Outside Windows and Java folders: $($reviewModules.Count) | Observed: $(Format-LocalTimestamp $moduleObserved)")
                 if ($baselinePaths) {
                     $newPaths = @($modules.FileName | Where-Object { -not $baselinePaths.ContainsKey($_) } | Sort-Object -Unique)
                     $liveEvidence.Add("  DLL paths absent from clean-launch baseline: $($newPaths.Count)")
                     foreach ($path in ($newPaths | Select-Object -First 25)) { $liveEvidence.Add("    New path: $path") }
                 }
                 $moduleRecords = @(foreach ($path in ($modules.FileName | Sort-Object -Unique)) {
+                    if (-not $liveModules.ContainsKey($path)) { $liveModules[$path] = @{} }
+                    $liveModules[$path][$gamePid] = $moduleObserved
                     if (-not $moduleChecks.ContainsKey($path)) {
                         $signature = 'Unavailable'
                         $digest = $null
@@ -769,11 +790,11 @@ namespace RainsAltChecker {
                         $data = @{}
                         foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
                         if ($event.Id -eq 8) {
-                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Remote thread | Source: $($data['SourceImage']) | Start module: $($data['StartModule'])")
+                            $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Remote thread | Source: $($data['SourceImage']) | Start module: $($data['StartModule'])")
                         } elseif ($event.Id -eq 10 -and $DetailedReport) {
-                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Process access (context) | Source: $($data['SourceImage'])")
+                            $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Process access (context) | Source: $($data['SourceImage'])")
                         } elseif ($event.Id -eq 7 -and $DetailedReport) {
-                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Module loaded | $($data['ImageLoaded']) | Signature: $($data['SignatureStatus'])")
+                            $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Module loaded | $($data['ImageLoaded']) | Signature: $($data['SignatureStatus'])")
                         }
                     }
                 } catch {
@@ -1550,7 +1571,7 @@ namespace RainsAltChecker {
                         $text -cmatch ('(?m)^\s*' + $_ + '\s*=\s*(?:true|false)\b')
                     })
                 }
-                if ($keys.Count -ge 2) { "${modName} | $path | Recognized setting names: $($keys -join ', ')" }
+                if ($keys.Count -ge 2) { "${modName} | $path | Modified $(Format-LocalTimestamp $file.LastWriteTimeUtc) | Recognized setting names: $($keys -join ', ')" }
             } catch { $issues.Add("Weapon mod configuration could not be read: $path") }
         }
     })
@@ -1902,7 +1923,7 @@ namespace RainsAltChecker {
                                 $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
                                 $delays = $macro.SelectNodes(".//*[local-name()='delay' or local-name()='pause' or @delay]")
                                 if ($steps.Count -ge 2 -and $delays.Count) {
-                                    $macroEvidence.Add("$($script.FullName) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
+                                    $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
                                     break
                                 }
                             }
@@ -1921,7 +1942,7 @@ namespace RainsAltChecker {
                     if ($lines[$line] -match '^\s*(?:repeat\b|while\b|for\b)|\bSleep\s*\(' -and -not $scheduleLine) { $scheduleLine = $line + 1 }
                 }
                 if ($eventLine -and $actionLine -and $scheduleLine) {
-                    $macroEvidence.Add("$($script.FullName) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
+                    $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
                 }
                 continue
             }
@@ -1949,19 +1970,17 @@ namespace RainsAltChecker {
             if ($repeat -and ($click -or $keyboard)) {
                 $description = if ($click) { "Repeated-click indicators at lines $repeat and $click" } else { "Repeated-keyboard-input indicators at lines $repeat and $keyboard" }
                 if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                $macroEvidence.Add("$($script.FullName) | $description")
+                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | $description")
             } elseif ($hotkey -and ($actionLines.Count -ge 2 -or $sequence)) {
                 $inputLines = if ($sequence) { [string]$sequence } else { $actionLines[0..1] -join ', ' }
                 $description = "Hotkey definition at line $hotkey | Multiple synthetic input indicators at lines $inputLines"
                 if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
-                $macroEvidence.Add("$($script.FullName) | $description")
+                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | $description")
             } elseif ($minecraftContext -and ($click -or $keyboard)) {
-                $macroEvidence.Add("$($script.FullName) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
+                $macroEvidence.Add("$($script.FullName) | Modified $(Format-LocalTimestamp $script.LastWriteTimeUtc) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
             }
         } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
-    $macroProcesses = @(Get-Process -ErrorAction SilentlyContinue | Where-Object ProcessName -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$' |
-        Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
 
     Show-ScanStatus 65 'Inspecting files' -Stage
     $index = 0
@@ -2018,7 +2037,7 @@ namespace RainsAltChecker {
                     }
                     $publisherRelease = if ($checkPublisher) { $publisherReleases[$id] }
                     if ($publisherRelease -and $publisherRelease.Bytes -eq $stream.Length) {
-                        if ($candidate.UnexpectedExtension) { $archiveNames.Add("ZIP archive with an unexpected extension | $path") }
+                        if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
                         $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $path")
                         continue
                     }
@@ -2030,7 +2049,7 @@ namespace RainsAltChecker {
                     continue
                 }
                 $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
-                if ($candidate.UnexpectedExtension) { $archiveNames.Add("ZIP archive with an unexpected extension | $path") }
+                if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
@@ -2473,7 +2492,7 @@ namespace RainsAltChecker {
     }
     foreach ($rule in $catalog) {
         foreach ($record in ($loaderRecords.Values | Where-Object Id -ceq $rule.Id | Sort-Object SeenAt -Descending)) {
-            $loaded.Add("$($rule.Name) | $($record.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
+            $loaded.Add("$($rule.Name) | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
         }
     }
     function Get-FlagExplanation([string]$Reason) {
@@ -2524,6 +2543,45 @@ namespace RainsAltChecker {
         if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
+    function Get-CurrentInstanceStatus([string]$Path, $Mod) {
+        $active = @(
+            foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+                $game = $liveInstances[$gamePid]
+                if ($game.Invalid) { continue }
+                if ($liveModules.ContainsKey($Path) -and $liveModules[$Path].ContainsKey($gamePid)) {
+                    "Loaded DLL in PID $gamePid | Observed $(Format-LocalTimestamp $liveModules[$Path][$gamePid])"
+                }
+                if ($liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)) {
+                    "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
+                }
+            }
+            if ($Mod -and $Mod.Root) {
+                foreach ($id in $Mod.Ids) {
+                    $key = "$($Mod.Root)|$id"
+                    $record = $latestLogRecords[$key]
+                    if (-not $record) { continue }
+                    $candidates = @(foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+                        $game = $liveInstances[$gamePid]
+                        if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
+                            $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
+                    })
+                    if (-not $candidates.Count) { continue }
+                    $pidText = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "Shared game directory, possible PIDs $($candidates -join ', ')" }
+                    $shared = if ($modIdCounts[$key] -gt 1) { " | ID shared by $($modIdCounts[$key]) archives" } else { '' }
+                    "$($record.Kind) listed mod ID $id | $pidText | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource))$shared"
+                }
+            }
+        )
+        if ($active) { return ($active -join ' / ') }
+        if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No live Minecraft process identified at scan time.' }
+        'No matching evidence for a live Minecraft instance.'
+    }
+    function Get-FileTimes([string]$Path) {
+        try {
+            $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            "Created $(Format-LocalTimestamp $item.CreationTimeUtc) | Modified $(Format-LocalTimestamp $item.LastWriteTimeUtc)"
+        } catch { 'Unavailable' }
+    }
     foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
         $parts = $line -split ' \| '
         $file = $parts[-1]
@@ -2564,8 +2622,26 @@ namespace RainsAltChecker {
     $reviewPaths = @($suspects.Keys | Where-Object { -not $findingPathSet.Contains($_) })
     $reviewGroups = @($reviewPaths | Group-Object { if ($archiveFingerprints.ContainsKey($_)) { $archiveFingerprints[$_] } else { $_ } } |
         Sort-Object { [IO.Path]::GetFileName((($_.Group | Sort-Object)[0])) },Name)
+    $runningTools = @{}
+    $toolNames = @($suspects.Keys | Where-Object { [IO.Path]::GetExtension($_) -eq '.exe' } | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) } | Sort-Object -Unique)
+    $macroProcesses = @(foreach ($process in (Get-Process -ErrorAction SilentlyContinue)) {
+        $macro = $process.ProcessName -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$'
+        if (-not $macro -and $process.ProcessName -notin $toolNames) { continue }
+        $observed = Format-LocalTimestamp (Get-Date)
+        $path = $null
+        $start = 'unavailable'
+        try { if ($process.StartTime) { $start = Format-LocalTimestamp $process.StartTime } } catch {}
+        try { $path = $process.Path } catch {}
+        $description = "$($process.ProcessName) | PID $($process.Id) | Started $start | Observed $observed"
+        if ($path -and $suspects.ContainsKey($path)) { $runningTools[$path] = @($runningTools[$path] | Where-Object { $_ }) + $description }
+        if ($macro) { $description }
+    })
     Show-ScanStatus 96 'Checking Windows history' -Stage
     $history = [Collections.Generic.List[object]]::new()
+    $bamHistory = [Collections.Generic.List[object]]::new()
+    $deletionHistory = [Collections.Generic.List[object]]::new()
+    $binRemovals = [Collections.Generic.List[object]]::new()
+    $binStates = [Collections.Generic.List[string]]::new()
     $since = (Get-Date).AddHours(-$HistoryHours)
     $testWindow = (Get-Date).AddMinutes(-$TestWindowMinutes)
     $instancePrefixes = @($roots | ForEach-Object { $_.TrimEnd('\') + '\' })
@@ -2574,15 +2650,20 @@ namespace RainsAltChecker {
         if ($suspects.ContainsKey($Path)) { return $true }
         $name = [IO.Path]::GetFileNameWithoutExtension($Path)
         if ($name -match $standaloneNames -or $name -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$') { return $true }
-        if (-not $IncludeGameFiles -or [IO.Path]::GetExtension($Path) -notin '.jar','.zip','.exe','.dll','.ahk','.ahk2') { return $false }
+        $extension = [IO.Path]::GetExtension($Path)
+        if (-not $IncludeGameFiles -or $extension -notin '.jar','.zip','.exe','.dll','.ahk','.ahk2') { return $false }
+        if ($extension -in '.jar','.ahk','.ahk2') { return $true }
         foreach ($root in $instancePrefixes) {
             if ($Path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { return $true }
         }
         return $false
     }
-    function Add-History([datetime]$At,[string]$Path,[string]$Action,[string]$Source,[string]$PreviousPath) {
+    function Add-History([datetime]$At,[string]$Path,[string]$Action,[string]$Source,[string]$PreviousPath,[switch]$Deletion) {
         if ($At -ge $since -and $At -le (Get-Date).AddMinutes(5)) {
-            $history.Add([pscustomobject]@{ At=$At; Path=$Path; Action=$Action; Source=$Source; PreviousPath=$PreviousPath })
+            $record = [pscustomobject]@{ At=$At; Path=$Path; Action=$Action; Source=$Source; PreviousPath=$PreviousPath }
+            if ($Source -eq 'Windows BAM') { $bamHistory.Add($record) }
+            if ($Deletion) { $deletionHistory.Add($record) }
+            $history.Add($record)
         }
     }
     $pca = Join-Path $env:WINDIR 'appcompat\pca\PcaAppLaunchDic.txt'
@@ -2683,6 +2764,7 @@ try {
             $pipe.Dispose()
         }
     }
+    $userSid = $null
     $bamStatus = 'Unavailable'
     try {
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -2720,7 +2802,58 @@ try {
         }
     } catch { $bamStatus = 'Registry read failed' }
 
+    function Read-RecycleMetadata([string]$Path) {
+        $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $reader = [IO.BinaryReader]::new($stream)
+            $bytes = $reader.ReadBytes(65537)
+            if ($bytes.Length -lt 26 -or $bytes.Length -gt 65536) { throw 'Invalid Recycle Bin metadata size.' }
+            $version = [BitConverter]::ToInt64($bytes, 0)
+            $offset = 24
+            $length = $bytes.Length - $offset
+            if ($version -eq 2 -and $bytes.Length -ge 30) {
+                $offset = 28
+                $chars = [BitConverter]::ToInt32($bytes, 24)
+                if ($chars -lt 1 -or $chars -gt [int](($bytes.Length - $offset) / 2)) { throw 'Invalid Recycle Bin path length.' }
+                $length = $chars * 2
+            } elseif ($version -ne 1) { throw 'Unknown Recycle Bin metadata format.' }
+            if ($length % 2 -ne 0 -or $length -gt ($bytes.Length - $offset)) { throw 'Invalid Recycle Bin path bytes.' }
+            $original = ([Text.UnicodeEncoding]::new($false,$false,$true).GetString($bytes, $offset, $length) -split '\x00',2)[0]
+            [pscustomobject]@{ Path=$original; At=[datetime]::FromFileTimeUtc([BitConverter]::ToInt64($bytes, 16)).ToLocalTime() }
+        } finally { $stream.Dispose() }
+    }
+    if ($userSid) {
+        foreach ($drive in ($systemDrives | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' })) {
+            $binPath = Join-Path (Join-Path $drive.Name '$Recycle.Bin') $userSid
+            $observed = Format-LocalTimestamp (Get-Date)
+            try {
+                $folder = Get-Item -LiteralPath $binPath -Force -ErrorAction Stop
+                $parent = Get-Item -LiteralPath $folder.Parent.FullName -Force -ErrorAction Stop
+                if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe Recycle Bin path.' }
+                $items = @(Get-ChildItem -LiteralPath $binPath -Force -ErrorAction Stop | Where-Object { $_.Name -match '^\$[IR][^\\]+$' } | Select-Object -First 4097)
+                $binState = if (-not $items.Count) { 'No item entries visible' } elseif ($items.Count -gt 4096) { 'More than 4,096 entries. Inspection capped.' } else { "$($items.Count) item entries visible (metadata and payload entries)" }
+                $binStates.Add("$($drive.Name) | $binState | Observed $observed | Folder modified $(Format-LocalTimestamp $folder.LastWriteTimeUtc)")
+                $unreadable = 0
+                foreach ($item in ($items | Select-Object -First 4096)) {
+                    if ($item.Name -notlike '$I*' -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                    try {
+                        $metadata = Read-RecycleMetadata $item.FullName
+                        if (Test-TrackedPath $metadata.Path -IncludeGameFiles) {
+                            Add-History $metadata.At $metadata.Path 'Moved to Recycle Bin' 'Recycle Bin $I metadata' -Deletion
+                        }
+                    } catch { $unreadable++ }
+                }
+                if ($unreadable) { $binStates.Add("$($drive.Name) | $unreadable metadata record(s) unreadable | Observed $observed") }
+            } catch {
+                $state = if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { 'User bin folder missing' } else { 'User bin folder unavailable' }
+                $binStates.Add("$($drive.Name) | $state | Observed $observed")
+            }
+        }
+    } else { $binStates.Add('Current Windows user SID unavailable.') }
+
     $sysmonStatus = 'Checked'
+    $userBinEntryPattern = if ($userSid) { '^(?<drive>[A-Z]:\\)\$Recycle\.Bin\\' + [regex]::Escape($userSid) + '\\\$[IR][^\\\r\n|]+$' }
     try {
         $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
         if ($events.Count -eq 3000) { $sysmonStatus = 'Read limit reached'; $issues.Add('Sysmon history reached the 3,000-event read limit.') }
@@ -2737,6 +2870,13 @@ try {
         }
         foreach ($event in $parsed) {
             $data = $event.Data
+            $target = [string]$data['TargetFilename']
+            if ($event.Id -in 11,23,26 -and $target -match '^[A-Z]:\\\$Recycle\.Bin(?:\\|$)') {
+                if ($userBinEntryPattern -and $event.Id -in 23,26 -and $target -match $userBinEntryPattern) {
+                    $binRemovals.Add([pscustomobject]@{ At=$event.Time; Drive=$Matches.drive; Id=$event.Id; Target=$target })
+                }
+                continue
+            }
             $eventHash = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
             $catalogMatch = if ($eventHash.Success) { $signatures[$eventHash.Groups[1].Value] }
             $hashNote = if ($catalogMatch) { " | Exact historical hash: $($catalogMatch.Name)" } else { '' }
@@ -2745,9 +2885,9 @@ try {
             } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.Contains($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch)) {
                 Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft process$hashNote" 'Sysmon events 1 and 7'
             } elseif (($event.Id -eq 11 -and (Test-TrackedPath $data['TargetFilename'])) -or
-                ($event.Id -in 23,26 -and (Test-TrackedPath $data['TargetFilename'] -IncludeGameFiles))) {
+                ($event.Id -in 23,26 -and ((Test-TrackedPath $target -IncludeGameFiles) -or ($catalogMatch -and $target -match '^[A-Z]:\\[^\r\n|]+$')))) {
                 $action = if ($event.Id -eq 11) { 'File creation or overwrite recorded' } else { 'File deletion recorded' }
-                Add-History $event.Time $data['TargetFilename'] $action "Sysmon event $($event.Id)"
+                Add-History $event.Time $target "$action$hashNote" "Sysmon event $($event.Id)" -Deletion:($event.Id -in 23,26)
             }
         }
     } catch {
@@ -2773,7 +2913,7 @@ try {
                 $previous = if ($row.Action -eq 'Renamed' -and $row.PreviousPath -match '^[A-Za-z]:\\[^\r\n|]+$') { $row.PreviousPath }
                 if ($row.Action -eq 'Renamed' -and -not $previous) { continue }
                 $action = if ($previous) { "File renamed from $previous to $($row.Path)" } else { "File $($row.Action.ToLowerInvariant())" }
-                Add-History $time.LocalDateTime $row.Path $action 'Imported file history' $previous
+                Add-History $time.LocalDateTime $row.Path $action 'Imported file history' $previous -Deletion:($row.Action -eq 'Deleted')
             }
         } else { $issues.Add('Rename history unavailable. No normalized file-history CSV supplied.') }
     } catch { $issues.Add('The optional file-history CSV could not be read.') }
@@ -2796,7 +2936,7 @@ try {
                             if ($signatures.ContainsKey($digest)) { $label = "Exact catalog hash in stream ($($signatures[$digest].Name))" }
                         }
                     }
-                    $streamEvidence.Add("$path | $($streamInfo.Stream) | $($streamInfo.Length) bytes | $label")
+                    $streamEvidence.Add("$path | $($streamInfo.Stream) | $($streamInfo.Length) bytes | $label | Observed $(Format-LocalTimestamp (Get-Date))")
                 }
             } catch { $issues.Add("NTFS streams could not be read: $path") }
         }
@@ -2821,7 +2961,7 @@ try {
         else { 'Loaded DLLs checked' }
     function Format-History($Record) {
         $window = if ($Record.At -ge $testWindow) { ' [test window]' } else { '' }
-        "$($Record.At.ToString('yyyy-MM-dd HH:mm:ss'))$window | $($Record.Action) | $($Record.Source)"
+        "$(Format-LocalTimestamp $Record.At)$window | $($Record.Action) | $($Record.Source)"
     }
     $modReport = @(
         if ($Combined) {
@@ -2843,6 +2983,8 @@ try {
         foreach ($file in ($findingPaths | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
             [IO.Path]::GetFileName($file)
             "  Path: $file"
+            "  File timestamps: $(Get-FileTimes $file)"
+            foreach ($running in $runningTools[$file]) { "  Running executable: $running" }
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
@@ -2852,10 +2994,11 @@ try {
                     Sort-Object SeenAt -Descending | Select-Object -First 1
             }
             if ($latest) {
-                "  Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))"
+                "  Last launch seen: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource))"
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
             "  Latest log: $(Get-LatestModLogStatus $mod)"
+            "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
             if ($mod) {
                 foreach ($id in $mod.Ids) {
                     $origin = $modOriginRecords["$($mod.Root)|$id|$file"]
@@ -2912,14 +3055,17 @@ try {
                 }
                 foreach ($path in $paths) {
                     "    Path: $path"
+                    "      File timestamps: $(Get-FileTimes $path)"
+                    foreach ($running in $runningTools[$path]) { "      Running executable: $running" }
                     if ($javaArchivePaths.ContainsKey($path)) { "      Live Java reference: $($javaArchivePaths[$path].Role)" }
                     if ($changedSourceFiles.Contains($path)) { '      Source review: Withheld because the scanned file could no longer be verified.' }
                     if ($incompleteDeclaredBundles.Contains($path)) { '      Loader-declared bundle coverage incomplete.' }
                     $mod = $inventoryByFile[$path]
+                    "      Current instance: $(Get-CurrentInstanceStatus $path $mod)"
                     if ($mod -and $mod.Ids.Count) {
                         $latest = $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
                             Sort-Object SeenAt -Descending | Select-Object -First 1
-                        if ($latest) { "      Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource)) | $($latest.Source)" }
+                        if ($latest) { "      Last launch seen: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource)) | $($latest.Source)" }
                         "      Latest log: $(Get-LatestModLogStatus $mod)"
                         foreach ($id in $mod.Ids) {
                             $origin = $modOriginRecords["$($mod.Root)|$id|$path"]
@@ -2949,19 +3095,47 @@ try {
         if ($archiveNames.Count) {
             'Archives with unexpected extensions'
             '-----------------------------------'
-            $archiveNames.ToArray()
+            foreach ($path in $archiveNames) { "ZIP archive with an unexpected extension | $path | $(Get-FileTimes $path)" }
             ''
         }
         'Windows history'
         '---------------'
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
         "Windows BAM: $bamStatus"
-        $otherHistory = @($history | Where-Object { -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
+        'BAM shows the last retained timestamp per matching executable path.'
+        foreach ($record in ($bamHistory | Sort-Object At -Descending | Select-Object -First 150)) {
+            "$(Format-History $record) | $($record.Path)"
+        }
+        if (-not $bamHistory.Count) { 'No matching BAM timestamps in the lookback window.' }
+        if ($bamHistory.Count -gt 150) { "Showing 150 of $($bamHistory.Count) matching BAM records." }
+        $otherHistory = @($history | Where-Object { $_.Source -ne 'Windows BAM' -and $_ -notin $deletionHistory -and -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
         foreach ($record in $otherHistory) {
             $presence = if (Test-Path -LiteralPath $record.Path -PathType Leaf) { '' } else { ' | File currently missing or inaccessible' }
             "$(Format-History $record) | $($record.Path)$presence"
         }
         if (-not $history.Count) { 'No relevant events found in the available sources.' }
+        ''
+        'Deleted files and Recycle Bin'
+        '-----------------------------'
+        foreach ($record in ($deletionHistory | Sort-Object At -Descending | Select-Object -First 150)) {
+            "$(Format-History $record) | $($record.Path)"
+        }
+        if (-not $deletionHistory.Count) { 'No matching file deletions or moves to the Recycle Bin in the available records.' }
+        if ($deletionHistory.Count -gt 150) { "Showing 150 of $($deletionHistory.Count) matching deletion records." }
+        'Current Recycle Bin state (this Windows user):'
+        $binStates.ToArray()
+        if ($binRemovals.Count) {
+            $removalGroups = @($binRemovals | Sort-Object At -Descending | Group-Object { "$($_.Drive)|$(Format-LocalTimestamp $_.At)" })
+            foreach ($group in ($removalGroups | Select-Object -First 30)) {
+                $sample = $group.Group[0]
+                $entries = @($group.Group.Target | Sort-Object -Unique).Count
+                $eventIds = ($group.Group.Id | Sort-Object -Unique) -join ', '
+                "$(Format-LocalTimestamp $sample.At) | $($sample.Drive) | $entries Recycle Bin entries removed | Sysmon event $eventIds"
+            }
+            if ($removalGroups.Count -gt 30) { "Showing 30 of $($removalGroups.Count) Recycle Bin removal timestamps." }
+            'Clear status: Entry removal recorded. The records cannot establish whether the entire bin was emptied.'
+        } else { 'Clear status: Unknown. No Recycle Bin entry removal events were found in the available history.' }
+        'The folder modified time records directory activity.'
         if ($streamEvidence.Count) {
             ''
             'Alternate file streams'
@@ -2976,7 +3150,10 @@ try {
             $macroEvidence.ToArray()
             'Script references can indicate automation. They do not show whether it ran during a test.'
         } else { "No matching macro patterns in $($macroFiles.Count) scripts checked." }
-        if ($macroProcesses.Count) { "Automation programs running (context only): $($macroProcesses -join ', ')" }
+        if ($macroProcesses.Count) {
+            'Automation programs running (context only):'
+            foreach ($process in $macroProcesses) { "  $process" }
+        }
         ''
         'Live process evidence'
         '---------------------'
@@ -3261,11 +3438,11 @@ $accountReport = @(
             $aliases = @($renames.Keys | Where-Object { $renames[$_].Name -ieq $ign } | Sort-Object)
             $latest = (@($ign) + $aliases) | Where-Object { $minecraft.ContainsKey($_) } |
                 ForEach-Object { $minecraft[$_] } | Sort-Object SeenAt -Descending | Select-Object -First 1
-            $lastSeen = if ($latest) { "Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
+            $lastSeen = if ($latest) { "Last launch seen: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
             "$ign | UUID: $($profileIds[$ign]) | $lastSeen"
             foreach ($name in $aliases) {
                 $alias = $minecraft[$name]
-                $oldSeen = if ($alias) { "Last seen under this name: $($alias.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($alias.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
+                $oldSeen = if ($alias) { "Last seen under this name: $(Format-LocalTimestamp $alias.SeenAt) ($($alias.DateSource))" } else { 'Launcher profile listed. No launch observed.' }
                 "  Former IGN: $name ($($renames[$name].Source)) | $oldSeen"
             }
         }
@@ -3280,7 +3457,7 @@ $accountReport = @(
         'Names from logs without a completed check'
         foreach ($ign in $unverified) {
             $hit = $minecraft[$ign]
-            if ($hit) { "$ign | Last launch seen: $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($hit.DateSource))" }
+            if ($hit) { "$ign | Last launch seen: $(Format-LocalTimestamp $hit.SeenAt) ($($hit.DateSource))" }
             else { "$ign | Launcher profile listed. No launch observed." }
         }
     }
@@ -3295,7 +3472,7 @@ $accountReport = @(
         'Offline profiles and launches'
         foreach ($ign in $offlineNames) {
             $hit = $offlineLaunches[$ign]
-            if ($hit) { "$ign | Offline launch at $($hit.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) | $($hit.File):$($hit.Line)" }
+            if ($hit) { "$ign | Offline launch at $(Format-LocalTimestamp $hit.SeenAt) | $($hit.File):$($hit.Line)" }
             foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -eq 'Offline Modrinth profile') {
                 "$ign | Offline Modrinth profile | $($record.File)"
             }
@@ -3314,7 +3491,7 @@ $accountReport = @(
             $count = if ($launchRecords.ContainsKey($ign)) { $launchRecords[$ign].Count } else { 0 }
             "$ign | Distinct launch times: $count"
             if ($match) {
-                "  Latest launch: $($match.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($match.DateSource))"
+                "  Latest launch: $(Format-LocalTimestamp $match.SeenAt) ($($match.DateSource))"
                 "  Source: $($match.File):$($match.Line)"
             }
             foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -notlike 'Offline *' | Sort-Object Kind, Id) {
