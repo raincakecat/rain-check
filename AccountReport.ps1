@@ -401,10 +401,36 @@ namespace RainsAltChecker {
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 if ($CheatScan) {
     Add-Type -AssemblyName System.IO.Compression
+    if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
+        Add-Type -ReferencedAssemblies ([IO.Compression.ZipArchive].Assembly.Location) -TypeDefinition @'
+using System;
+using System.IO.Compression;
+
+namespace RainsAltChecker {
+    public static class ArchiveIndicators {
+        public static bool[] FindPackages(ZipArchive archive, string[] prefixes) {
+            var found = new bool[prefixes.Length];
+            int remaining = found.Length;
+            foreach (var entry in archive.Entries) {
+                string name = entry.FullName;
+                if (!name.EndsWith(".class", StringComparison.Ordinal)) continue;
+                for (int i = 0; i < prefixes.Length; i++) {
+                    if (found[i] || !name.StartsWith(prefixes[i], StringComparison.Ordinal)) continue;
+                    found[i] = true;
+                    if (--remaining == 0) return found;
+                }
+            }
+            return found;
+        }
+    }
+}
+'@
+    }
     $catalog = @(
         @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
         @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstClient'; Package = 'net/wurstclient/' }
     )
+    $prefixes = [string[]]@($catalog | ForEach-Object Package)
     $signatures = @{}
     if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
     try {
@@ -536,16 +562,13 @@ if ($CheatScan) {
                     } catch { $issues.Add("Mod metadata could not be read ($metadataPath): $path") }
                     finally { $reader.Dispose() }
                 }
-                foreach ($rule in $catalog) {
+                $packageMatches = [RainsAltChecker.ArchiveIndicators]::FindPackages($archive, $prefixes)
+                for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
+                    $rule = $catalog[$ruleIndex]
                     $signals = @()
                     if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
                     if ($rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
-                    foreach ($entry in $archive.Entries) {
-                        if ($entry.FullName.StartsWith($rule.Package, [StringComparison]::Ordinal) -and $entry.FullName.EndsWith('.class', [StringComparison]::Ordinal)) {
-                            $signals += "class package $($rule.Package)"
-                            break
-                        }
-                    }
+                    if ($packageMatches[$ruleIndex]) { $signals += "class package $($rule.Package)" }
                     if ($rule.Id -cin $modIds) { $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                     elseif ($signals.Count) { $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                 }
