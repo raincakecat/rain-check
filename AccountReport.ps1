@@ -773,7 +773,7 @@ namespace RainsAltChecker {
                     if ($clickCommand -and -not $click) { $click = $line + 1 }
                     if ($sendCommand -and -not $keyboard) { $keyboard = $line + 1 }
                     if ($clickCommand -or $sendCommand) { $actionLines.Add($line + 1) }
-                    if ($sendCommand -and ([regex]::Matches($statement, '\{[^{}]+\}').Count -ge 2 -or $statement -match '\{[^{}]+\s[2-9][0-9]*\}')) {
+                    if ($sendCommand -and ([regex]::Matches($statement, '\{[^{}]+\}').Count -ge 2 -or $statement -match '\{[^{}]+\s(?:[2-9]|[1-9][0-9]+)\}')) {
                         if (-not $sequence) { $sequence = $line + 1 }
                     }
                     if ($statement -match '(?i)^(?:#HotIf|#IfWinActive|#If)\b.*\b(?:Minecraft|Lunar Client|Prism Launcher)\b' -and -not $minecraftContext) { $minecraftContext = $line + 1 }
