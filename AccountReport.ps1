@@ -1528,21 +1528,6 @@ namespace RainsAltChecker {
                 if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
                 ''
             }
-            'Mod inventory'
-            '-------------'
-            foreach ($mod in $inventory) {
-                $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
-                "$ids | $($mod.File)"
-                "  Latest log: $(Get-LatestModLogStatus $mod)"
-                foreach ($id in $mod.Ids) {
-                    $key = "$($mod.Root)|$id"
-                    if ($loaderRecords.ContainsKey($key)) {
-                        $entry = $loaderRecords[$key]
-                        "  $($entry.Kind) listed ID $id | $($entry.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) | $($entry.Source)"
-                    }
-                }
-            }
-            ''
         }
         'Coverage'
         '--------'
@@ -1560,7 +1545,7 @@ namespace RainsAltChecker {
             if ($DetailedReport) { $scanIssues | ForEach-Object { "  - $_" } }
         }
         if (-not $DetailedReport) {
-            'Use -DetailedReport for class names, hash values, and the full mod inventory.'
+            'Use -DetailedReport for class names, hash values, and scan limits.'
         }
     )
     Save-ScanReport $title $report "$($suspects.Count) suspected mods or tools"
