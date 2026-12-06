@@ -628,6 +628,26 @@ namespace RainsAltChecker {
                         }
                         bool totem = false, click = false, packet = false, send = false;
                         bool target = false, use = false, block = false, slot = false;
+                        bool cancel = false, connection = false, selector = false, inject = false, redirect = false, modify = false, mappedTarget = false;
+                        foreach (string symbol in text) {
+                            if (symbol == null) continue;
+                            if (symbol == "Lorg/spongepowered/asm/mixin/injection/Inject;") inject = true;
+                            if (symbol == "Lorg/spongepowered/asm/mixin/injection/Redirect;" ||
+                                symbol == "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;") redirect = true;
+                            if (symbol == "Lorg/spongepowered/asm/mixin/injection/ModifyArg;" ||
+                                symbol == "Lorg/spongepowered/asm/mixin/injection/ModifyArgs;") modify = true;
+                            if (symbol == "Lnet/minecraft/class_2535;" || symbol == "Lnet/minecraft/network/ClientConnection;" ||
+                                symbol == "Lnet/minecraft/network/Connection;" || symbol == "Lnet/minecraft/class_634;" ||
+                                symbol == "Lnet/minecraft/client/network/ClientPlayNetworkHandler;") connection = true;
+                            if (symbol == "send" || symbol == "sendPacket" || symbol == "method_10743" || symbol == "method_52787" ||
+                                symbol.StartsWith("send(Lnet/minecraft/", StringComparison.Ordinal) ||
+                                symbol.StartsWith("sendPacket(Lnet/minecraft/", StringComparison.Ordinal) ||
+                                symbol.StartsWith("method_10743(Lnet/minecraft/", StringComparison.Ordinal)) selector = true;
+                            if ((symbol.StartsWith("Lnet/minecraft/class_2535;", StringComparison.Ordinal) ||
+                                 symbol.StartsWith("Lnet/minecraft/network/ClientConnection;", StringComparison.Ordinal) ||
+                                 symbol.StartsWith("Lnet/minecraft/network/Connection;", StringComparison.Ordinal)) &&
+                                (symbol.Contains(";send(") || symbol.Contains(";method_10743("))) mappedTarget = true;
+                        }
                         for (int i = 1; i < count; i++) {
                             if (tag[i] != 9 && tag[i] != 10 && tag[i] != 11) continue;
                             string owner = text[a[a[i]]] ?? "";
@@ -637,6 +657,8 @@ namespace RainsAltChecker {
                                  owner == "net/minecraft/world/item/Items") &&
                                 (member == "field_8288" || member == "TOTEM_OF_UNDYING")) totem = true;
                             if (tag[i] == 9) continue;
+                            if (member == "cancel" && (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
+                                owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable")) cancel = true;
                             if ((owner == "net/minecraft/class_636" ||
                                 owner == "net/minecraft/client/network/ClientPlayerInteractionManager" ||
                                 owner == "net/minecraft/client/multiplayer/MultiPlayerGameMode") &&
@@ -673,6 +695,9 @@ namespace RainsAltChecker {
                         if (use && send) hits.Add("ITEMUSE|" + path);
                         if (block && send) hits.Add("BLOCKACTION|" + path);
                         if (slot && send) hits.Add("SLOTSELECT|" + path);
+                        if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
+                        if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
+                        if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
                     }
                 } catch (IOException) { hits.Add("SKIP|" + path); }
                 catch (IndexOutOfRangeException) { hits.Add("SKIP|" + path); }
@@ -768,6 +793,19 @@ namespace RainsAltChecker {
     }
     $inventory = [Collections.Generic.List[object]]::new()
     $archiveNames = [Collections.Generic.List[string]]::new()
+    $nestedInspected = 0
+    $codeLabels = @{
+        TOTEM = 'Totem reference and inventory action in the same class'
+        INVENTORY = 'Inventory interaction API reference'
+        PACKET = 'Inventory packet and send API in the same class'
+        ATTACK = 'Attack packet and send API in the same class'
+        ITEMUSE = 'Item-use packet and send API in the same class'
+        BLOCKACTION = 'Block interaction or player-action packet and send API in the same class'
+        SLOTSELECT = 'Hotbar-selection packet and send API in the same class'
+        PACKETCANCEL = 'Packet cancellation hook indicator'
+        PACKETREDIRECT = 'Packet redirect hook indicator'
+        PACKETARG = 'Packet argument modification hook indicator'
+    }
     $loaderRecords = @{}
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
@@ -846,6 +884,90 @@ namespace RainsAltChecker {
             } catch [System.Management.Automation.ItemNotFoundException] {
                 if ($directory -ne $Path) { $issues.Add("Folder disappeared during scan: $directory") }
             } catch { $issues.Add("Folder could not be read: $directory") }
+        }
+    }
+    function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget) {
+        foreach ($entry in $Archive.Entries) {
+            if ($entry.FullName -notmatch '(?i)\.(jar|zip)$') { continue }
+            $location = $Prefix + ($entry.FullName -replace '[\r\n|]', '_')
+            if ($Depth -gt 2 -or $Budget.Count -ge 16 -or $entry.Length -gt 16MB -or ($Budget.Bytes + $entry.Length) -gt 64MB) {
+                $issues.Add("Bundled archive skipped by inspection limits: $OuterPath > $location")
+                continue
+            }
+            $Budget.Count++
+            $Budget.Bytes += $entry.Length
+            $memory = [IO.MemoryStream]::new()
+            $nested = $null
+            try {
+                $inputStream = $entry.Open()
+                try {
+                    $buffer = New-Object byte[] 8192
+                    while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                        if ($memory.Length + $read -gt $entry.Length) { throw 'Archive exceeded declared length.' }
+                        $memory.Write($buffer, 0, $read)
+                    }
+                } finally { $inputStream.Dispose() }
+                $memory.Position = 0
+                $nested = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
+                if ($nested.Entries.Count -gt 8000) { throw 'Nested entry limit.' }
+                $Budget.Inspected++
+                foreach ($metadataPath in 'fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml') {
+                    $meta = $nested.GetEntry($metadataPath)
+                    if (-not $meta) { continue }
+                    if ($meta.Length -gt 65536) { $issues.Add("Bundled mod metadata exceeds the read limit: $OuterPath > $location"); continue }
+                    $reader = [IO.StreamReader]::new($meta.Open())
+                    try {
+                        $buffer = New-Object char[] 65537
+                        $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
+                        if ($count -eq $buffer.Length) { throw 'Nested metadata exceeded the read limit.' }
+                        $metadata = [string]::new($buffer, 0, $count)
+                        $modIds = @(
+                            if ($metadataPath -eq 'fabric.mod.json') { ($metadata | ConvertFrom-Json).id }
+                            elseif ($metadataPath -eq 'quilt.mod.json') { ($metadata | ConvertFrom-Json).quilt_loader.id }
+                            elseif ($metadataPath -eq 'mcmod.info') {
+                                $legacy = $metadata | ConvertFrom-Json
+                                if ($legacy.modList) { $legacy = $legacy.modList }
+                                foreach ($mod in $legacy) { $mod.modid }
+                            } else {
+                                foreach ($block in [regex]::Matches($metadata, '(?ms)^\s*\[\[mods\]\][^\r\n]*\r?\n(?<body>.*?)(?=^[ \t]*\[|\z)')) {
+                                    $token = [regex]::Match($block.Groups['body'].Value, '(?m)^[ \t]*modId[ \t]*=[ \t]*["'']([a-z0-9_-]+)["'']')
+                                    if ($token.Success) { $token.Groups[1].Value }
+                                }
+                            }
+                        )
+                        foreach ($rule in $catalog) {
+                            if ($rule.Id -cin $modIds) { $review.Add("Bundled mod ID match | $($rule.Name) in $location | $OuterPath") }
+                        }
+                    } catch { $issues.Add("Bundled mod metadata unreadable: $OuterPath > $location") }
+                    finally { $reader.Dispose() }
+                }
+                if ($signatures.Count) {
+                    $memory.Position = 0
+                    $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
+                    if ($signatures.ContainsKey($nestedHash)) {
+                        $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
+                    }
+                }
+                $nestedHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested))
+                if ($nestedHits -match '^(?!SKIP|LIMIT)' -and (Test-FabricReference $nested)) {
+                    $verifiedLibraries.Add("Fabric API (verified upstream content) | $OuterPath > $location")
+                } else {
+                    foreach ($hit in $nestedHits) {
+                        $kind, $class = $hit.Split('|', 2)
+                        if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\r\n|]', '_') | $OuterPath") }
+                        else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
+                    }
+                    $packages = [RainsAltChecker.ArchiveIndicators]::FindPackages($nested, $prefixes)
+                    for ($i = 0; $i -lt $packages.Length; $i++) {
+                        if ($packages[$i]) { $review.Add("Bundled client package indicator | $($catalog[$i].Name) in $location | $OuterPath") }
+                    }
+                }
+                Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget
+            } catch { $issues.Add("Bundled archive could not be inspected: $OuterPath > $location") }
+            finally {
+                if ($nested) { $nested.Dispose() }
+                $memory.Dispose()
+            }
         }
     }
     foreach ($root in $roots) {
@@ -971,7 +1093,7 @@ namespace RainsAltChecker {
                 $bytecodeHits = @()
                 if (-not $knownLibrary -and -not $vanillaLayout) {
                     $bytecodeHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive))
-                    if ($bytecodeHits -match '^(?:TOTEM|INVENTORY|PACKET|ATTACK|ITEMUSE|BLOCKACTION|SLOTSELECT)\|' -and
+                    if ($bytecodeHits -match '^(?!SKIP|LIMIT)' -and
                         (Test-FabricReference $archive)) { $knownLibrary = $true }
                 }
                 if ($knownLibrary) {
@@ -983,23 +1105,18 @@ namespace RainsAltChecker {
                         $kind, $class = $hit.Split('|', 2)
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
-                        $label = switch ($kind) {
-                            'TOTEM' { 'Totem reference and inventory action in the same class' }
-                            'INVENTORY' { 'Inventory interaction API reference' }
-                            'PACKET' { 'Inventory packet and send API in the same class' }
-                            'ATTACK' { 'Attack packet and send API in the same class' }
-                            'ITEMUSE' { 'Item-use packet and send API in the same class' }
-                            'BLOCKACTION' { 'Block interaction or player-action packet and send API in the same class' }
-                            'SLOTSELECT' { 'Hotbar-selection packet and send API in the same class' }
-                        }
+                        $label = $codeLabels[$kind]
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
                         $codeReview.Add("$label | $class | $path")
                         if ($class -ne '(unusual class name)') {
-                            $priority = if ($kind -in 'TOTEM', 'PACKET', 'ATTACK') { 0 } else { 1 }
+                            $priority = if ($kind -in 'TOTEM', 'PACKET', 'ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
                     }
                 }
+                $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0 }
+                Inspect-NestedArchives $archive $path '' 1 $budget
+                $nestedInspected += $budget.Inspected
                 $modIds = @()
                 $entrypoints = @()
                 $descriptions = @()
@@ -1272,6 +1389,10 @@ namespace RainsAltChecker {
             '^Block or player-action' { 'The same class references a block interaction or player-action packet and a send API.'; break }
             '^Item-use' { 'The same class references an item-use packet and a send API.'; break }
             '^Hotbar-selection' { 'The same class references a held-slot packet and a send API.'; break }
+            '^Packet cancellation hook' { 'A class references a packet-send target, a Mixin injection, and a cancellation call. Review the hook before treating it as a gameplay change.'; break }
+            '^Packet redirect hook' { 'A class references a packet-send target and a redirect or wrap hook. Review which call it substitutes.'; break }
+            '^Packet argument modification' { 'A class references a packet-send target and an argument-modification hook. Review which value the hook changes.'; break }
+            '^Bundled ' { 'This evidence came from an archive inside the listed file.'; break }
             '^Inventory packet' { 'The same class references an inventory-click packet and a send API.'; break }
             '^Inventory interaction' { 'The class references the inventory click API, which ordinary inventory mods can also use.'; break }
             '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
@@ -1297,6 +1418,8 @@ namespace RainsAltChecker {
             '^Item-use packet' { 'Item-use packet calls'; break }
             '^Block interaction' { 'Block or player-action packet calls'; break }
             '^Hotbar-selection' { 'Hotbar-selection packet calls'; break }
+            '^Packet (?:cancellation hook|redirect hook|argument modification hook) indicator$' { $parts[0]; break }
+            '^Bundled ' { "$($parts[0]) ($($parts[1]))"; break }
             '^Possible standalone client$' { 'Possible client filename'; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
@@ -1342,6 +1465,9 @@ namespace RainsAltChecker {
                     }
                     if ($evidenceByFile[$file] -like 'Automatic totem equip*') { '      Mod metadata also declares automatic equipping.' }
                 }
+            }
+            foreach ($evidence in ($evidenceByFile[$file] | Where-Object { $_ -match ' | Bundled ' } | Sort-Object)) {
+                "  Bundled source: $($evidence -replace '^.+? \| Bundled ', '')"
             }
             if ($DetailedReport) {
                 '  Evidence:'
@@ -1400,6 +1526,7 @@ namespace RainsAltChecker {
         'Coverage'
         '--------'
         "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
+        "Bundled archives inspected: $nestedInspected"
         if ($verifiedLibraries.Count) {
             "Verified Fabric dependency files excluded from bytecode heuristics: $($verifiedLibraries.Count)"
             if ($DetailedReport) { $verifiedLibraries.ToArray() }
