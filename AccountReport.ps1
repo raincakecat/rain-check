@@ -917,62 +917,93 @@ namespace RainsAltChecker {
         $reviewByFile[$file].Add(($parts[0..($parts.Count-2)] -join ' | '))
     }
     $scanIssues = @($issues | Sort-Object -Unique)
+    $suspects = @{}
+    foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
+        $parts = $line -split ' \| '
+        $file = $parts[-1]
+        $reason = switch -Regex ($parts[0]) {
+            '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
+            '^Shield timing' { 'Shield timing change'; break }
+            '^Inventory interaction' { 'Inventory interaction'; break }
+            '^Inventory packet' { 'Inventory packet calls'; break }
+            '^Attack packet' { 'Attack packet calls'; break }
+            '^Item-use packet' { 'Item-use packet calls'; break }
+            '^Block interaction' { 'Block or player-action packet calls'; break }
+            '^Hotbar-selection' { 'Hotbar-selection packet calls'; break }
+            '^Possible standalone client$' { 'Possible client filename'; break }
+            '^Module class names$' { "Module names ($($parts[1]))"; break }
+            default {
+                if ($parts[1] -like 'SHA-256 *') { "$($parts[0]) (exact hash)" }
+                elseif ($parts[1] -like 'mod ID *') { "$($parts[0]) (mod ID)" }
+                else { "$($parts[0]) (code indicator)" }
+            }
+        }
+        if (-not $suspects.ContainsKey($file)) { $suspects[$file] = [System.Collections.Generic.HashSet[string]]::new() }
+        [void]$suspects[$file].Add($reason)
+    }
+    $duplicateNames = @($suspects.Keys | Group-Object { [IO.Path]::GetFileName($_) } | Where-Object Count -gt 1 | ForEach-Object Name)
     $report = @(
         'Rains Cheat Finder'
         '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
-        "$($found.Count) exact matches | $($identifiers.Count) ID matches | $($reviewByFile.Count) files to review"
         ''
-        if (-not ($found.Count + $identifiers.Count + $reviewByFile.Count)) { 'No catalog matches or review indicators in inspected files.' }
-        if ($found.Count) { 'Exact SHA-256 matches'; $found.ToArray(); '' }
-        if ($identifiers.Count) { 'Mod ID matches'; $identifiers.ToArray(); '' }
-        if ($reviewByFile.Count) {
-            'Files to review'
-            foreach ($file in ($reviewByFile.Keys | Sort-Object)) {
-                $file
-                foreach ($reason in ($reviewByFile[$file] | Sort-Object -Unique)) { "  $reason" }
-            }
-            ''
+        "Suspected mods and tools ($($suspects.Count))"
+        if (-not $suspects.Count) { 'No matches in inspected files.' }
+        foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
+            $name = [IO.Path]::GetFileName($file)
+            if ($name -in $duplicateNames) { $name = $file }
+            $reasons = @($suspects[$file] | Sort-Object)
+            if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
+            "$name | $($reasons -join ', ')"
         }
-        if ($loaded.Count) { 'Catalog matches in the latest launch logs'; $loaded.ToArray(); '' }
-        if ($archiveNames.Count) { 'Archives with unexpected extensions'; $archiveNames.ToArray(); '' }
-        if ($sourceReviews.Count) {
-            if ($DetailedReport) { $sourceReviews.ToArray() }
-            else { $sourceReviews | Where-Object { $_ -match '^(Java source reconstructed|Decompiled source archive):?' } }
+        ''
+        if (-not $DetailedReport) {
+            "$($files.Count) candidate files | $($scanIssues.Count) scan limits or read issues"
+            'Use -DetailedReport for paths, class names, and log evidence.'
         }
-        if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
+        if ($KeepReviewZip -and -not $DetailedReport) { $sourceReviews | Where-Object { $_ -like 'Decompiled source archive:*' } }
         if ($DetailedReport) {
-        ''
-        'Mod inventory'
-        foreach ($mod in $inventory) {
-            $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
-            "$ids | $($mod.File)"
-            foreach ($id in $mod.Ids) {
-                $key = "$($mod.Root)|$id"
-                if ($loaderRecords.ContainsKey($key)) { "  Loader listed ID $id | $($loaderRecords[$key])" }
+            if ($found.Count) { 'Exact SHA-256 matches'; $found.ToArray(); '' }
+            if ($identifiers.Count) { 'Mod ID matches'; $identifiers.ToArray(); '' }
+            if ($reviewByFile.Count) {
+                'Files to review'
+                foreach ($file in ($reviewByFile.Keys | Sort-Object)) {
+                    $file
+                    foreach ($reason in ($reviewByFile[$file] | Sort-Object -Unique)) { "  $reason" }
+                }
+                ''
             }
-        }
-        }
-        ''
-        'Coverage'
-        "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
-        if (-not $signatures.Count) { 'Exact hash coverage unavailable. No file hashes are configured.' }
-        if ($hasStandalone) { 'Standalone hash scan: Downloads, Desktop, and discovered Minecraft folders.' }
-        else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
-        'Standalone filename checks: Prestige and Doomsday. Filename matches require review.'
-        if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
-        'A file match shows presence. A loader entry is evidence from a local log.'
-        if ($scanIssues.Count) {
+            if ($loaded.Count) { 'Catalog matches in the latest launch logs'; $loaded.ToArray(); '' }
+            if ($archiveNames.Count) { 'Archives with unexpected extensions'; $archiveNames.ToArray(); '' }
+            if ($sourceReviews.Count) { $sourceReviews.ToArray() }
+            if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
             ''
-            "Scan limits and unreadable items ($($scanIssues.Count))"
-            if ($DetailedReport) { $scanIssues }
-            else {
-                $scanIssues | Select-Object -First 8
-                if ($scanIssues.Count -gt 8) { 'Use -DetailedReport to list all scan limits and the mod inventory.' }
+            'Mod inventory'
+            foreach ($mod in $inventory) {
+                $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
+                "$ids | $($mod.File)"
+                foreach ($id in $mod.Ids) {
+                    $key = "$($mod.Root)|$id"
+                    if ($loaderRecords.ContainsKey($key)) { "  Loader listed ID $id | $($loaderRecords[$key])" }
+                }
+            }
+            ''
+            'Coverage'
+            "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
+            if (-not $signatures.Count) { 'Exact hash coverage unavailable. No file hashes are configured.' }
+            if ($hasStandalone) { 'Standalone hash scan: Downloads, Desktop, and discovered Minecraft folders.' }
+            else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
+            'Standalone filename checks: Prestige and Doomsday. Filename matches require review.'
+            if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
+            'A file match shows presence. A loader entry is evidence from a local log.'
+            if ($scanIssues.Count) {
+                ''
+                "Scan limits and unreadable items ($($scanIssues.Count))"
+                $scanIssues
             }
         }
     )
-    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($reviewByFile.Count) files to review"
+    Save-ScanReport $title $report "$($suspects.Count) suspected mods or tools"
     return
 }
 $folderIndex = 0

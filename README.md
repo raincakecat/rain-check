@@ -38,7 +38,7 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 ### Reviewing a mod
 
-The default report groups review findings by file and puts exact hash and mod ID matches first. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
+The default report lists one line per suspected file with the filename and short reasons. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
 
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 
