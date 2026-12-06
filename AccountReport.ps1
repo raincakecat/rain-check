@@ -928,8 +928,11 @@ namespace RainsAltChecker {
                         bool totem = false, click = false, packet = false, send = false;
                         bool target = false, use = false, block = false, slot = false;
                         bool cancel = false, connection = false, selector = false, inject = false, redirect = false, modify = false, mappedTarget = false;
+                        bool mace = false, spear = false, tick = false, selectSlot = false;
+                        bool forceKey = false, combatAction = false, rangeAttribute = false, changeAttribute = false;
                         foreach (string symbol in text) {
                             if (symbol == null) continue;
+                            if (symbol == "net/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents") tick = true;
                             if (symbol == "Lorg/spongepowered/asm/mixin/injection/Inject;") inject = true;
                             if (symbol == "Lorg/spongepowered/asm/mixin/injection/Redirect;" ||
                                 symbol == "Lcom/llamalad7/mixinextras/injector/wrapoperation/WrapOperation;") redirect = true;
@@ -948,14 +951,41 @@ namespace RainsAltChecker {
                                 (symbol.Contains(";send(") || symbol.Contains(";method_10743("))) mappedTarget = true;
                         }
                         for (int i = 1; i < count; i++) {
+                            if (tag[i] == 8) {
+                                string literal = text[a[i]];
+                                if (literal == "mace" || literal == "minecraft:mace") mace = true;
+                                if (literal == "spear" || literal == "minecraft:spear") spear = true;
+                            }
                             if (tag[i] != 9 && tag[i] != 10 && tag[i] != 11) continue;
                             string owner = text[a[a[i]]] ?? "";
                             string member = text[a[b[i]]] ?? "";
-                            if (tag[i] == 9 &&
-                                (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" ||
-                                 owner == "net/minecraft/world/item/Items") &&
-                                (member == "field_8288" || member == "TOTEM_OF_UNDYING")) totem = true;
-                            if (tag[i] == 9) continue;
+                            if (tag[i] == 9) {
+                                if (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") {
+                                    if (member == "field_8288" || member == "TOTEM_OF_UNDYING") totem = true;
+                                    if (member == "field_49814" || member == "MACE") mace = true;
+                                    if (member.EndsWith("_SPEAR", StringComparison.Ordinal) ||
+                                        member == "field_63384" || member == "field_63385" || member == "field_63386" ||
+                                        member == "field_63387" || member == "field_63388" || member == "field_63389" || member == "field_63390") spear = true;
+                                }
+                                if ((owner == "net/minecraft/class_5134" || owner == "net/minecraft/entity/attribute/EntityAttributes" ||
+                                     owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
+                                    (member == "field_47759" || member == "ENTITY_INTERACTION_RANGE" || member == "PLAYER_ENTITY_INTERACTION_RANGE")) rangeAttribute = true;
+                                continue;
+                            }
+                            if ((owner == "net/minecraft/class_1661" || owner == "net/minecraft/entity/player/PlayerInventory" ||
+                                 owner == "net/minecraft/world/entity/player/Inventory") &&
+                                (member == "method_61496" || member == "setSelectedSlot" || member == "setSelectedItemSlot")) selectSlot = true;
+                            if ((owner == "net/minecraft/class_304" || owner == "net/minecraft/client/option/KeyBinding" ||
+                                 owner == "net/minecraft/client/KeyMapping") &&
+                                (member == "method_23481" || member == "setPressed" || member == "setDown")) forceKey = true;
+                            if ((owner == "net/minecraft/class_1324" || owner == "net/minecraft/entity/attribute/EntityAttributeInstance" ||
+                                 owner == "net/minecraft/world/entity/ai/attributes/AttributeInstance") &&
+                                (member == "method_6192" || member == "setBaseValue")) changeAttribute = true;
+                            if ((owner == "net/minecraft/class_636" || owner == "net/minecraft/client/network/ClientPlayerInteractionManager" ||
+                                 owner == "net/minecraft/client/multiplayer/MultiPlayerGameMode") &&
+                                (member == "method_2918" || member == "method_75407" || member == "method_2919" ||
+                                 member == "attack" || member == "attackEntity" || member == "attackWithPiercingWeapon" ||
+                                 member == "interactItem" || member == "useItem")) combatAction = true;
                             if (member == "cancel" && (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
                                 owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable")) cancel = true;
                             if ((owner == "net/minecraft/class_636" ||
@@ -994,6 +1024,13 @@ namespace RainsAltChecker {
                         if (use && send) hits.Add("ITEMUSE|" + path);
                         if (block && send) hits.Add("BLOCKACTION|" + path);
                         if (slot && send) hits.Add("SLOTSELECT|" + path);
+                        bool switches = selectSlot || click || (slot && send);
+                        bool acts = forceKey || combatAction || ((target || use) && send);
+                        bool changesReach = rangeAttribute && changeAttribute;
+                        if ((mace || spear) && ((tick && switches && acts) || (switches && acts && changesReach))) {
+                            if (mace) hits.Add("MACE|" + path);
+                            if (spear) hits.Add("SPEAR|" + path);
+                        }
                         if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
                         if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
                         if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
@@ -1054,6 +1091,8 @@ namespace RainsAltChecker {
         @{ Name = 'SalHack'; Id = 'salhack'; Package = 'me/ionar/salhack/' }
         @{ Name = 'Phobot'; Id = 'phobot'; Package = 'me/earth/phobot/' }
         @{ Name = 'FDPClient'; Id = 'fdpclient'; Package = '' }
+        @{ Name = 'SpearCore'; Id = 'spearcore'; Entry = 'thetruetrident.spearcore.SpearcoreClient'; Package = 'thetruetrident/spearcore/' }
+        @{ Name = 'MaceCore'; Id = 'mace-utils'; Entry = 'thetruetrident.macecore.MacecoreClient'; Package = 'thetruetrident/macecore/' }
     )
     $prefixes = [string[]]@($catalog | ForEach-Object Package)
     # Byte lengths and SHA-256 digests published with the official Lambda GitHub release assets.
@@ -1109,6 +1148,8 @@ namespace RainsAltChecker {
     $archiveNames = [Collections.Generic.List[string]]::new()
     $nestedInspected = 0
     $codeLabels = @{
+        MACE = 'Mace references with combat control and automated slot or input signals in the same class'
+        SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
         TOTEM = 'Totem reference and inventory action in the same class'
         INVENTORY = 'Inventory interaction API reference'
         PACKET = 'Inventory packet and send API in the same class'
@@ -1157,6 +1198,28 @@ namespace RainsAltChecker {
         $catalogFingerprint = [BitConverter]::ToString($catalogHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($catalogRows -join "`n"))).Replace('-', '')
     } finally { $catalogHasher.Dispose() }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    $weaponConfigEvidence = @(foreach ($root in $roots) {
+        foreach ($relative in 'config\macecore.json','config\spearcore\spear_config.toml','spearcore\spear_config.toml') {
+            $path = Join-Path $root $relative
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            try {
+                $file = Get-Item -LiteralPath $path
+                if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Length -gt 64KB) { continue }
+                $text = [IO.File]::ReadAllText($path)
+                if ($relative -eq 'config\macecore.json') {
+                    $modName = 'MaceCore'
+                    $config = $text | ConvertFrom-Json
+                    $keys = @('axeSwapping','pearlCatching','spearSwapping','shieldSlamming','autoAxeShift','aimAssist' | Where-Object { $config.$_ -is [bool] })
+                } else {
+                    $modName = 'SpearCore'
+                    $keys = @('dashing','omnidirectionalDashing','rangeExtensions' | Where-Object {
+                        $text -cmatch ('(?m)^\s*' + $_ + '\s*=\s*(?:true|false)\b')
+                    })
+                }
+                if ($keys.Count -ge 2) { "${modName} | $path | Recognized setting names: $($keys -join ', ')" }
+            } catch { $issues.Add("Weapon mod configuration could not be read: $path") }
+        }
+    })
     function Get-VanillaArchiveStatus($Stream, [string]$Version) {
         if ($Offline -or $Version -notmatch '^[0-9A-Za-z._+-]{1,80}$') { return 'Reference unavailable' }
         if (-not $mojangManifest.Attempted) {
@@ -1678,7 +1741,7 @@ namespace RainsAltChecker {
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
                         $codeReview.Add("$label | $class | $path")
                         if ($class -ne '(unusual class name)' -and -not $duplicate) {
-                            $priority = if ($kind -in 'TOTEM', 'PACKET', 'ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
+                            $priority = if ($kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
                     }
@@ -2070,6 +2133,7 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
             '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
@@ -2118,6 +2182,8 @@ namespace RainsAltChecker {
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
+            '^Mace references with combat control' { 'Mace combat automation indicators'; break }
+            '^Spear references with combat control' { 'Spear combat automation indicators'; break }
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
             '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
             '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
@@ -2524,6 +2590,13 @@ try {
             'Launch evidence'
             '---------------'
             $loaded.ToArray()
+            ''
+        }
+        if ($weaponConfigEvidence.Count) {
+            'Weapon mod configuration evidence'
+            '---------------------------------'
+            $weaponConfigEvidence | Sort-Object -Unique
+            'Configuration files can remain after a mod is removed.'
             ''
         }
         if ($archiveNames.Count) {
