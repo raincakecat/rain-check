@@ -1043,26 +1043,98 @@ namespace RainsAltChecker {
         }
     }
 
-    Show-ScanStatus 94 'Checking launch logs' -Stage
+    Show-ScanStatus 94 'Checking launch history' -Stage
     foreach ($folder in $logDirectories) {
-        $path = Join-Path $folder 'latest.log'
+        if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+        $root = Split-Path -Parent $folder
+        $wanted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($mod in $inventory) {
+            if ($mod.Root -eq $root) { foreach ($id in $mod.Ids) { [void]$wanted.Add($id) } }
+        }
+        foreach ($rule in $catalog) { [void]$wanted.Add($rule.Id) }
         try {
-            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-            $lineNumber = 0
-            $listing = $false
-            foreach ($line in (Get-Content -LiteralPath $path -TotalCount 2000)) {
-                $lineNumber++
-                if ($line -match '\[main/INFO\]: Loading \d+ mods:\s*$') { $listing = $true; continue }
-                if (-not $listing) { continue }
-                if ($line -notmatch '^\s*[-|\\]+\s+(?<id>[a-z0-9_-]+)\s+\S+') { $listing = $false; continue }
-                $modId = $Matches['id']
-                $key = "$(Split-Path -Parent $folder)|$modId"
-                if (-not $loaderRecords.ContainsKey($key)) { $loaderRecords[$key] = "$($path):$lineNumber" }
-                foreach ($rule in $catalog) {
-                    if ($modId -ceq $rule.Id) { $loaded.Add("$($rule.Name) | Loader listed $($rule.Id) | $($path):$lineNumber") }
+            $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -eq 'latest.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$' })
+        } catch { $issues.Add("Launch log directory could not be read: $folder"); continue }
+        foreach ($log in $logs) {
+            $inputFile = $null
+            $stream = $null
+            $reader = $null
+            try {
+                $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+                $stream = $inputFile
+                if ($log.Extension -eq '.gz') { $stream = [IO.Compression.GZipStream]::new($inputFile, [IO.Compression.CompressionMode]::Decompress, $true) }
+                $reader = [IO.StreamReader]::new($stream)
+                $lineNumber = 0
+                $listing = $false
+                $lunar = $false
+                $seenAt = [datetime]::MinValue
+                $dateSource = ''
+                while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
+                    $lineNumber++
+                    if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
+                        $ids = $Matches['ids']
+                        $time = $Matches['time']
+                        $date = [datetime]::MinValue
+                        $dateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
+                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
+                                $dateSource = 'archive date'
+                            } else {
+                                $date = $log.LastWriteTime.Date
+                                $dateSource = 'estimated from file date'
+                            }
+                        }
+                        $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                        foreach ($modId in ($ids -split ',\s*')) {
+                            if (-not $wanted.Contains($modId)) { continue }
+                            $key = "$root|$modId"
+                            $existing = $loaderRecords[$key]
+                            if ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName))) { continue }
+                            $loaderRecords[$key] = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Resource manager' }
+                        }
+                        break
+                    }
+                    if ($line.Contains(' mods:') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] (?:\[main/INFO\]: Loading \d+ mods:|\[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\] Loading \d+ external mods:)\s*$') {
+                        $lunar = $line.Contains('Ichor+Fabric/')
+                        $date = [datetime]::MinValue
+                        $time = $Matches['time']
+                        $dateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
+                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
+                                $dateSource = 'archive date'
+                            } else {
+                                $date = $log.LastWriteTime.Date
+                                $dateSource = 'estimated from file date'
+                            }
+                        }
+                        $seenAt = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                        $listing = $true
+                        continue
+                    }
+                    if (-not $listing) { continue }
+                    $entry = if ($lunar) {
+                        [regex]::Match($line, '^\[\d{2}:\d{2}:\d{2}\] \[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\]\s+[-|\\]+\s+([a-z0-9_-]+)\s+\S+')
+                    } else { [regex]::Match($line, '^\s*[-|\\]+\s+([a-z0-9_-]+)\s+\S+') }
+                    if (-not $entry.Success) { $listing = $false; continue }
+                    $modId = $entry.Groups[1].Value
+                    if (-not $wanted.Contains($modId)) { continue }
+                    $key = "$root|$modId"
+                    if (-not $loaderRecords.ContainsKey($key) -or $seenAt -gt $loaderRecords[$key].SeenAt) {
+                        $loaderRecords[$key] = [pscustomobject]@{ Id = $modId; SeenAt = $seenAt; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Loader' }
+                    }
                 }
+            } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
+            finally {
+                if ($reader) { $reader.Dispose() }
+                if ($stream -and $stream -ne $inputFile) { $stream.Dispose() }
+                if ($inputFile) { $inputFile.Dispose() }
             }
-        } catch { $issues.Add("Launch log could not be read: $path") }
+        }
+    }
+    foreach ($rule in $catalog) {
+        foreach ($record in ($loaderRecords.Values | Where-Object Id -ceq $rule.Id | Sort-Object SeenAt -Descending)) {
+            $loaded.Add("$($rule.Name) | $($record.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
+        }
     }
     $scanIssues = @($issues | Sort-Object -Unique)
     function Get-FlagExplanation([string]$Reason) {
@@ -1084,6 +1156,8 @@ namespace RainsAltChecker {
     }
     $suspects = @{}
     $evidenceByFile = @{}
+    $inventoryByFile = @{}
+    foreach ($mod in $inventory) { $inventoryByFile[$mod.File] = $mod }
     foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
         $parts = $line -split ' \| '
         $file = $parts[-1]
@@ -1120,6 +1194,15 @@ namespace RainsAltChecker {
         foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
             [IO.Path]::GetFileName($file)
             "  Path: $file"
+            $mod = $inventoryByFile[$file]
+            $latest = if ($mod) {
+                $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
+                    Sort-Object SeenAt -Descending | Select-Object -First 1
+            }
+            if ($latest) {
+                "  Last launch seen: $($latest.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($latest.DateSource))"
+                "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
+            } else { '  Last launch seen: No matching record.' }
             $reasons = @($suspects[$file] | Sort-Object)
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
@@ -1175,7 +1258,10 @@ namespace RainsAltChecker {
                 "$ids | $($mod.File)"
                 foreach ($id in $mod.Ids) {
                     $key = "$($mod.Root)|$id"
-                    if ($loaderRecords.ContainsKey($key)) { "  Loader listed ID $id | $($loaderRecords[$key])" }
+                    if ($loaderRecords.ContainsKey($key)) {
+                        $entry = $loaderRecords[$key]
+                        "  $($entry.Kind) listed ID $id | $($entry.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) | $($entry.Source)"
+                    }
                 }
             }
             ''

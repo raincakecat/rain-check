@@ -38,7 +38,7 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 ### Reviewing a mod
 
-The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Launch evidence and scan coverage have separate sections. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
+The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Last launch seen uses the latest matching mod ID in that instance's retained Fabric or Lunar loader or startup resource listings, including compressed archives. Each entry names its source and indicates whether its date came from the log, archive name, or file date. A listing does not identify the exact archive when multiple files declare the same ID and does not establish when a mod feature ran. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits.
 
 Verified Fabric API dependencies are excluded from packet heuristics. The checker can identify pinned builds by SHA-256. For flagged modules with a supported Fabric API ID and version, it fetches the matching public Maven artifact and compares archive contents, including executable manifest attributes, apart from signing metadata. Copying a mod ID or modifying a class does not inherit the exception. An unavailable reference leaves the finding in review.
 
