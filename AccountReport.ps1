@@ -428,7 +428,7 @@ namespace RainsAltChecker {
     }
     $catalog = @(
         @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
-        @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstClient'; Package = 'net/wurstclient/' }
+        @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstInitializer'; Package = 'net/wurstclient/' }
     )
     $prefixes = [string[]]@($catalog | ForEach-Object Package)
     $signatures = @{}
