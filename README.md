@@ -8,6 +8,8 @@ curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/rai
 
 The scan saves a read-only `Raincake's Checker.log` in Downloads, prints its SHA-256, and selects the file in Explorer. Later runs get numbered filenames. Keep Minecraft open for live process checks. `run-cheats.cmd` starts the same scan.
 
+The CMD launcher verifies the downloaded scanner against the published SHA-256 before it runs. The report lists drive read failures by drive. The report hash lets you compare the bytes of a shared copy with the original output. A report generated on a player's PC still depends on the files, processes, and Windows records visible there.
+
 Both checks share one drive search. The scanner looks in the usual Minecraft Java, Lunar Client, CurseForge, Modrinth, and Prism locations. It also checks custom game directories in Minecraft Launcher, Prism's `InstanceDir`, and Modrinth's custom app directory. It searches ready fixed and removable drives, up to six at a time, and skips unreadable folders, reparse points such as junctions, and folders named `Codex` or `Codex-Archive` during discovery. Drive coverage lists which drives it checked.
 
 ## Minecraft accounts
@@ -59,6 +61,8 @@ The checker reads loaded DLL paths and startup agent paths from identified Java 
 The checker reads supported [Java argument files](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#java-command-line-argument-files) named by absolute local paths. It scans local JARs named in classpath, module path, launcher, and agent options. The report shows relevant paths and coverage and omits raw command lines, argument-file contents, agent options, and account tokens. Relative paths and loose class directories have limited coverage. A launcher reference can include a library that Java never initializes.
 
 When Sysmon was already configured and running, the scan lists retained module loads, remote threads, and process access for that process and start time. It reads existing records without changing Sysmon. A closed game, blocked access, or missing events limits the evidence available.
+
+The **Live process recheck** records whether the same Minecraft PID and process start time were still visible when the scan finished. If the process exited, its PID was reused, or the lookup failed, the report marks that check incomplete. Live findings apply to their recorded observation times. The report relies on information available on the scanned PC.
 
 Each finding shows the file's creation and modification times. **Current instance** gives the Minecraft PID and time for a loaded DLL, a JVM argument referencing the file, or a mod ID listed in `latest.log` during that process's lifetime. Mod ID entries require the live game directory to match. If multiple archives declare the same ID, the report gives the count. Running standalone executables are labeled by exact path and show their PID, start time, and observation time.
 

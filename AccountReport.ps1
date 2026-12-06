@@ -36,6 +36,33 @@ function Format-LocalTimestamp([datetime]$Time) {
     if ($Time.Kind -eq [DateTimeKind]::Utc) { $Time = $Time.ToLocalTime() }
     $Time.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)
 }
+function Get-LiveEndStatus($Instances) {
+    $checkedAt = Format-LocalTimestamp (Get-Date)
+    ''
+    'Live process recheck'
+    '--------------------'
+    "Checked at $checkedAt"
+    if (-not $Instances.Count) { 'Incomplete. No Minecraft process was identified during live inspection.' }
+    foreach ($gamePid in ($Instances.Keys | Sort-Object)) {
+        $instance = $Instances[$gamePid]
+        $status = if ($instance.Invalid) { 'Incomplete. PID changed during live inspection.' }
+        elseif (-not $instance.Start) { 'Incomplete. Original process start time unavailable.' }
+        else {
+            try {
+                $actualStart = (Get-Process -Id $gamePid -ErrorAction Stop).StartTime
+                if (-not $actualStart) { 'Incomplete. Final process start time unavailable.' }
+                elseif ([Math]::Abs(($actualStart.ToFileTimeUtc() - $instance.Start.ToFileTimeUtc())) -gt $instance.StartTolerance) {
+                    'Incomplete. PID now belongs to a different process.'
+                } else { 'Same Minecraft process still running.' }
+            } catch {
+                if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'Incomplete. Minecraft exited before the report was saved.' }
+                else { 'Incomplete. Could not verify the process at the end of the scan.' }
+            }
+        }
+        "PID $gamePid | $status"
+    }
+    'Live findings reflect the time they were observed.'
+}
 if ($Combined) { $CheatScan = $true }
 $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
     else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
@@ -307,6 +334,12 @@ $logDirectories = @(
 $configuredLogDirectories = @($logDirectories)
 $driveMacroPaths = @()
 $driveMacroLimit = $false
+$driveReadFailures = @{}
+function Get-DriveReadLimits {
+    foreach ($drive in ($driveReadFailures.Keys | Sort-Object)) {
+        if ($driveReadFailures[$drive]) { "Drive $drive | $($driveReadFailures[$drive]) folders could not be fully read" }
+    }
+}
 if ($FullScan) {
     $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
     if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
@@ -352,6 +385,7 @@ namespace RainsAltChecker {
         public readonly ConcurrentBag<string> Logs = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> AutoHotkey = new ConcurrentBag<string>();
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
+        public readonly ConcurrentDictionary<string, int> ReadFailures = new ConcurrentDictionary<string, int>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
         public int Completed, Visited, MacroFilesFound;
         public bool IncludeModFolders;
@@ -363,15 +397,18 @@ namespace RainsAltChecker {
 
         private void ScanDrive(string root) {
             Active.TryAdd(root, 0);
+            int readFailures = 0;
             try {
                 var pending = new Stack<string>();
                 pending.Push(root);
                 while (pending.Count != 0) {
                     string directory = pending.Pop();
                     Interlocked.Increment(ref Visited);
-                    if (QueueChildren(directory, pending) && directory == root) Checked.Add(root);
+                    if (!QueueChildren(directory, pending)) readFailures++;
+                    else if (directory == root) Checked.Add(root);
                 }
             } finally {
+                ReadFailures[root] = readFailures;
                 byte ignored;
                 Active.TryRemove(root, out ignored);
                 Interlocked.Increment(ref Completed);
@@ -444,6 +481,7 @@ namespace RainsAltChecker {
     }
     $null = $search.GetAwaiter().GetResult()
     $checkedDrives.UnionWith($scanner.Checked)
+    foreach ($failure in $scanner.ReadFailures.GetEnumerator()) { $driveReadFailures[$failure.Key] = $failure.Value }
     $logDirectories += @($scanner.Logs)
     $driveMacroPaths = @($scanner.AutoHotkey)
     $driveMacroLimit = $scanner.MacroFilesFound -gt 4096
@@ -766,7 +804,7 @@ namespace RainsAltChecker {
                     $instanceSource = 'latest.log held open by this process'
                 }
             }
-            $liveInstances[$gamePid] = [pscustomobject]@{ Root=$instance; Start=$processStart; Observed=$observedAt; Invalid=$false }
+            $liveInstances[$gamePid] = [pscustomobject]@{ Root=$instance; Start=$processStart; StartTolerance=[TimeSpan]::TicksPerMillisecond; Observed=$observedAt; Invalid=$false }
             $startText = if ($processStart) { Format-LocalTimestamp $processStart } else { 'unavailable' }
             $liveEvidence.Add("Minecraft Java process | PID $gamePid | Started: $startText | Observed: $(Format-LocalTimestamp $observedAt)")
             $liveEvidence.Add("  Identified from: $($game.GameSignal)")
@@ -814,12 +852,15 @@ namespace RainsAltChecker {
             try {
                 $process = Get-Process -Id $gamePid -ErrorAction Stop
                 $gameStart = $process.StartTime
-                if ($game.CreationDate -and [Math]::Abs(($gameStart - [datetime]$game.CreationDate).TotalSeconds) -gt 2) {
+                if ($gameStart -and $processStart -and [Math]::Abs($gameStart.ToFileTimeUtc() - $processStart.ToFileTimeUtc()) -gt $liveInstances[$gamePid].StartTolerance) {
                     $gameStart = $null
                     $liveInstances[$gamePid].Invalid = $true
                     throw 'The process ID changed.'
                 }
-                $liveInstances[$gamePid].Start = $gameStart
+                if ($gameStart) {
+                    $liveInstances[$gamePid].Start = $gameStart
+                    $liveInstances[$gamePid].StartTolerance = 0
+                }
                 $modules = @($process.Modules | Where-Object { $_.FileName -like '*.dll' })
                 if (-not $modules.Count) { throw 'No readable module list.' }
                 $windowsRoot = $env:WINDIR.TrimEnd('\') + '\'
@@ -3295,6 +3336,7 @@ try {
             "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
             $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
             if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
+            Get-DriveReadLimits
         }
         "Candidate files: $($files.Count) | Catalog: $($catalog.Count) mod IDs, $($signatures.Count) hashes"
         "Bundled archives: $nestedInspected inspected, $($archiveLimits.Count) skipped by limits"
@@ -3332,7 +3374,7 @@ try {
     )
     $modSummary = "$($findingPaths.Count) findings, $($reviewGroups.Count) generic review groups"
     if (-not $Combined) {
-        Save-ScanReport $title $modReport $modSummary
+        Save-ScanReport $title ($modReport + @(Get-LiveEndStatus $liveInstances)) $modSummary
         return
     }
     $issues = $accountIssues
@@ -3619,6 +3661,7 @@ $accountReport = @(
     '---------------'
     'Drives checked: ' + $(if ($checked.Count) { $checked -join ', ' } else { 'None' })
     'Drives not checked: ' + $(if ($unchecked.Count) { $unchecked -join ', ' } else { 'None' })
+    Get-DriveReadLimits
     if ($issues.Count) {
         ''
         'Read issues'
@@ -3630,7 +3673,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $accountReport + @('') + $modReport
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $accountReport + @('') + $modReport + @(Get-LiveEndStatus $liveInstances)
     $resultSummary += "  |  $modSummary"
 } else { $report = $accountReport }
 $progressSection = ''
