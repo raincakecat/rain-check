@@ -3319,23 +3319,31 @@ namespace RainsAltChecker {
     function Read-PrefetchLaunches {
         $directory = Join-Path $env:WINDIR 'Prefetch'
         $scratch = $null
+        $stage = 'listing Prefetch files'
         try {
             $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($path in $suspects.Keys) {
                 if ($path -like '*.exe') { [void]$names.Add([IO.Path]::GetFileName($path)) }
             }
-            $candidates = @(Get-ChildItem -LiteralPath $directory -File -Filter '*.pf' -ErrorAction Stop | Where-Object {
-                if ($_.Name -match '^(?<exe>.+\.exe)-[a-f0-9]{8}\.pf$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    $names.Contains($Matches.exe) -or [IO.Path]::GetFileNameWithoutExtension($Matches.exe) -match $standaloneNames
+            $candidates = @(foreach ($path in [IO.Directory]::EnumerateFiles($directory,'*.pf')) {
+                if ([IO.Path]::GetFileName($path) -notmatch '^(?<exe>.+\.exe)-[a-f0-9]{8}\.pf$') { continue }
+                $name = $Matches.exe
+                if ($names.Contains($name) -or [IO.Path]::GetFileNameWithoutExtension($name) -match $standaloneNames) {
+                    $file = [IO.FileInfo]::new($path)
+                    if (-not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $file }
                 }
-            } | Sort-Object LastWriteTimeUtc -Descending)
+            })
+            $candidates = @($candidates | Sort-Object LastWriteTimeUtc -Descending)
             if (-not $candidates.Count) { return 'No matching Prefetch files' }
             if ($Offline) { return 'Unavailable in offline mode (Prefetch parser download skipped)' }
+            $stage = 'preparing temporary files'
             $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('Raincake-Prefetch-' + [guid]::NewGuid().ToString('N')))).FullName
             $inputDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'input')).FullName
             $zipPath = Join-Path $scratch 'parser.zip'
             $exe = Join-Path $scratch 'PECmd.exe'
+            $stage = 'downloading PECmd'
             Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri 'https://download.ericzimmermanstools.com/PECmd.zip' -OutFile $zipPath
+            $stage = 'verifying and extracting PECmd'
             if ((Get-Item -LiteralPath $zipPath).Length -gt 16MB) { return 'Unavailable (PECmd download exceeded the size limit)' }
             $hash = [Security.Cryptography.SHA256]::Create()
             $zipStream = [IO.File]::OpenRead($zipPath)
@@ -3353,6 +3361,7 @@ namespace RainsAltChecker {
             } finally { $zipStream.Dispose(); $hash.Dispose() }
             $total = 0L
             $copied = 0
+            $stage = 'copying Prefetch files'
             foreach ($file in ($candidates | Select-Object -First 256)) {
                 if ($file.Length -gt 4MB -or $total + $file.Length -gt 32MB) { continue }
                 try {
@@ -3362,6 +3371,7 @@ namespace RainsAltChecker {
                 } catch {}
             }
             if (-not $copied) { return 'Matching Prefetch files could not be copied within the scan limits' }
+            $stage = 'running PECmd'
             $arguments = '-d "{0}" -q --csv "{1}" --csvf prefetch.csv --co false --dt "yyyy-MM-ddTHH:mm:ss.fffffffK"' -f $inputDir,$scratch
             $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
             try {
@@ -3369,6 +3379,7 @@ namespace RainsAltChecker {
                 if ($process.ExitCode -ne 0) { return 'Unavailable (PECmd did not complete successfully)' }
             } finally { $process.Dispose() }
             $csv = Join-Path $scratch 'prefetch.csv'
+            $stage = 'reading PECmd output'
             if (-not (Test-Path -LiteralPath $csv -PathType Leaf)) { return 'No matching Prefetch files could be decoded' }
             $results = @(Import-Csv -LiteralPath $csv)
             $skipped = $candidates.Count - $copied
@@ -3389,7 +3400,14 @@ namespace RainsAltChecker {
                 }
             }
             "Parsed $($results.Count) matching files. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors."
-        } catch { 'Unavailable (Prefetch folder or parser could not be read)' }
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($stage -eq 'listing Prefetch files' -and $cause -is [UnauthorizedAccessException]) {
+                'Access denied by Windows. Run the checker from an administrator Command Prompt to retry.'
+            } elseif ($stage -eq 'listing Prefetch files' -and $cause -is [IO.DirectoryNotFoundException]) {
+                'Unavailable (Windows Prefetch folder was not found)'
+            } else { "Unavailable (failed while $stage)" }
+        }
         finally {
             $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
             if ($scratch -and $scratch.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and
