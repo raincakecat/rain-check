@@ -38,6 +38,8 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 ### Reviewing a mod
 
+The mod inventory lists candidate files in each discovered `mods` folder and any readable mod IDs. ZIP containers with unusual extensions in those folders are inspected and reported separately. Where the same instance's latest log lists a matching mod ID, the inventory includes the source file and line. A loader ID does not identify the exact archive when multiple files declare it.
+
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 
 For archives without a catalog match, Cheat Finder flags recognizable module class names across two or more families: combat, inventory, movement, and rendering. This is static triage. It does not determine what the bytecode does. Chest looting, automated armor/offhand swaps, and dropping unwanted items are useful behaviors to investigate alongside combat automation. Inventory sorting and slot changes alone are insufficient evidence because ordinary inventory mods use them too. [LiquidBounce inventory modules](https://liquidbounce.net/docs/modules/shared-settings/inventory-constraints) · [Inventory++ metadata](https://modrinth.com/mod/inventory)

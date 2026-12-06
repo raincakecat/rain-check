@@ -567,9 +567,12 @@ namespace RainsAltChecker {
     $codeReview = [Collections.Generic.List[string]]::new()
     $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
+    $inventory = [Collections.Generic.List[object]]::new()
+    $archiveNames = [Collections.Generic.List[string]]::new()
+    $loaderRecords = @{}
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
-    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false) {
+    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $pending.Push($Path)
         while ($pending.Count) {
@@ -590,10 +593,25 @@ namespace RainsAltChecker {
                     }
                     if ($child.PSIsContainer) {
                         if ($Recurse -and $child.Name -notin 'assets', 'libraries', 'saves', 'natives', 'runtime') { $pending.Push($child.FullName) }
-                    } elseif ($child.Extension -in $Extensions) {
+                    } else {
+                        $disguised = $false
+                        if ($child.Extension -notin $Extensions) {
+                            if (-not $ModRoot -or $child.Length -lt 4) { continue }
+                            try {
+                                $probe = [IO.File]::Open($child.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+                                try { $disguised = $probe.ReadByte() -eq 80 -and $probe.ReadByte() -eq 75 -and $probe.ReadByte() -eq 3 -and $probe.ReadByte() -eq 4 }
+                                finally { $probe.Dispose() }
+                            } catch { $issues.Add("File header could not be read: $($child.FullName)") }
+                            if (-not $disguised) { continue }
+                        }
                         if ($NameOnly -and $child.BaseName -notmatch $standaloneNames) { continue }
-                        if ($files.ContainsKey($child.FullName)) { $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect }
-                        else { $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = $Inspect } }
+                        if ($files.ContainsKey($child.FullName)) {
+                            $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect
+                            if ($ModRoot) { $files[$child.FullName].ModRoot = $ModRoot }
+                        } else {
+                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = $Inspect; ModRoot = $ModRoot; UnexpectedExtension = $disguised }
+                        }
+                        if ($disguised) { $files[$child.FullName].UnexpectedExtension = $true }
                     }
                 }
             } catch [System.Management.Automation.ItemNotFoundException] {
@@ -603,9 +621,8 @@ namespace RainsAltChecker {
     }
     foreach ($root in $roots) {
         Add-ScanFiles $root @('.jar', '.zip') $false $true
-        foreach ($subfolder in 'mods', 'versions') {
-            Add-ScanFiles (Join-Path $root $subfolder) @('.jar', '.zip') $true $true
-        }
+        Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip') $true $true $false $root
+        Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip') $true $true
         Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
@@ -621,6 +638,11 @@ namespace RainsAltChecker {
             Show-ScanStatus (65 + [int][Math]::Floor(27 * $index / $files.Count)) "Inspecting files | $index/$($files.Count)"
             $file = $candidate.File
             $path = $file.FullName
+            $inventoryItem = $null
+            if ($candidate.ModRoot) {
+                $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @() }
+                $inventory.Add($inventoryItem)
+            }
             if ($file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
             if (-not $candidate.Inspect -and -not $hasStandalone) { continue }
             $stream = $null
@@ -631,7 +653,7 @@ namespace RainsAltChecker {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
                     if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
                         $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
-                        continue
+                        if (-not $candidate.Inspect) { continue }
                     }
                     $stream.Position = 0
                 }
@@ -641,6 +663,7 @@ namespace RainsAltChecker {
                     continue
                 }
                 $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+                if ($candidate.UnexpectedExtension) { $archiveNames.Add("ZIP archive with an unexpected extension | $path") }
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
@@ -712,6 +735,7 @@ namespace RainsAltChecker {
                     finally { $reader.Dispose() }
                 }
                 $described = $descriptions -join ' '
+                if ($inventoryItem) { $inventoryItem.Ids = @($modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Sort-Object -Unique) }
                 if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
                     $review.Add("Automatic totem equip | Declared mod behavior | $path")
                 }
@@ -839,8 +863,11 @@ namespace RainsAltChecker {
                 if ($line -match '\[main/INFO\]: Loading \d+ mods:\s*$') { $listing = $true; continue }
                 if (-not $listing) { continue }
                 if ($line -notmatch '^\s*[-|\\]+\s+(?<id>[a-z0-9_-]+)\s+\S+') { $listing = $false; continue }
+                $modId = $Matches['id']
+                $key = "$(Split-Path -Parent $folder)|$modId"
+                if (-not $loaderRecords.ContainsKey($key)) { $loaderRecords[$key] = "$($path):$lineNumber" }
                 foreach ($rule in $catalog) {
-                    if ($Matches['id'] -ceq $rule.Id) { $loaded.Add("$($rule.Name) | Loader listed $($rule.Id) | $($path):$lineNumber") }
+                    if ($modId -ceq $rule.Id) { $loaded.Add("$($rule.Name) | Loader listed $($rule.Id) | $($path):$lineNumber") }
                 }
             }
         } catch { $issues.Add("Launch log could not be read: $path") }
@@ -869,6 +896,20 @@ namespace RainsAltChecker {
         ''
         'Launch evidence (latest client logs)'
         if ($loaded.Count) { $loaded.ToArray() } else { 'No matching loader entries found.' }
+        ''
+        'Archives with unexpected extensions'
+        if ($archiveNames.Count) { $archiveNames.ToArray() } else { 'None found in scanned mod folders.' }
+        ''
+        'Mod inventory'
+        if (-not $inventory.Count) { 'No candidate files found in scanned mod folders.' }
+        foreach ($mod in $inventory) {
+            $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
+            "$ids | $($mod.File)"
+            foreach ($id in $mod.Ids) {
+                $key = "$($mod.Root)|$id"
+                if ($loaderRecords.ContainsKey($key)) { "  Loader listed ID $id | $($loaderRecords[$key])" }
+            }
+        }
         ''
         'Coverage'
         "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
