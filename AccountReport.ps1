@@ -5,6 +5,7 @@ param(
     [switch]$Offline,
     [switch]$FullScan,
     [switch]$CheatScan,
+    [switch]$NoDecompile,
     [string]$CheatCatalog,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
@@ -404,10 +405,90 @@ if ($CheatScan) {
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
         Add-Type -ReferencedAssemblies ([IO.Compression.ZipArchive].Assembly.Location) -TypeDefinition @'
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.IO.Compression;
+using System.Text;
 
 namespace RainsAltChecker {
     public static class ArchiveIndicators {
+        private static int Byte(BinaryReader reader) { return reader.ReadByte(); }
+        private static int Short(BinaryReader reader) { return (Byte(reader) << 8) | Byte(reader); }
+        private static void Skip(BinaryReader reader, int count) {
+            for (int i = 0; i < count; i++) Byte(reader);
+        }
+
+        public static string[] FindCombatCode(ZipArchive archive) {
+            var hits = new List<string>();
+            long bytes = 0;
+            int classes = 0;
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if (!path.EndsWith(".class", StringComparison.Ordinal)) continue;
+                if (++classes > 8000 || (bytes += entry.Length) > 64 * 1024 * 1024) {
+                    hits.Add("LIMIT");
+                    break;
+                }
+                if (entry.Length > 512 * 1024) { hits.Add("SKIP|" + path); continue; }
+                try {
+                    using (var reader = new BinaryReader(entry.Open())) {
+                        if (Short(reader) != 0xCAFE || Short(reader) != 0xBABE) continue;
+                        Skip(reader, 4);
+                        int count = Short(reader);
+                        var text = new string[count];
+                        var tag = new byte[count];
+                        var a = new int[count];
+                        var b = new int[count];
+                        for (int i = 1; i < count; i++) {
+                            tag[i] = reader.ReadByte();
+                            switch (tag[i]) {
+                                case 1:
+                                    int len = Short(reader);
+                                    byte[] symbol = reader.ReadBytes(len);
+                                    if (symbol.Length != len) throw new EndOfStreamException();
+                                    text[i] = Encoding.UTF8.GetString(symbol);
+                                    break;
+                                case 7: case 8: case 16: case 19: case 20: a[i] = Short(reader); break;
+                                case 9: case 10: case 11: case 12: case 17: case 18:
+                                    a[i] = Short(reader); b[i] = Short(reader); break;
+                                case 3: case 4: Skip(reader, 4); break;
+                                case 5: case 6: Skip(reader, 8); i++; break;
+                                case 15: Skip(reader, 3); break;
+                                default: throw new InvalidDataException("Invalid constant pool tag.");
+                            }
+                        }
+                        bool totem = false, click = false, packet = false, send = false;
+                        for (int i = 1; i < count; i++) {
+                            if (tag[i] != 9 && tag[i] != 10 && tag[i] != 11) continue;
+                            string owner = text[a[a[i]]] ?? "";
+                            string member = text[a[b[i]]] ?? "";
+                            if (tag[i] == 9 &&
+                                (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" ||
+                                 owner == "net/minecraft/world/item/Items") &&
+                                (member == "field_8288" || member == "TOTEM_OF_UNDYING")) totem = true;
+                            if (tag[i] == 9) continue;
+                            if ((owner == "net/minecraft/class_636" ||
+                                owner == "net/minecraft/client/network/ClientPlayerInteractionManager" ||
+                                owner == "net/minecraft/client/multiplayer/MultiPlayerGameMode") &&
+                                (member == "method_2906" || member == "clickSlot" || member == "handleInventoryMouseClick")) click = true;
+                            if (member == "<init>" && owner.StartsWith("net/minecraft/", StringComparison.Ordinal) && (owner == "net/minecraft/class_2813" ||
+                                owner.EndsWith("/ClickSlotC2SPacket", StringComparison.Ordinal) ||
+                                owner.EndsWith("/ServerboundContainerClickPacket", StringComparison.Ordinal))) packet = true;
+                            if ((owner == "net/minecraft/class_2535" || owner == "net/minecraft/class_634" ||
+                                owner == "net/minecraft/class_8673" ||
+                                owner.StartsWith("net/minecraft/client/network/", StringComparison.Ordinal) ||
+                                owner == "net/minecraft/network/Connection") &&
+                                (member == "method_10743" || member == "method_52787" || member == "send" || member == "sendPacket")) send = true;
+                        }
+                        if (totem && (click || packet)) hits.Add("TOTEM|" + path);
+                        else if (click) hits.Add("INVENTORY|" + path);
+                        if (packet && send) hits.Add("PACKET|" + path);
+                    }
+                } catch (IOException) { hits.Add("SKIP|" + path); }
+                catch (IndexOutOfRangeException) { hits.Add("SKIP|" + path); }
+            }
+            return hits.ToArray();
+        }
         public static bool[] FindPackages(ZipArchive archive, string[] prefixes) {
             var found = new bool[prefixes.Length];
             int remaining = found.Length;
@@ -483,6 +564,8 @@ namespace RainsAltChecker {
     $found = [Collections.Generic.List[string]]::new()
     $identifiers = [Collections.Generic.List[string]]::new()
     $review = [Collections.Generic.List[string]]::new()
+    $codeReview = [Collections.Generic.List[string]]::new()
+    $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
@@ -561,6 +644,29 @@ namespace RainsAltChecker {
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
+                }
+                $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
+                    $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
+                    $archive.GetEntry('net/minecraft/client/main/Main.class')
+                if ($vanillaLayout) {
+                    $issues.Add("Base-game layout skipped for bytecode analysis: $path")
+                } else {
+                    foreach ($hit in [RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive)) {
+                        $kind, $class = $hit.Split('|', 2)
+                        if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
+                        if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
+                        $label = switch ($kind) {
+                            'TOTEM' { 'Totem reference and inventory action in the same class' }
+                            'INVENTORY' { 'Inventory interaction API reference' }
+                            'PACKET' { 'Inventory packet and send API in the same class' }
+                        }
+                        if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
+                        $codeReview.Add("$label | $class | $path")
+                        if ($class -ne '(unusual class name)') {
+                            $priority = if ($kind -in 'TOTEM', 'PACKET') { 0 } else { 1 }
+                            $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
+                        }
+                    }
                 }
                 $modIds = @()
                 $entrypoints = @()
@@ -641,6 +747,86 @@ namespace RainsAltChecker {
         }
     } finally { $sha256.Dispose() }
 
+    $sourceReviews = [Collections.Generic.List[string]]::new()
+    if ($decompileTargets.Count -and -not $NoDecompile) {
+        Show-ScanStatus 93 'Decompiling selected classes' -Stage
+        $java = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $java) { $issues.Add('Source review unavailable. Java 17 or later is required.') }
+        else {
+            $scratch = Join-Path $env:TEMP ("RainsSource-" + [guid]::NewGuid().ToString('N'))
+            $tool = Join-Path $scratch 'vineflower.jar'
+            $inputZip = Join-Path $scratch 'classes.jar'
+            $outputZip = Join-Path $scratch 'source.zip'
+            try {
+                [void][IO.Directory]::CreateDirectory($scratch)
+                $ProgressPreference = 'SilentlyContinue'
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri 'https://github.com/Vineflower/vineflower/releases/download/1.12.0/vineflower-1.12.0.jar' -OutFile $tool
+                $hasher = [Security.Cryptography.SHA256]::Create()
+                $toolBytes = [IO.File]::OpenRead($tool)
+                try { $toolHash = [BitConverter]::ToString($hasher.ComputeHash($toolBytes)).Replace('-', '') }
+                finally { $toolBytes.Dispose(); $hasher.Dispose() }
+                if ($toolHash -ine '1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d') { throw 'Vineflower digest mismatch.' }
+
+                $targets = @($decompileTargets | Sort-Object Priority, File, Class | Group-Object File, Class | ForEach-Object { $_.Group[0] } |
+                    Sort-Object Priority, File, Class | Select-Object -First 24)
+                $targetStream = [IO.File]::Create($inputZip)
+                $classZip = [IO.Compression.ZipArchive]::new($targetStream, 'Create')
+                $classNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                try {
+                    foreach ($target in $targets) {
+                        if (-not $classNames.Add($target.Class)) { continue }
+                        $original = [IO.File]::OpenRead($target.File)
+                        try {
+                            $z = [IO.Compression.ZipArchive]::new($original, 'Read', $true)
+                            try {
+                                $entry = $z.GetEntry($target.Class)
+                                if (-not $entry -or $entry.Length -gt 512KB) { continue }
+                                $from = $entry.Open()
+                                $to = $classZip.CreateEntry($target.Class).Open()
+                                try {
+                                    $buffer = New-Object byte[] 8192
+                                    $total = 0
+                                    while (($read = $from.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                                        $total += $read
+                                        if ($total -gt 512KB) { throw 'Class exceeded inspection limit.' }
+                                        $to.Write($buffer, 0, $read)
+                                    }
+                                } finally { $to.Dispose(); $from.Dispose() }
+                                $sourceReviews.Add("$($target.Class) | $($target.File)")
+                            } finally { $z.Dispose() }
+                        } finally { $original.Dispose() }
+                    }
+                } finally { $classZip.Dispose() }
+                $start = [Diagnostics.ProcessStartInfo]::new()
+                $start.FileName = $java.Source
+                $start.Arguments = '-Xmx384m -jar "{0}" --file --log-level=ERROR "{1}" "{2}"' -f $tool, $inputZip, $outputZip
+                $start.WorkingDirectory = $scratch
+                $start.UseShellExecute = $false
+                $start.CreateNoWindow = $true
+                foreach ($variable in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH') { $start.EnvironmentVariables.Remove($variable) }
+                $process = [Diagnostics.Process]::Start($start)
+                try {
+                    if (-not $process.WaitForExit(45000)) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
+                    if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($outputZip)) { throw 'Decompiler could not create source output.' }
+                } finally { $process.Dispose() }
+                [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
+                $destination = Join-Path $DownloadsDirectory ("Rains Cheat Review " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
+                [IO.File]::Copy($outputZip, $destination)
+                $sourceReviews.Insert(0, "Decompiled source archive: $destination")
+            } catch {
+                $sourceReviews.Clear()
+                $issues.Add('Java source review could not complete. Bytecode evidence is still in the report.')
+            } finally {
+                foreach ($temporary in $tool, $inputZip, $outputZip) {
+                    if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) }
+                }
+                if ([IO.Directory]::Exists($scratch) -and -not @(Get-ChildItem -LiteralPath $scratch -Force).Count) {
+                    [IO.Directory]::Delete($scratch)
+                }
+            }
+        }
+    }
+
     Show-ScanStatus 94 'Checking launch logs' -Stage
     foreach ($folder in $logDirectories) {
         $path = Join-Path $folder 'latest.log'
@@ -672,6 +858,15 @@ namespace RainsAltChecker {
         'Needs review'
         if ($review.Count) { $review.ToArray() } else { 'No review indicators matched.' }
         ''
+        'Combat and inventory bytecode'
+        if ($codeReview.Count) { $codeReview.ToArray() } else { 'No supported combat or inventory call patterns found.' }
+        ''
+        'Decompiled source review'
+        if ($sourceReviews.Count) { $sourceReviews.ToArray() }
+        elseif ($NoDecompile) { 'Source decompilation disabled for this scan.' }
+        else { 'No source archive generated.' }
+        if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes. Additional indicators remain in the bytecode section.' }
+        ''
         'Launch evidence (latest client logs)'
         if ($loaded.Count) { $loaded.ToArray() } else { 'No matching loader entries found.' }
         ''
@@ -689,7 +884,7 @@ namespace RainsAltChecker {
             $issues | Sort-Object -Unique
         }
     )
-    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($review.Count) to review"
+    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($review.Count + $codeReview.Count) to review"
     return
 }
 $folderIndex = 0
