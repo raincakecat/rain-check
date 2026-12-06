@@ -415,7 +415,7 @@ namespace RainsAltChecker {
                 string name = entry.FullName;
                 if (!name.EndsWith(".class", StringComparison.Ordinal)) continue;
                 for (int i = 0; i < prefixes.Length; i++) {
-                    if (found[i] || !name.StartsWith(prefixes[i], StringComparison.Ordinal)) continue;
+                    if (found[i] || String.IsNullOrEmpty(prefixes[i]) || !name.StartsWith(prefixes[i], StringComparison.Ordinal)) continue;
                     found[i] = true;
                     if (--remaining == 0) return found;
                 }
@@ -429,9 +429,23 @@ namespace RainsAltChecker {
     $catalog = @(
         @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
         @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstInitializer'; Package = 'net/wurstclient/' }
+        @{ Name = 'LiquidBounce'; Id = 'liquidbounce'; Entry = 'net.ccbluex.liquidbounce.LiquidBounceKt::initInRunningGame'; Package = 'net/ccbluex/liquidbounce/' }
+        @{ Name = 'BleachHack'; Id = 'bleachhack'; Entry = 'org.bleachhack.BleachHack'; Package = 'org/bleachhack/' }
+        @{ Name = 'ThunderHack Recode'; Id = 'thunderhack'; Entry = 'thunder.hack.ThunderHack'; Package = 'thunder/hack/' }
+        @{ Name = 'Lambda'; Id = 'lambda'; Entry = 'com.lambda.Lambda'; Package = 'com/lambda/' }
+        @{ Name = 'Ares'; Id = 'ares'; Package = 'dev/tigr/ares/' }
+        @{ Name = 'Wurst+3'; Id = 'wurstplusthree'; Package = 'me/travis/wurstplusthree/' }
+        @{ Name = 'SalHack'; Id = 'salhack'; Package = 'me/ionar/salhack/' }
+        @{ Name = 'Phobot'; Id = 'phobot'; Package = 'me/earth/phobot/' }
+        @{ Name = 'FDPClient'; Id = 'fdpclient'; Package = '' }
     )
     $prefixes = [string[]]@($catalog | ForEach-Object Package)
-    $signatures = @{}
+    # Byte lengths and SHA-256 digests published with the official Lambda GitHub release assets.
+    $signatures = @{
+        '57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a' = @{ Name = 'Lambda 0.1.0+1.21.11'; Kind = 'Jar'; Bytes = 19789984 }
+        '660c2679a30be51a7e4cbf38b73e563de9d08997c92f8f6dc0c180bb17d8cb81' = @{ Name = 'Lambda 0.0.2+1.21.5'; Kind = 'Jar'; Bytes = 19072154 }
+        '035e71c95a755ef7aa1abe0815d652c8f99bcaa5fb421a7fd940d33e3ba070a5' = @{ Name = 'Lambda 0.0.1+1.21.5'; Kind = 'Jar'; Bytes = 18841405 }
+    }
     if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
     try {
         if (Test-Path -LiteralPath $CheatCatalog -PathType Leaf) {
@@ -446,6 +460,9 @@ namespace RainsAltChecker {
     } catch { $issues.Add('The optional hash catalog could not be read.') }
 
     $hasStandalone = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count -gt 0
+    $jarSignatures = @($signatures.Values | Where-Object Kind -eq 'Jar')
+    $jarSizes = @($jarSignatures | Where-Object Bytes | ForEach-Object Bytes)
+    $hasUnsizedJarHash = @($jarSignatures | Where-Object { -not $_.Bytes }).Count -gt 0
     $files = @{}
     $found = [Collections.Generic.List[string]]::new()
     $identifiers = [Collections.Generic.List[string]]::new()
@@ -509,7 +526,7 @@ namespace RainsAltChecker {
             $archive = $null
             try {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
-                if ($signatures.Count -and ($candidate.Inspect -or $hasStandalone)) {
+                if ($hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
                     if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
                         $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
@@ -529,7 +546,7 @@ namespace RainsAltChecker {
                 }
                 $modIds = @()
                 $entrypoints = @()
-                foreach ($metadataPath in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml') {
+                foreach ($metadataPath in 'fabric.mod.json', 'quilt.mod.json', 'mcmod.info', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml') {
                     $entry = $archive.GetEntry($metadataPath)
                     if (-not $entry) { continue }
                     if ($entry.Length -gt 128KB) {
@@ -553,6 +570,10 @@ namespace RainsAltChecker {
                             }
                         } elseif ($metadataPath -eq 'quilt.mod.json') {
                             $modIds += [string]($metadata | ConvertFrom-Json).quilt_loader.id
+                        } elseif ($metadataPath -eq 'mcmod.info') {
+                            $legacy = $metadata | ConvertFrom-Json
+                            if ($legacy.modList) { $legacy = $legacy.modList }
+                            foreach ($mod in $legacy) { $modIds += [string]$mod.modid }
                         } else {
                             foreach ($block in [regex]::Matches($metadata, '(?ms)^\s*\[\[mods\]\][^\r\n]*\r?\n(?<body>.*?)(?=^[ \t]*\[|\z)')) {
                                 $token = [regex]::Match($block.Groups['body'].Value, '(?m)^[ \t]*modId[ \t]*=[ \t]*["'']([a-z0-9_-]+)["'']')
@@ -567,7 +588,7 @@ namespace RainsAltChecker {
                     $rule = $catalog[$ruleIndex]
                     $signals = @()
                     if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
-                    if ($rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
+                    if ($rule.Entry -and $rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
                     if ($packageMatches[$ruleIndex]) { $signals += "class package $($rule.Package)" }
                     if ($rule.Id -cin $modIds) { $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                     elseif ($signals.Count) { $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
