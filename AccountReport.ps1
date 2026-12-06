@@ -17,6 +17,7 @@ param(
     [string]$StandaloneRules,
     [switch]$NoBamPrompt,
     [switch]$ShowAllSkippedArchives,
+    [switch]$ShowCoverageDetails,
     [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
@@ -1384,8 +1385,10 @@ namespace RainsAltChecker {
                 Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget $nestedDeclared `
                     ($ReservedCount + $pendingDeclared.Count) ($ReservedBytes + $pendingBytes)
             } catch {
-                if ($isDeclared) { [void]$incompleteDeclaredBundles.Add($OuterPath) }
-                $issues.Add("Bundled archive could not be inspected: $OuterPath > $location")
+                if ($isDeclared) {
+                    [void]$incompleteDeclaredBundles.Add($OuterPath)
+                    $issues.Add("Loader-declared archive could not be inspected: $OuterPath > $location")
+                } else { $issues.Add("Bundled archive could not be inspected: $OuterPath > $location") }
             }
             finally {
                 if ($nested) { $nested.Dispose() }
@@ -2315,6 +2318,16 @@ try {
     $history = @($history | Sort-Object At -Descending | Select-Object -First 150)
     $scanIssues = @($issues | Sort-Object -Unique)
     $archiveLimits = @($scanIssues | Where-Object { $_ -like 'Bundled archive skipped by inspection limits:*' })
+    $otherIssues = @($scanIssues | Where-Object { $_ -notlike 'Bundled archive skipped by inspection limits:*' })
+    $folderChecks = @($configuredFolderChecks | Sort-Object -Unique)
+    $bundleIssuesByFile = @{}
+    foreach ($issue in $otherIssues) {
+        if ($issue -match '^(?<reason>Loader-declared archive [^:]+): (?<file>[^>]+) > (?<entry>.+)$') {
+            $path = $Matches.file
+            if (-not $bundleIssuesByFile.ContainsKey($path)) { $bundleIssuesByFile[$path] = [Collections.Generic.List[string]]::new() }
+            $bundleIssuesByFile[$path].Add("$($Matches.reason): $($Matches.entry)")
+        }
+    }
     $moduleResults = @($liveEvidence | Where-Object { $_ -match '^  Loaded DLLs(?: unavailable|:)' })
     $liveStatus = if (-not $moduleResults.Count) { 'No live inspection completed' }
         elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
@@ -2379,6 +2392,11 @@ try {
             if ($DetailedReport) {
                 '  Evidence:'
                 foreach ($evidence in ($evidenceByFile[$file] | Sort-Object)) { "    - $evidence" }
+                $bundleIssues = $bundleIssuesByFile[$file]
+                if ($bundleIssues) {
+                    foreach ($issue in ($bundleIssues | Select-Object -First 5)) { "    - $issue" }
+                    if ($bundleIssues.Count -gt 5) { "    - $($bundleIssues.Count - 5) additional bundle issues. Use -ShowCoverageDetails for all entries." }
+                }
             }
             if ($behaviorByFile.ContainsKey($file)) {
                 '  Behavior seen in reconstructed source:'
@@ -2452,43 +2470,41 @@ try {
         }
         'Coverage'
         '--------'
-        "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
-        "Bundled archives inspected: $nestedInspected"
-        if ($verifiedVanilla.Count) {
-            "Official Minecraft client archives verified: $($verifiedVanilla.Count)"
-            if ($DetailedReport) { $verifiedVanilla.ToArray() }
-        }
-        if ($configuredFolderChecks.Count) {
-            'Configured and linked mod-folder coverage:'
-            $configuredFolderChecks | Sort-Object -Unique | ForEach-Object { "  - $_" }
-        }
-        if ($verifiedLibraries.Count) {
-            "Verified Fabric dependency files excluded from bytecode heuristics: $($verifiedLibraries.Count)"
-            if ($DetailedReport) { $verifiedLibraries.ToArray() }
-        }
-        if ($hasStandalone) { 'Standalone hashes checked in Downloads, Desktop, and discovered Minecraft folders.' }
-        else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
-        if ($standaloneRuleset.Count) { "Standalone publisher and product rules: $($standaloneRuleset.Count)" }
         if ($FullScan) {
             "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
             $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
             if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
         }
-        if ($scanIssues.Count) {
-            "Scan limits or read issues: $($scanIssues.Count)"
-            if ($DetailedReport) {
-                if ($ShowAllSkippedArchives) {
-                    $archiveLimits | ForEach-Object { "  - $_" }
-                } elseif ($archiveLimits.Count) {
-                    "  - Bundled archives skipped by inspection limits: $($archiveLimits.Count)"
-                    foreach ($sample in ($archiveLimits | Select-Object -First 5)) { "    $($sample -replace '^Bundled archive skipped by inspection limits: ', '')" }
-                    if ($archiveLimits.Count -gt 5) { "    $($archiveLimits.Count - 5) more. Use -ShowAllSkippedArchives to list every path." }
-                }
-                $scanIssues | Where-Object { $_ -notlike 'Bundled archive skipped by inspection limits:*' } | ForEach-Object { "  - $_" }
+        "Candidate files: $($files.Count) | Catalog: $($catalog.Count) mod IDs, $($signatures.Count) hashes"
+        "Bundled archives: $nestedInspected inspected, $($archiveLimits.Count) skipped by limits"
+        "Verified archives: $($verifiedVanilla.Count) official Minecraft clients, $($verifiedLibraries.Count) Fabric dependencies"
+        $standaloneHashStatus = if ($hasStandalone) { "$(@($signatures.Values | Where-Object Kind -eq 'Standalone').Count) hashes configured" } else { 'no reference hashes' }
+        "Standalone tools: $standaloneHashStatus, $($standaloneRuleset.Count) publisher rules"
+        if ($otherIssues.Count) {
+            'Other coverage limits:'
+            foreach ($group in ($otherIssues | Group-Object { ($_ -split ': ',2)[0] } | Sort-Object -Property @{Expression='Count';Descending=$true},Name)) {
+                $count = if ($group.Count -gt 1) { " ($($group.Count))" } else { '' }
+                "  - $($group.Name)$count"
             }
         }
+        $blockedFolders = @($folderChecks | Where-Object { $_ -match '^(?:Could not read|Unavailable local target|Linked target outside local drives):' })
+        if ($blockedFolders.Count) { "Configured or linked mod folders blocked or unavailable: $($blockedFolders.Count)" }
+        if ($ShowCoverageDetails) {
+            ''
+            'Coverage details'
+            '----------------'
+            $verifiedVanilla | ForEach-Object { "  - Official Minecraft client verified: $_" }
+            $verifiedLibraries | ForEach-Object { "  - $_" }
+            $folderChecks | ForEach-Object { "  - Mod folder $_" }
+            $scanIssues | ForEach-Object { "  - $_" }
+        } elseif ($ShowAllSkippedArchives -and $archiveLimits.Count) {
+            ''
+            'Skipped bundled archives'
+            '------------------------'
+            $archiveLimits | ForEach-Object { "  - $_" }
+        }
         if (-not $DetailedReport) {
-            'Use -DetailedReport for class names, hash values, and scan limits.'
+            'Use -DetailedReport for class names and file evidence.'
         }
     )
     Save-ScanReport $title $report "$($suspects.Count) suspected mods or tools"
