@@ -63,6 +63,86 @@ function Get-LiveEndStatus($Instances) {
     }
     'Live findings reflect the time they were observed.'
 }
+function Get-ServiceHistory([datetime]$Since) {
+    $tracked = @('EventLog','SysMain','PcaSvc','Sysmon','Sysmon64')
+    $services = @{}
+    $displayNames = @{}
+    $observed = Format-LocalTimestamp (Get-Date)
+    $currentAvailable = $true
+    try {
+        foreach ($service in (Get-Service -ErrorAction Stop)) {
+            if ($service.Name -notin $tracked) { continue }
+            $services[$service.Name] = $service
+            if ($service.DisplayName) { $displayNames[$service.DisplayName] = $service.Name }
+        }
+    } catch { $currentAvailable = $false }
+    'Windows service history'
+    '-----------------------'
+    "Current configuration checked at $observed"
+    if ($currentAvailable) {
+        foreach ($name in $tracked) {
+            $service = $services[$name]
+            if ($service) {
+                $mode = try { $service.StartType } catch {}
+                if (-not $mode) { $mode = 'Unavailable' }
+                "$name | Startup: $mode | State: $($service.Status)"
+            } elseif ($name -notin 'Sysmon','Sysmon64') { "$name | Service not found" }
+        }
+        if (-not $services['Sysmon'] -and -not $services['Sysmon64']) { 'Sysmon | No service found under the standard names' }
+    } else { 'Current service configuration unavailable.' }
+    $changes = [Collections.Generic.List[string]]::new()
+    $coverage = 'Checked'
+    $unreadable = 0
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='System';Id=104,7040;StartTime=$Since} -MaxEvents 1000 -ErrorAction Stop)
+        if ($events.Count -eq 1000) { $coverage = '1,000-event read limit reached' }
+        foreach ($event in $events) {
+            if (-not $event.TimeCreated) { continue }
+            $time = Format-LocalTimestamp $event.TimeCreated
+            try {
+                $xml = [xml]$event.ToXml()
+                if ($event.Id -eq 7040 -and $event.ProviderName -eq 'Service Control Manager') {
+                    $fields = @{}
+                    foreach ($field in $xml.Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                    $name = $fields['param4']
+                    if (-not $name -and $fields['param1']) { $name = $displayNames[$fields['param1']] }
+                    if ($name -notin $tracked -or -not $fields['param2'] -or -not $fields['param3']) { continue }
+                    $previous = $fields['param2'] -replace '[\p{C}|]',' '
+                    $next = $fields['param3'] -replace '[\p{C}|]',' '
+                    $changes.Add("$time | $name | $previous -> $next | System event 7040")
+                } elseif ($event.Id -eq 104 -and $event.ProviderName -eq 'Microsoft-Windows-Eventlog') {
+                    $channel = [string]$xml.Event.UserData.LogFileCleared.Channel
+                    if ($channel -in 'System','Microsoft-Windows-Sysmon/Operational') {
+                        $changes.Add("$time | $channel log cleared | System event 104")
+                    }
+                }
+            } catch { $unreadable++ }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $coverage = 'No matching System events' }
+        else { $coverage = 'System history unavailable' }
+    }
+    "System history: $coverage"
+    if ($unreadable) { "$unreadable System event(s) could not be decoded." }
+    $auditCoverage = 'Checked'
+    try {
+        $auditClears = @(Get-WinEvent -FilterHashtable @{LogName='Security';ProviderName='Microsoft-Windows-Eventlog';Id=1102;StartTime=$Since} -MaxEvents 10 -ErrorAction Stop)
+        if ($auditClears.Count -eq 10) { $auditCoverage = '10-event read limit reached' }
+        foreach ($event in $auditClears) {
+            if ($event.Id -eq 1102 -and $event.ProviderName -eq 'Microsoft-Windows-Eventlog' -and $event.TimeCreated) {
+                "$(Format-LocalTimestamp $event.TimeCreated) | Security audit log cleared | Security event 1102"
+            }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $auditCoverage = 'No retained clear events' }
+        else { $auditCoverage = 'Security log unavailable' }
+    }
+    "Security audit log clear history: $auditCoverage"
+    $changes | Select-Object -First 60
+    if (-not $changes.Count) { 'No tracked startup changes or log clears found in the available System log.' }
+    if ($changes.Count -gt 60) { "Showing 60 of $($changes.Count) matching events." }
+    'Service settings and log gaps describe evidence coverage. They do not establish why a change was made.'
+}
 if ($Combined) { $CheatScan = $true }
 $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
     else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
@@ -3402,6 +3482,8 @@ try {
             "$(Format-History $record) | $($record.Path)$presence"
         }
         if (-not $history.Count) { 'No relevant events found in the available sources.' }
+        ''
+        Get-ServiceHistory $since
         ''
         'Deleted files and Recycle Bin'
         '-----------------------------'
