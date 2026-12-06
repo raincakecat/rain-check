@@ -17,6 +17,7 @@ param(
     [string]$StandaloneRules,
     [switch]$NoBamPrompt,
     [switch]$ShowAllSkippedArchives,
+    [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
 )
@@ -26,6 +27,8 @@ $elapsed = [Diagnostics.Stopwatch]::StartNew()
 $interactive = -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
+$buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
+    else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
 function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     if (-not $interactive -and -not $Stage) { return }
     $now = [DateTime]::UtcNow
@@ -416,6 +419,144 @@ namespace RainsAltChecker {
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 if ($CheatScan) {
+    if (-not ('RainsAltChecker.JavaArguments' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+namespace RainsAltChecker {
+    public static class JavaArguments {
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr CommandLineToArgvW(string command, out int count);
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static string[] FromCommandLine(string command) {
+            if (String.IsNullOrEmpty(command)) return new string[0];
+            int count;
+            IntPtr memory = CommandLineToArgvW(command, out count);
+            if (memory == IntPtr.Zero) return new string[0];
+            try {
+                var args = new string[count];
+                for (int i = 0; i < count; i++) args[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(memory, i * IntPtr.Size));
+                return args;
+            } finally { LocalFree(memory); }
+        }
+
+        public static string[] FromArgumentFile(string text) {
+            var args = new List<string>();
+            var token = new StringBuilder();
+            char quote = '\0';
+            bool started = false;
+            for (int i = 0; i < text.Length; i++) {
+                char ch = text[i];
+                if (quote != '\0') {
+                    if (ch == quote) quote = '\0';
+                    else if (ch == '\\' && i + 1 < text.Length) {
+                        char escaped = text[++i];
+                        if (escaped == '\r' || escaped == '\n') {
+                            while (i + 1 < text.Length && Char.IsWhiteSpace(text[i + 1])) i++;
+                        } else if (escaped == 'n') token.Append('\n');
+                        else if (escaped == 'r') token.Append('\r');
+                        else if (escaped == 't') token.Append('\t');
+                        else if (escaped == 'f') token.Append('\f');
+                        else token.Append(escaped);
+                    } else token.Append(ch);
+                } else if (ch == '"' || ch == '\'') {
+                    quote = ch;
+                    started = true;
+                } else if (Char.IsWhiteSpace(ch) || ch == '#') {
+                    if (started) { args.Add(token.ToString()); token.Clear(); started = false; }
+                    if (ch == '#') while (i + 1 < text.Length && text[i + 1] != '\r' && text[i + 1] != '\n') i++;
+                } else {
+                    token.Append(ch);
+                    started = true;
+                }
+            }
+            if (quote != '\0') throw new FormatException("Unclosed Java argument-file quote.");
+            if (started) args.Add(token.ToString());
+            return args.ToArray();
+        }
+    }
+}
+'@
+    }
+    function Get-LocalJavaPath([string]$Path) {
+        if ($Path -notmatch '^[A-Za-z]:\\[^\x00-\x1f:|<>"?*]+$') { return }
+        try {
+            $full = [IO.Path]::GetFullPath($Path)
+            $driveRoot = [IO.Path]::GetPathRoot($full)
+            if ($systemDrives | Where-Object { $_.Name -eq $driveRoot -and $_.IsReady -and $_.DriveType -in 'Fixed','Removable' }) { $full }
+        } catch {}
+    }
+    function Read-JavaLaunchArguments([string]$Command) {
+        $result = [Collections.Generic.List[string]]::new()
+        $argFiles = [Collections.Generic.List[string]]::new()
+        $unavailable = 0
+        $attempts = 0
+        $expand = $true
+        foreach ($arg in ([RainsAltChecker.JavaArguments]::FromCommandLine($Command) | Select-Object -Skip 1)) {
+            if ($expand -and $arg.StartsWith('@') -and -not $arg.StartsWith('@@')) {
+                $attempts++
+                $path = if ($attempts -le 8) { Get-LocalJavaPath $arg.Substring(1).Replace('/','\') }
+                if (-not $path) { $unavailable++; continue }
+                $reader = $null
+                try {
+                    $reader = [IO.StreamReader]::new([IO.File]::OpenRead($path))
+                    if ($reader.BaseStream.Length -gt 256KB) { throw 'Argument file exceeds the read limit.' }
+                    $tokens = [RainsAltChecker.JavaArguments]::FromArgumentFile($reader.ReadToEnd())
+                    $result.AddRange($tokens)
+                    $argFiles.Add($path)
+                    if ($tokens -cmatch '^(?:--disable-@files|net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { $expand = $false }
+                } catch { $unavailable++ }
+                finally { if ($reader) { $reader.Dispose() } }
+            } else {
+                $result.Add($arg)
+                if ($arg -cmatch '^(?:--disable-@files|net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { $expand = $false }
+            }
+        }
+        [pscustomobject]@{ Args = $result.ToArray(); Files = $argFiles.ToArray(); Unavailable = $unavailable }
+    }
+    $javaArchivePaths = @{}
+    $javaPathNotes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    function Add-JavaLaunchPath([string]$Path, [string]$Role, [string]$Instance) {
+        $value = $Path.Replace('/','\')
+        $wildcard = $value.EndsWith('\*') -and $Role -eq 'Classpath'
+        $local = if ($wildcard) { Get-LocalJavaPath $value.Substring(0,$value.Length - 2) } else { Get-LocalJavaPath $value }
+        if (-not $local -or $javaArchivePaths.Count -ge 512) {
+            [void]$javaPathNotes.Add('Some Java paths were relative, unsupported, or above the 512-file inspection limit.')
+            return
+        }
+        try {
+            $item = Get-Item -LiteralPath $local -ErrorAction Stop
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                [void]$javaPathNotes.Add("Linked Java path skipped: $local")
+                return
+            }
+            if ($item.PSIsContainer) {
+                if (-not $wildcard -and $Role -eq 'Classpath') {
+                    [void]$javaPathNotes.Add("Classpath directory. Loose classes were not inspected: $local")
+                    return
+                }
+                $items = Get-ChildItem -LiteralPath $local -Filter '*.jar' -File -Force -ErrorAction Stop | Select-Object -First 513
+            } elseif ($wildcard) { return }
+            else { $items = @($item) }
+            foreach ($file in $items) {
+                if ($javaArchivePaths.Count -ge 512) {
+                    [void]$javaPathNotes.Add('Some Java paths were relative, unsupported, or above the 512-file inspection limit.')
+                    break
+                }
+                if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint -or $file.Extension -notin '.jar','.zip','.dll') { continue }
+                if (-not $javaArchivePaths.ContainsKey($file.FullName) -or $Role -in 'Java agent','Native agent') {
+                    $javaArchivePaths[$file.FullName] = [pscustomobject]@{ File = $file; Role = $Role; Instance = $Instance; AlreadyDiscovered = $false }
+                }
+            }
+        } catch {
+            [void]$javaPathNotes.Add("Referenced Java path unavailable: $local")
+        }
+    }
     $configuredSignatures = @{}
     if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
     try {
@@ -434,8 +575,14 @@ if ($CheatScan) {
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
         $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'")
-        $games = @($javaProcesses | Where-Object {
-            $_.CommandLine -match '(?i)(?:^|[\s"])(?:net\.minecraft\.client\.main\.Main|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient)(?=$|[\s"])|(?:^|\s)--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)(?=$|[\s"])'
+        $games = @(foreach ($candidate in $javaProcesses) {
+            $launch = Read-JavaLaunchArguments $candidate.CommandLine
+            $launchTarget = [Array]::IndexOf($launch.Args,'--launchTarget')
+            $clientEntry = @($launch.Args -cmatch '^(?:net\.minecraft\.client\.main\.Main|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient)$').Count
+            if ($clientEntry -or ($launchTarget -ge 0 -and $launch.Args[$launchTarget + 1] -in 'forgeclient','neoforgeclient','fmlclient') -or
+                ($launch.Args -match '^--launchTarget=(?:forgeclient|neoforgeclient|fmlclient)$')) {
+                $candidate | Add-Member -NotePropertyName RainsLaunch -NotePropertyValue $launch -PassThru
+            }
         })
         if (-not $games.Count) {
             if ($javaProcesses.Count) { $liveEvidence.Add('Java processes were running, but no Minecraft client could be identified from accessible launch information.') }
@@ -464,18 +611,46 @@ if ($CheatScan) {
         foreach ($game in $games) {
             $gamePid = [int]$game.ProcessId
             $liveEvidence.Add("Minecraft Java process | PID $gamePid")
+            $launch = $game.RainsLaunch
+            foreach ($argFile in $launch.Files) { $liveEvidence.Add("  Java argument file read: $argFile") }
+            if ($launch.Unavailable) { $liveEvidence.Add("  Java argument files unavailable or outside limits: $($launch.Unavailable)") }
+            $instancePosition = [Array]::IndexOf($launch.Args,'--gameDir')
+            $instance = if ($instancePosition -ge 0 -and $instancePosition + 1 -lt $launch.Args.Count) {
+                Get-LocalJavaPath $launch.Args[$instancePosition + 1].Replace('/','\')
+            }
+            if ($instance -and (Test-Path -LiteralPath $instance -PathType Container -ErrorAction SilentlyContinue)) {
+                $instanceLogs = Join-Path $instance 'logs'
+                if ($instanceLogs -notin $logDirectories) { $logDirectories += $instanceLogs }
+                if ($instanceLogs -notin $configuredLogDirectories) { $configuredLogDirectories += $instanceLogs }
+            }
             $agentCount = 0
-            $agentPattern = '(?i)(?:^|\s)(?:"(?<whole>-(?:javaagent|agentpath|agentlib):[^"]+)"|(?<flag>-(?:javaagent|agentpath|agentlib):)(?:"(?<quoted>[^"]+)"|(?<plain>[^\s"]+)))'
-            foreach ($match in [regex]::Matches($game.CommandLine, $agentPattern)) {
-                $argument = if ($match.Groups['whole'].Success) { $match.Groups['whole'].Value }
-                    elseif ($match.Groups['quoted'].Success) { $match.Groups['flag'].Value + $match.Groups['quoted'].Value }
-                    else { $match.Groups['flag'].Value + $match.Groups['plain'].Value }
-                if ($argument -match '^-(?<type>javaagent|agentpath):(?<agent>[^=\r\n]+\.(?:jar|dll|so|dylib))(?:=|$)') {
-                    $liveEvidence.Add("  Explicit $($Matches['type']): $($Matches['agent'])")
-                } elseif ($argument -match '^-agentlib:(?<agent>[A-Za-z0-9_.-]+)(?:=|$)') {
-                    $liveEvidence.Add("  Explicit native agent library: $($Matches['agent'])")
-                } else { $liveEvidence.Add('  Explicit Java agent argument present. Path could not be safely separated from options.') }
-                $agentCount++
+            for ($i = 0; $i -lt $launch.Args.Count; $i++) {
+                $argument = $launch.Args[$i]
+                if ($argument -match '^(?:net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { break }
+                if ($argument -match '^-(?<type>javaagent|agentpath|agentlib):(?<value>[^=]+)') {
+                    $type = $Matches.type
+                    $value = $Matches.value
+                    $agentCount++
+                    if ($type -eq 'agentlib' -and $value -match '^[A-Za-z0-9_.-]+$') { $liveEvidence.Add("  Explicit native agent library: $value") }
+                    elseif ($type -ne 'agentlib') {
+                        $role = if ($type -eq 'javaagent') { 'Java agent' } else { 'Native agent' }
+                        $agentPath = Get-LocalJavaPath $value.Replace('/','\')
+                        if ($agentPath) { $liveEvidence.Add("  Explicit ${role}: $agentPath") }
+                        Add-JavaLaunchPath $value $role $instance
+                    }
+                    continue
+                }
+                if ($argument -notmatch '^(?<option>-cp|-classpath|--class-path|-p|--module-path|--upgrade-module-path|--patch-module|-jar)(?:=(?<value>.+))?$') { continue }
+                $option = $Matches.option
+                $value = $Matches.value
+                if (-not $value -and $i + 1 -lt $launch.Args.Count) { $i++; $value = $launch.Args[$i] }
+                if (-not $value) { continue }
+                $role = if ($option -in '-cp','-classpath','--class-path') { 'Classpath' } elseif ($option -eq '-jar') { 'Launch archive' } else { 'Module path' }
+                if ($option -eq '--patch-module') { $value = ($value -split '=',2)[1] }
+                foreach ($path in ($value -split ';')) {
+                    if ($path) { Add-JavaLaunchPath $path $role $instance }
+                }
+                if ($option -eq '-jar') { break }
             }
             if (-not $agentCount) { $liveEvidence.Add('  No explicit Java agents in launch options.') }
             $gameStart = $null
@@ -907,6 +1082,7 @@ namespace RainsAltChecker {
     $latestLogRecords = @{}
     $latestLogListings = @{}
     $latestLogLimits = @{}
+    $modOriginRecords = @{}
     $modMetadataPaths = @('fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml')
     $configuredFolderChecks = [Collections.Generic.List[string]]::new()
     $followedModLinks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -927,6 +1103,16 @@ namespace RainsAltChecker {
             } | Select-Object -First 128)
         }
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
+    $catalogRows = [string[]]@(
+        foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package) -join '|' }
+        foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes) -join '|' }
+        foreach ($rule in $standaloneRuleset) { @('Standalone',$rule.Name,$rule.Publisher,$rule.Product,$rule.Marker) -join '|' }
+    )
+    [Array]::Sort($catalogRows,[StringComparer]::Ordinal)
+    $catalogHasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        $catalogFingerprint = [BitConverter]::ToString($catalogHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($catalogRows -join "`n"))).Replace('-', '')
+    } finally { $catalogHasher.Dispose() }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
     function Get-VanillaArchiveStatus($Stream, [string]$Version) {
         if ($Offline -or $Version -notmatch '^[0-9A-Za-z._+-]{1,80}$') { return 'Reference unavailable' }
@@ -1215,6 +1401,19 @@ namespace RainsAltChecker {
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
         Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not ($hasStandalone -or $standaloneRuleset.Count))
+    }
+    foreach ($path in $javaArchivePaths.Keys) {
+        $reference = $javaArchivePaths[$path]
+        $inspect = $reference.File.Extension -in '.jar','.zip'
+        if ($files.ContainsKey($path)) {
+            $reference.AlreadyDiscovered = [bool]$files[$path].Inspect
+            $files[$path].Inspect = $files[$path].Inspect -or $inspect
+            if ($inspect -and -not $files[$path].ModRoot -and $reference.Instance -in $roots) { $files[$path].ModRoot = $reference.Instance }
+        }
+        else {
+            $modRoot = if ($inspect -and $reference.Instance -in $roots) { $reference.Instance }
+            $files[$path] = [pscustomobject]@{ File = $reference.File; Inspect = $inspect; ModRoot = $modRoot; UnexpectedExtension = $false }
+        }
     }
     Show-ScanStatus 64 'Checking macro scripts' -Stage
     $macroFolders = @(
@@ -1524,7 +1723,37 @@ namespace RainsAltChecker {
             if ($original) { $original.Dispose() }
         }
     }
+    function Get-GuardedSourceEvidence([string]$Source) {
+        $code = [regex]::Replace($Source, '(?s)"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*''|/\*.*?\*/|//[^\r\n]*', ' ')
+        foreach ($match in [regex]::Matches($code, '(?m)^[ \t]*if[ \t]*\((?<guard>[^\r\n]{1,512})\)[ \t]*\{[ \t]*\r?$')) {
+            $guard = $match.Groups['guard'].Value
+            $start = $match.Index + $match.Length
+            $depth = 1
+            $end = $start
+            $limit = [Math]::Min($start + 4096, $code.Length)
+            while ($end -lt $limit -and $depth) {
+                if ($code[$end] -eq '{') { $depth++ }
+                elseif ($code[$end] -eq '}') { $depth-- }
+                $end++
+            }
+            if ($depth) { continue }
+            $body = $code.Substring($start, $end - $start)
+            $inventory = $body -match '\b(?:clickSlot|handleInventoryMouseClick|method_2906)\s*\('
+            if ($inventory -and $code -match '\b(?:TOTEM_OF_UNDYING|field_8288)\b') {
+                if ($guard -match '\b(?:getOffHandStack|getOffhandItem|method_6079)\s*\(') { 'Offhand check guards an inventory action in a class that references totems.' }
+                if ($guard -match '\b(?:getHealth|method_6032)\s*\(') { 'Health check guards an inventory action in a class that references totems.' }
+            }
+            $packet = [regex]::Match($guard, '\binstanceof\s+(?:[\w.$]+\.)?(?<type>[A-Za-z_$][\w$]*(?:Packet|C2SPacket)|class_[0-9]+)\b')
+            if ($packet.Success) {
+                $type = $packet.Groups['type'].Value
+                if ($body -match '\.cancel\s*\(') { "A $type type check guards a cancellation call." }
+                if ($body -match '\.setReturnValue\s*\(') { "A $type type check guards a replacement return value." }
+                if ($body -match '\breturn\s+new\s+(?:(?:[\w.$]+\.)?[\w$]*Packet|class_[0-9]+)\s*\(') { "A $type type check guards creation of a replacement packet." }
+            }
+        }
+    }
     $sourceReviews = [Collections.Generic.List[string]]::new()
+    $behaviorByFile = @{}
     if ($decompileTargets.Count -and -not $NoDecompile) {
         Show-ScanStatus 93 'Decompiling selected classes' -Stage
         $java = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -1549,6 +1778,7 @@ namespace RainsAltChecker {
                 $targetStream = [IO.File]::Create($inputZip)
                 $classZip = [IO.Compression.ZipArchive]::new($targetStream, 'Create')
                 $classNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                $sourceTargets = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
                 try {
                     foreach ($group in ($targets | Group-Object File)) {
                         $path = $group.Group[0].File
@@ -1572,6 +1802,7 @@ namespace RainsAltChecker {
                                         }
                                     } finally { $to.Dispose(); $from.Dispose() }
                                     $sourceReviews.Add("$($target.Class) | $path")
+                                    $sourceTargets[$target.Class -creplace '\.class$', '.java'] = $target
                                 }
                             } finally { $z.Dispose() }
                         } finally { $original.Dispose() }
@@ -1593,7 +1824,23 @@ namespace RainsAltChecker {
                 $sourceFile = [IO.File]::OpenRead($outputZip)
                 try {
                     $sources = [IO.Compression.ZipArchive]::new($sourceFile, 'Read', $true)
-                    try { $javaFiles = @($sources.Entries | Where-Object FullName -like '*.java').Count }
+                    try {
+                        $javaFiles = @($sources.Entries | Where-Object FullName -like '*.java').Count
+                        foreach ($entry in $sources.Entries) {
+                            if ($entry.Length -gt 256KB -or -not $sourceTargets.ContainsKey($entry.FullName)) { continue }
+                            $target = $sourceTargets[$entry.FullName]
+                            $reader = [IO.StreamReader]::new($entry.Open())
+                            try {
+                                $buffer = New-Object char[] 262145
+                                $count = $reader.ReadBlock($buffer,0,$buffer.Length)
+                                if ($count -eq $buffer.Length) { continue }
+                                foreach ($note in (Get-GuardedSourceEvidence ([string]::new($buffer,0,$count)))) {
+                                    if (-not $behaviorByFile.ContainsKey($target.File)) { $behaviorByFile[$target.File] = [Collections.Generic.HashSet[string]]::new() }
+                                    [void]$behaviorByFile[$target.File].Add("$($target.Class) | $note")
+                                }
+                            } finally { $reader.Dispose() }
+                        }
+                    }
                     finally { $sources.Dispose() }
                 } finally { $sourceFile.Dispose() }
                 if (-not $javaFiles) { throw 'Decompiler returned no Java files.' }
@@ -1606,6 +1853,7 @@ namespace RainsAltChecker {
                 }
             } catch {
                 $sourceReviews.Clear()
+                $behaviorByFile.Clear()
                 $issues.Add('Java source review could not complete. Bytecode evidence is still in the report.')
             } finally {
                 foreach ($temporary in $tool, $inputZip, $outputZip) {
@@ -1619,6 +1867,7 @@ namespace RainsAltChecker {
     }
 
     Show-ScanStatus 94 'Checking launch history' -Stage
+    $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
     foreach ($folder in $logDirectories) {
         if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
         $root = Split-Path -Parent $folder
@@ -1628,7 +1877,7 @@ namespace RainsAltChecker {
         }
         foreach ($rule in $catalog) { [void]$wanted.Add($rule.Id) }
         try {
-            $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -eq 'latest.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$' })
+            $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -in 'latest.log','debug.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$' })
         } catch { $issues.Add("Launch log directory could not be read: $folder"); continue }
         foreach ($log in $logs) {
             $inputFile = $null
@@ -1645,9 +1894,30 @@ namespace RainsAltChecker {
                 $seenAt = [datetime]::MinValue
                 $dateSource = ''
                 $isLatestLog = $log.Name -ieq 'latest.log'
+                $originLog = $log.Name -in 'latest.log','debug.log'
                 $completeResourceListing = $false
                 while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                     $lineNumber++
+                    if ($originLog -and $line.Contains('Found valid mod file ')) {
+                        $origin = $modOriginPattern.Match($line)
+                        if ($origin.Success) {
+                            $reportedPath = $origin.Groups['file'].Value.Trim('"')
+                            if ($reportedPath -match '^file:///[A-Za-z]:/' -and [uri]::IsWellFormedUriString($reportedPath,'Absolute')) {
+                                $reportedPath = ([uri]$reportedPath).LocalPath
+                            }
+                            $reportedPath = $reportedPath.Replace('/','\')
+                            $originPath = Get-LocalJavaPath $reportedPath
+                            if ($originPath -and -not $files.ContainsKey($originPath)) {
+                                $originPath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($originPath)
+                            }
+                            if ($originPath -and $files.ContainsKey($originPath)) {
+                                foreach ($id in ($origin.Groups['ids'].Value -split ',\s*')) {
+                                    if ($wanted.Contains($id)) { $modOriginRecords["$root|$id|$originPath"] = "$($log.FullName):$lineNumber" }
+                                }
+                            }
+                        }
+                    }
+                    if ($log.Name -eq 'debug.log' -or $completeResourceListing) { continue }
                     if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
                         $ids = $Matches['ids']
                         $time = $Matches['time']
@@ -1673,6 +1943,7 @@ namespace RainsAltChecker {
                             $loaderRecords[$key] = $record
                         }
                         $completeResourceListing = $true
+                        if ($isLatestLog) { continue }
                         break
                     }
                     if ($line.Contains(' mods:') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] (?:\[main/INFO\]: Loading \d+ mods:|\[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\] Loading \d+ external mods:)\s*$') {
@@ -2056,6 +2327,8 @@ try {
         'Rains Cheat Finder'
         '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+        $buildDescription
+        "Catalog SHA-256: $catalogFingerprint"
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives. See the affected file tickets." }
         ''
@@ -2065,6 +2338,7 @@ try {
         foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
             [IO.Path]::GetFileName($file)
             "  Path: $file"
+            if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $mod = $inventoryByFile[$file]
@@ -2077,6 +2351,12 @@ try {
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
             "  Latest log: $(Get-LatestModLogStatus $mod)"
+            if ($mod) {
+                foreach ($id in $mod.Ids) {
+                    $origin = $modOriginRecords["$($mod.Root)|$id|$file"]
+                    if ($origin) { "  Loader discovery named this archive for $id at $origin" }
+                }
+            }
             foreach ($record in ($history | Where-Object { $_.Path -eq $file -or $_.PreviousPath -eq $file } | Select-Object -First 8)) {
                 "  History: $(Format-History $record)"
             }
@@ -2099,6 +2379,10 @@ try {
             if ($DetailedReport) {
                 '  Evidence:'
                 foreach ($evidence in ($evidenceByFile[$file] | Sort-Object)) { "    - $evidence" }
+            }
+            if ($behaviorByFile.ContainsKey($file)) {
+                '  Behavior seen in reconstructed source:'
+                foreach ($note in ($behaviorByFile[$file] | Sort-Object)) { "    - $note" }
             }
             ''
         }
@@ -2142,6 +2426,19 @@ try {
         'Live process evidence'
         '---------------------'
         $liveEvidence.ToArray()
+        if ($javaArchivePaths.Count) {
+            "Local files referenced by Java arguments: $($javaArchivePaths.Count)"
+            foreach ($path in ($javaArchivePaths.Keys | Sort-Object)) {
+                $reference = $javaArchivePaths[$path]
+                $external = if ($reference.Instance) { -not $path.StartsWith($reference.Instance.TrimEnd('\') + '\',[StringComparison]::OrdinalIgnoreCase) }
+                    else { -not $reference.AlreadyDiscovered }
+                if ($reference.Role -in 'Java agent','Native agent','Module path','Launch archive' -or
+                    $suspects.ContainsKey($path) -or $external) {
+                    "  $($reference.Role) | $path"
+                }
+            }
+        }
+        $javaPathNotes | Sort-Object
         ''
         if ($KeepReviewZip -and -not $DetailedReport) { $sourceReviews | Where-Object { $_ -like 'Decompiled source archive:*' } }
         if ($DetailedReport) {
@@ -2391,6 +2688,7 @@ $report = @(
     'Rains Alt Checker'
     '================='
     "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+    $buildDescription
     ''
     'Current Minecraft Java IGNs'
     if ($current.Count) {

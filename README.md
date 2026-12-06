@@ -4,6 +4,8 @@ Reports Minecraft Java names found in retained startup logs. The report is saved
 
 Both tools print `SHA-256 (report content)` in the console and on the last line of the log. It covers every byte before that final line, including the preceding line ending. The console also prints `SHA-256` for the entire saved file, including the footer. Compare that full-file fingerprint with `certutil -hashfile "C:\path\to\Rains Alt Checker.log" SHA256`.
 
+Reports launched through CMD show the pinned scanner commit. Direct script runs show the script's SHA-256. Cheat Finder also fingerprints the mod catalog, exact hashes, and standalone metadata rules used for that run.
+
 Windows read-only protects the original against ordinary writes. A file owner can remove the read-only attribute or save a separate copy. Capture the console fingerprint during a trusted run to check for later edits. Someone who can replace the log can also replace the hash written inside it.
 
 Paste into Windows Command Prompt:
@@ -56,6 +58,8 @@ The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Des
 
 Keep Minecraft open before starting Cheat Finder. It checks recognized Java client processes for loaded DLL paths and explicit JVM startup agents. It reports agent paths without arguments or account tokens. It checks on-disk DLL signatures and SHA-256, including for modules in Windows and Java directories. Missing or invalid signatures, unreadable files, baseline mismatches, and exact standalone catalog matches are shown with their full paths. An unsigned DLL is a review finding.
 
+Cheat Finder reads supported [Java argument files](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#java-command-line-argument-files) referenced by absolute local path. It scans local JARs named by classpath, module-path, launcher JAR, and agent options. It prints relevant file paths and coverage notes. Raw command lines, argument-file contents, agent options, and account tokens stay out of the report. Relative paths and loose class directories have limited coverage. A launcher reference shows configuration evidence and can include libraries the runtime never initializes.
+
 If Sysmon was already active and configured, the checker reads retained module-load, remote-thread, and process-access events tied to that process and its start time. Remote-thread, module-load, and process-access records appear in the report. The checker does not install or change Sysmon settings. A closed game, blocked access, or missing events limits what the scan can observe.
 
 To compare DLL paths and SHA-256 against a trusted clean launch, run `AccountReport.ps1 -CheatScan -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline` with one verified clean Minecraft instance open, then run again with the same `-LiveBaseline` value and omit `-RecordLiveBaseline`. Older baselines containing plain paths remain readable. Record a new baseline to compare the bytes at known paths.
@@ -82,6 +86,10 @@ Packet hook indicators are reported separately from packet calls. The checker lo
 
 Cheat Finder prioritizes bundled archive paths declared in [Fabric manifests](https://docs.fabricmc.net/develop/loader/fabric-mod-json), including entries with unfamiliar extensions. Missing, unreadable, or skipped declared entries are visible on the parent file's ticket. It flags duplicate class or manifest paths for review and checks up to eight copies of each repeated manifest. If several installed files in the same instance declare a mod ID listed in the latest log, the report shows that count alongside the listing.
 
+Supported Forge discovery lines in the current `latest.log` or `debug.log` can tie a mod ID to an exact scanned archive path. A discovery line shows that the loader identified the archive. A missing absolute path leaves the existing ID-level attribution in place.
+
 The checker records the SHA-256 of flagged archives and verifies it again before copying selected classes for decompilation. A file that changed or could no longer be read keeps its original scan evidence and shows that source review was withheld.
+
+When reconstructed source shows a recognizable condition guarding an action, the file ticket names the class and the relationship. Examples include an offhand or health check guarding an inventory action in a totem-related class, and a packet type check guarding cancellation or a replacement value. These bounded source checks supplement the bytecode indicators. Complex, obfuscated, or distributed behavior can require manual review.
 
 When classes match, the checker uses Java 17 or later and a hash-verified [Vineflower](https://vineflower.org/usage/) release to reconstruct up to 24 selected classes in temporary storage. The default scan deletes that source after inspection and produces one report. Use `-KeepReviewZip` on `AccountReport.ps1 -CheatScan` to keep the reconstructed source in Downloads, or `-NoDecompile` to skip source reconstruction. The mod is never launched. Skipped bytecode, unavailable Java, and decompiler failures are reported. [CFR](https://github.com/jdc-cfr/jdc-cfr) or [`javap`](https://docs.oracle.com/en/java/javase/21/docs/specs/man/javap.html) can provide a second view for manual review.
