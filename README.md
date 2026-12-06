@@ -38,7 +38,9 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 ### Reviewing a mod
 
-The default report gives each suspected file its own block with the full path and a short list of reasons. Launch evidence and scan coverage have separate sections. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
+The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Launch evidence and scan coverage have separate sections. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
+
+Known builds of Fabric Events Interaction are excluded from packet heuristics only when their full archive SHA-256 matches. The upstream build and a Lunar-packaged build were compared entry by entry. Their non-signing entries match. Changing the archive or copying its mod ID does not inherit the exception.
 
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 

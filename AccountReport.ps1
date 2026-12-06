@@ -590,6 +590,12 @@ namespace RainsAltChecker {
     $codeReview = [Collections.Generic.List[string]]::new()
     $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
+    $verifiedLibraries = [Collections.Generic.List[string]]::new()
+    # Both builds have identical non-signing entries. Lunar repackages the upstream Fabric module.
+    $libraryHashes = @{
+        '60686' = '4BE43E50E5926130DDEA9D14F5F93ED657FF549FA553E48CB82FD65E271ED60D'
+        '68977' = '923E91DA67C9B844135AEEEBF38518C436B73E489B6B84DC9892E2BEC588CC7F'
+    }
     $inventory = [Collections.Generic.List[object]]::new()
     $archiveNames = [Collections.Generic.List[string]]::new()
     $loaderRecords = @{}
@@ -672,8 +678,11 @@ namespace RainsAltChecker {
             $archive = $null
             try {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
-                if ($hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
+                $knownLibrary = $false
+                $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
+                if ($libraryHash -or $hasStandalone -or ($candidate.Inspect -and ($hasUnsizedJarHash -or $stream.Length -in $jarSizes))) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+                    $knownLibrary = $libraryHash -and $id -ceq $libraryHash
                     if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
                         $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
                         if (-not $candidate.Inspect) { continue }
@@ -694,7 +703,9 @@ namespace RainsAltChecker {
                 $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
                     $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
                     $archive.GetEntry('net/minecraft/client/main/Main.class')
-                if ($vanillaLayout) {
+                if ($knownLibrary) {
+                    $verifiedLibraries.Add("Fabric Events Interaction (verified build) | $path")
+                } elseif ($vanillaLayout) {
                     $issues.Add("Base-game layout skipped for bytecode analysis: $path")
                 } else {
                     foreach ($hit in [RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive)) {
@@ -910,6 +921,23 @@ namespace RainsAltChecker {
         } catch { $issues.Add("Launch log could not be read: $path") }
     }
     $scanIssues = @($issues | Sort-Object -Unique)
+    function Get-FlagExplanation([string]$Reason) {
+        switch -Regex ($Reason) {
+            '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
+            '^Shield timing' { 'The mod declares that it removes or changes shield blocking delay.'; break }
+            '^Attack packet' { 'The same class references an attack packet and a send API. This can also occur in event libraries.'; break }
+            '^Block or player-action' { 'The same class references a block interaction or player-action packet and a send API.'; break }
+            '^Item-use' { 'The same class references an item-use packet and a send API.'; break }
+            '^Hotbar-selection' { 'The same class references a held-slot packet and a send API.'; break }
+            '^Inventory packet' { 'The same class references an inventory-click packet and a send API.'; break }
+            '^Inventory interaction' { 'The class references the inventory click API, which ordinary inventory mods can also use.'; break }
+            '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
+            '^Module names' { 'Class names resemble modules from multiple categories. The names do not establish what the code does.'; break }
+            '\(exact hash\)$' { 'The file bytes match a SHA-256 in the catalog.'; break }
+            '\(mod ID\)$' { 'The archive declares a cataloged mod ID. A manifest can copy that ID.'; break }
+            default { 'A class package or entrypoint matches a catalog rule and needs review.' }
+        }
+    }
     $suspects = @{}
     $evidenceByFile = @{}
     foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
@@ -951,7 +979,10 @@ namespace RainsAltChecker {
             $reasons = @($suspects[$file] | Sort-Object)
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
-            foreach ($reason in $reasons) { "    - $reason" }
+            foreach ($reason in $reasons) {
+                "    - $reason"
+                "      $(Get-FlagExplanation $reason)"
+            }
             if ($DetailedReport) {
                 '  Evidence:'
                 foreach ($evidence in ($evidenceByFile[$file] | Sort-Object)) { "    - $evidence" }
@@ -994,6 +1025,10 @@ namespace RainsAltChecker {
         'Coverage'
         '--------'
         "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
+        if ($verifiedLibraries.Count) {
+            "Verified Fabric dependency files excluded from bytecode heuristics: $($verifiedLibraries.Count)"
+            if ($DetailedReport) { $verifiedLibraries.ToArray() }
+        }
         if ($hasStandalone) { 'Standalone hashes checked in Downloads, Desktop, and discovered Minecraft folders.' }
         else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
         if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
