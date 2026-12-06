@@ -909,15 +909,9 @@ namespace RainsAltChecker {
             }
         } catch { $issues.Add("Launch log could not be read: $path") }
     }
-    $reviewByFile = @{}
-    foreach ($line in (@($review.ToArray()) + @($codeReview.ToArray()))) {
-        $parts = $line -split ' \| '
-        $file = $parts[-1]
-        if (-not $reviewByFile.ContainsKey($file)) { $reviewByFile[$file] = [Collections.Generic.List[string]]::new() }
-        $reviewByFile[$file].Add(($parts[0..($parts.Count-2)] -join ' | '))
-    }
     $scanIssues = @($issues | Sort-Object -Unique)
     $suspects = @{}
+    $evidenceByFile = @{}
     foreach ($line in (@($found.ToArray()) + @($identifiers.ToArray()) + @($review.ToArray()) + @($codeReview.ToArray()))) {
         $parts = $line -split ' \| '
         $file = $parts[-1]
@@ -940,45 +934,53 @@ namespace RainsAltChecker {
         }
         if (-not $suspects.ContainsKey($file)) { $suspects[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$suspects[$file].Add($reason)
+        if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
+        [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
-    $duplicateNames = @($suspects.Keys | Group-Object { [IO.Path]::GetFileName($_) } | Where-Object Count -gt 1 | ForEach-Object Name)
     $report = @(
         'Rains Cheat Finder'
         '=================='
         "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
         ''
         "Suspected mods and tools ($($suspects.Count))"
+        '-------------------------'
         if (-not $suspects.Count) { 'No matches in inspected files.' }
         foreach ($file in ($suspects.Keys | Sort-Object { [IO.Path]::GetFileName($_) }, { $_ })) {
-            $name = [IO.Path]::GetFileName($file)
-            if ($name -in $duplicateNames) { $name = $file }
+            [IO.Path]::GetFileName($file)
+            "  Path: $file"
             $reasons = @($suspects[$file] | Sort-Object)
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
-            "$name | $($reasons -join ', ')"
+            '  Flagged for:'
+            foreach ($reason in $reasons) { "    - $reason" }
+            if ($DetailedReport) {
+                '  Evidence:'
+                foreach ($evidence in ($evidenceByFile[$file] | Sort-Object)) { "    - $evidence" }
+            }
+            ''
         }
-        ''
-        if (-not $DetailedReport) {
-            "$($files.Count) candidate files | $($scanIssues.Count) scan limits or read issues"
-            'Use -DetailedReport for paths, class names, and log evidence.'
+        if ($loaded.Count) {
+            'Launch evidence'
+            '---------------'
+            $loaded.ToArray()
+            ''
+        }
+        if ($archiveNames.Count) {
+            'Archives with unexpected extensions'
+            '-----------------------------------'
+            $archiveNames.ToArray()
+            ''
         }
         if ($KeepReviewZip -and -not $DetailedReport) { $sourceReviews | Where-Object { $_ -like 'Decompiled source archive:*' } }
         if ($DetailedReport) {
-            if ($found.Count) { 'Exact SHA-256 matches'; $found.ToArray(); '' }
-            if ($identifiers.Count) { 'Mod ID matches'; $identifiers.ToArray(); '' }
-            if ($reviewByFile.Count) {
-                'Files to review'
-                foreach ($file in ($reviewByFile.Keys | Sort-Object)) {
-                    $file
-                    foreach ($reason in ($reviewByFile[$file] | Sort-Object -Unique)) { "  $reason" }
-                }
+            if ($sourceReviews.Count) {
+                'Source review'
+                '-------------'
+                $sourceReviews.ToArray()
+                if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
                 ''
             }
-            if ($loaded.Count) { 'Catalog matches in the latest launch logs'; $loaded.ToArray(); '' }
-            if ($archiveNames.Count) { 'Archives with unexpected extensions'; $archiveNames.ToArray(); '' }
-            if ($sourceReviews.Count) { $sourceReviews.ToArray() }
-            if ($decompileTargets.Count -gt 24) { 'Source review is capped at 24 selected classes.' }
-            ''
             'Mod inventory'
+            '-------------'
             foreach ($mod in $inventory) {
                 $ids = if ($mod.Ids.Count) { $mod.Ids -join ', ' } else { 'No readable mod ID' }
                 "$ids | $($mod.File)"
@@ -988,19 +990,19 @@ namespace RainsAltChecker {
                 }
             }
             ''
-            'Coverage'
-            "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
-            if (-not $signatures.Count) { 'Exact hash coverage unavailable. No file hashes are configured.' }
-            if ($hasStandalone) { 'Standalone hash scan: Downloads, Desktop, and discovered Minecraft folders.' }
-            else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
-            'Standalone filename checks: Prestige and Doomsday. Filename matches require review.'
-            if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
-            'A file match shows presence. A loader entry is evidence from a local log.'
-            if ($scanIssues.Count) {
-                ''
-                "Scan limits and unreadable items ($($scanIssues.Count))"
-                $scanIssues
-            }
+        }
+        'Coverage'
+        '--------'
+        "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
+        if ($hasStandalone) { 'Standalone hashes checked in Downloads, Desktop, and discovered Minecraft folders.' }
+        else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
+        if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
+        if ($scanIssues.Count) {
+            "Scan limits or read issues: $($scanIssues.Count)"
+            if ($DetailedReport) { $scanIssues | ForEach-Object { "  - $_" } }
+        }
+        if (-not $DetailedReport) {
+            'Use -DetailedReport for class names, hash values, and the full mod inventory.'
         }
     )
     Save-ScanReport $title $report "$($suspects.Count) suspected mods or tools"
