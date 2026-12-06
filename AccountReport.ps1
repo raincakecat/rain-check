@@ -15,6 +15,8 @@ param(
     [ValidateRange(1,43200)] [int]$TestWindowMinutes = 120,
     [string]$FileHistoryCsv,
     [string]$StandaloneRules,
+    [switch]$NoBamPrompt,
+    [switch]$ShowAllSkippedArchives,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
 )
@@ -1559,34 +1561,127 @@ namespace RainsAltChecker {
         }
     } catch { $issues.Add('Windows PCA launch history unavailable or inaccessible.') }
 
+    $readBamRegistry = {
+        param([string]$UserSid)
+        $result = @{ Read = $false; Denied = $false; Records = @() }
+        $result.Records = @(foreach ($branch in 'State\UserSettings','UserSettings') {
+            $key = $null
+            try {
+                $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
+                    "SYSTEM\CurrentControlSet\Services\bam\$branch\$UserSid",
+                    [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadSubTree,
+                    [Security.AccessControl.RegistryRights]::QueryValues)
+                if (-not $key) { continue }
+                $result.Read = $true
+                foreach ($value in $key.GetValueNames()) {
+                    if ($value -notmatch '^\\Device\\[^\\]+\\.+\.exe$') { continue }
+                    $bytes = $key.GetValue($value)
+                    if ($bytes -is [byte[]] -and $bytes.Length -ge 8) {
+                        @{ DevicePath = $value; FileTime = [BitConverter]::ToInt64($bytes, 0) }
+                    }
+                }
+            } catch {
+                if ($_.Exception.GetBaseException() -isnot [Security.SecurityException] -and
+                    $_.Exception.GetBaseException() -isnot [UnauthorizedAccessException]) { throw }
+                $result.Denied = $true
+            } finally {
+                if ($key) { $key.Dispose() }
+            }
+        })
+        $result
+    }
+    function Read-ElevatedBam([string]$UserSid) {
+        $pipeName = 'RainsBam-' + [guid]::NewGuid().ToString('N')
+        $acl = [IO.Pipes.PipeSecurity]::new()
+        foreach ($sid in $UserSid,'S-1-5-32-544') {
+            $identity = [Security.Principal.SecurityIdentifier]::new($sid)
+            $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($identity, 'ReadWrite', 'Allow'))
+        }
+        $pipe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+            [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $acl)
+        } else {
+            [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $acl)
+        }
+        # The elevated process runs only the read-only registry query for the original user's SID.
+        $command = @"
+`$ErrorActionPreference = 'Stop'
+`$client = [IO.Pipes.NamedPipeClientStream]::new('.', '$pipeName', 'Out')
+try {
+    `$client.Connect(8000)
+    `$writer = [IO.StreamWriter]::new(`$client)
     try {
-        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-        $bamPaths = @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings\$userSid",
-            "HKLM:\SYSTEM\CurrentControlSet\Services\bam\UserSettings\$userSid")
+        `$result = & { $readBamRegistry } '$UserSid'
+        `$fields = @([int]`$result.Read; [int]`$result.Denied; foreach (`$record in `$result.Records) {
+            `$path = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(`$record.DevicePath))
+            '{0},{1}' -f `$path, `$record.FileTime
+        })
+        `$writer.WriteLine((`$fields -join ';'))
+    } finally { `$writer.Dispose() }
+} finally { `$client.Dispose() }
+"@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+        $reader = $null
+        try {
+            $connect = $pipe.WaitForConnectionAsync()
+            $hostPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            Start-Process -FilePath $hostPath -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
+            if (-not $connect.Wait(10000)) { throw 'The BAM reader did not connect.' }
+            $reader = [IO.StreamReader]::new($pipe)
+            $line = $reader.ReadLineAsync()
+            if (-not $line.Wait(10000) -or -not $line.Result) { throw 'The BAM reader did not return data.' }
+            $read, $denied, $records = $line.Result -split ';'
+            @{
+                Read = $read -eq '1'
+                Denied = $denied -eq '1'
+                Records = @(foreach ($record in $records) {
+                    $path, $fileTime = $record -split ',',2
+                    @{
+                        DevicePath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($path))
+                        FileTime = [long]$fileTime
+                    }
+                })
+            }
+        } finally {
+            if ($reader) { $reader.Dispose() }
+            $pipe.Dispose()
+        }
+    }
+    $bamStatus = 'Unavailable'
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $userSid = $identity.User.Value
+            $isElevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        } finally { $identity.Dispose() }
+        $bam = & $readBamRegistry $userSid
+        if ($bam.Denied -and -not $bam.Read -and -not $isElevated -and $interactive -and -not $NoBamPrompt) {
+            Write-Host "`n  BAM history is protected. Approve the Windows prompt to include it."
+            try { $bam = Read-ElevatedBam $userSid }
+            catch {
+                $bamStatus = if ($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception] -and
+                    $_.Exception.GetBaseException().NativeErrorCode -eq 1223) { 'Elevation declined' } else { 'Elevated reader did not complete' }
+            }
+        }
         $driveMap = @{}
         foreach ($drive in $systemDrives | Where-Object DriveType -eq 'Fixed') {
             $letter = $drive.Name.TrimEnd('\')
             $device = [RainsAltChecker.ArchiveIndicators]::DevicePath($letter)
             if ($device) { $driveMap[$device] = $letter }
         }
-        $readBam = $false
-        foreach ($bamPath in $bamPaths) {
-            if (-not (Test-Path -LiteralPath $bamPath)) { continue }
-            $key = Get-Item -LiteralPath $bamPath
-            $readBam = $true
-            foreach ($value in $key.GetValueNames()) {
-                if ($value -notmatch '^(\\Device\\[^\\]+)(\\.+)$' -or -not $driveMap.ContainsKey($Matches[1])) { continue }
+        if ($bam.Read) {
+            $bamStatus = 'Read successfully'
+            foreach ($entry in $bam.Records) {
+                if ($entry.DevicePath -notmatch '^(\\Device\\[^\\]+)(\\.+)$' -or -not $driveMap.ContainsKey($Matches[1])) { continue }
                 $path = $driveMap[$Matches[1]] + $Matches[2]
-                if (-not (Test-TrackedPath $path)) { continue }
-                $bytes = $key.GetValue($value)
-                if ($bytes -is [byte[]] -and $bytes.Length -ge 8) {
-                    try { Add-History ([datetime]::FromFileTime([BitConverter]::ToInt64($bytes,0))) $path 'Last recorded executable activity' 'Windows BAM' }
-                    catch {}
+                if (Test-TrackedPath $path) {
+                    try { Add-History ([datetime]::FromFileTime($entry.FileTime)) $path 'Last recorded executable activity' 'Windows BAM' }
+                    catch [ArgumentOutOfRangeException] {}
                 }
             }
+        } elseif ($bamStatus -eq 'Unavailable') {
+            $bamStatus = if ($bam.Denied) { 'Access denied' } else { 'No BAM key for this user' }
         }
-        if (-not $readBam) { $issues.Add('Windows BAM history unavailable for the current user.') }
-    } catch { $issues.Add('Windows BAM history could not be read.') }
+    } catch { $bamStatus = 'Registry read failed' }
 
     try {
         $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
@@ -1618,7 +1713,8 @@ namespace RainsAltChecker {
             }
         }
     } catch {
-        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $issues.Add('Historical Sysmon records unavailable or inaccessible.') }
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') { $issues.Add('Sysmon history unavailable because the event log is missing.') }
+        elseif ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $issues.Add('Sysmon history could not be read.') }
     }
 
     if (-not $FileHistoryCsv) { $FileHistoryCsv = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\file-history.csv' }
@@ -1708,7 +1804,7 @@ namespace RainsAltChecker {
                     if ($evidenceByFile[$file] -like 'Automatic totem equip*') { '      Mod metadata also declares automatic equipping.' }
                 }
             }
-            foreach ($evidence in ($evidenceByFile[$file] | Where-Object { $_ -match ' | Bundled ' } | Sort-Object)) {
+            foreach ($evidence in ($evidenceByFile[$file] | Where-Object { $_ -match ' \| Bundled ' } | Sort-Object)) {
                 "  Bundled source: $($evidence -replace '^.+? \| Bundled ', '')"
             }
             if ($DetailedReport) {
@@ -1732,6 +1828,7 @@ namespace RainsAltChecker {
         'Windows history'
         '---------------'
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
+        "Windows BAM: $bamStatus"
         $otherHistory = @($history | Where-Object { -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
         foreach ($record in $otherHistory) {
             $presence = if (Test-Path -LiteralPath $record.Path -PathType Leaf) { '' } else { ' | File currently missing or inaccessible' }
@@ -1781,7 +1878,17 @@ namespace RainsAltChecker {
         if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
         if ($scanIssues.Count) {
             "Scan limits or read issues: $($scanIssues.Count)"
-            if ($DetailedReport) { $scanIssues | ForEach-Object { "  - $_" } }
+            if ($DetailedReport) {
+                $archiveLimits = @($scanIssues | Where-Object { $_ -like 'Bundled archive skipped by inspection limits:*' })
+                if ($ShowAllSkippedArchives) {
+                    $archiveLimits | ForEach-Object { "  - $_" }
+                } elseif ($archiveLimits.Count) {
+                    "  - Bundled archives skipped by inspection limits: $($archiveLimits.Count)"
+                    foreach ($sample in ($archiveLimits | Select-Object -First 5)) { "    $($sample -replace '^Bundled archive skipped by inspection limits: ', '')" }
+                    if ($archiveLimits.Count -gt 5) { "    $($archiveLimits.Count - 5) more. Use -ShowAllSkippedArchives to list every path." }
+                }
+                $scanIssues | Where-Object { $_ -notlike 'Bundled archive skipped by inspection limits:*' } | ForEach-Object { "  - $_" }
+            }
         }
         if (-not $DetailedReport) {
             'Use -DetailedReport for class names, hash values, and scan limits.'
