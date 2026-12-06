@@ -4,6 +4,8 @@ param(
     [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
     [switch]$Offline,
     [switch]$FullScan,
+    [switch]$CheatScan,
+    [string]$CheatCatalog,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
 )
@@ -32,11 +34,13 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-Write-Host '  +---------------------+' -ForegroundColor DarkCyan
+$title = if ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
+$frame = '  +' + ('-' * ($title.Length + 4)) + '+'
+Write-Host $frame -ForegroundColor DarkCyan
 Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
-Write-Host 'Rains Alt Checker' -ForegroundColor Green -NoNewline
+Write-Host $title -ForegroundColor Green -NoNewline
 Write-Host '  |' -ForegroundColor DarkCyan
-Write-Host '  +---------------------+' -ForegroundColor DarkCyan
+Write-Host $frame -ForegroundColor DarkCyan
 Show-ScanStatus 0 'Checking launchers' -Stage
 if (-not $DownloadsDirectory) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
@@ -45,6 +49,51 @@ if (-not $DownloadsDirectory) {
         $DownloadsDirectory = [Environment]::ExpandEnvironmentVariables($DownloadsDirectory)
     } else {
         $DownloadsDirectory = Join-Path $env:USERPROFILE 'Downloads'
+    }
+}
+
+function Save-ScanReport([string]$ReportName, [string[]]$Report, [string]$ResultSummary) {
+    Show-ScanStatus 99 'Saving report' -Stage
+    [IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
+    $index = 1
+    while ($true) {
+        $name = if ($index -eq 1) { "${ReportName}.log" } else { "$ReportName ($index).log" }
+        $path = Join-Path $DownloadsDirectory $name
+        try {
+            $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
+            break
+        } catch [IO.IOException] {
+            if (-not [IO.File]::Exists($path)) { throw }
+            $index++
+        }
+    }
+    $writer = [IO.StreamWriter]::new($output, [Text.UTF8Encoding]::new($false))
+    try {
+        foreach ($line in $report) { $writer.WriteLine($line) }
+    } finally {
+        $writer.Dispose()
+    }
+    (Get-Item -LiteralPath $path).IsReadOnly = $true
+    $reportBytes = [IO.File]::OpenRead($path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($reportBytes)).Replace('-', '')
+    } finally {
+        $sha256.Dispose()
+        $reportBytes.Dispose()
+    }
+    Show-ScanStatus 100 'Done' -Stage
+    if ($interactive) { Write-Host '' }
+    Write-Host ('  {0}  |  {1:0.0}s' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
+    Write-Output "Saved read-only report to $path"
+    Write-Output "SHA-256: $fingerprint"
+    if ($OpenDownloads) {
+        try {
+            $explorer = Join-Path $env:WINDIR 'explorer.exe'
+            Start-Process -FilePath $explorer -ArgumentList ('/select,"{0}"' -f $path)
+        } catch {
+            Write-Warning 'The report was saved, but File Explorer could not be opened.'
+        }
     }
 }
 
@@ -162,6 +211,7 @@ namespace RainsAltChecker {
                         }
                     }
                 } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
+                if ($CheatScan) { continue }
                 try {
                     $profiles = [RainsAltChecker.ModrinthSettings]::Profiles($database)
                     for ($index = 0; $index -lt $profiles.Length; $index += 2) {
@@ -262,6 +312,7 @@ namespace RainsAltChecker {
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
         public int Completed, Visited;
+        public bool IncludeModFolders;
 
         public Task Start(string[] roots) {
             return Task.Factory.StartNew(() => Parallel.ForEach(roots,
@@ -308,6 +359,8 @@ namespace RainsAltChecker {
                         IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
                     string child = prefix + name;
                     if (IsNamed(name, "logs") && IsGameFolder(directory)) Logs.Add(child);
+                    else if (IncludeModFolders && IsNamed(name, "mods") && IsGameFolder(directory))
+                        Logs.Add(prefix + "logs");
                     else pending.Push(child);
                 } while (FindNextFile(handle, out data));
                 return Marshal.GetLastWin32Error() == NoMoreFiles;
@@ -331,6 +384,7 @@ namespace RainsAltChecker {
 '@
     }
     $scanner = [RainsAltChecker.DriveSearch]::new()
+    $scanner.IncludeModFolders = [bool]$CheatScan
     Show-ScanStatus 2 "Scanning $($drives.Count) drives" -Stage
     $search = $scanner.Start([string[]]@($drives.Name))
     while (-not $search.IsCompleted) {
@@ -345,6 +399,214 @@ namespace RainsAltChecker {
 }
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
+if ($CheatScan) {
+    Add-Type -AssemblyName System.IO.Compression
+    $catalog = @(
+        @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
+        @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstClient'; Package = 'net/wurstclient/' }
+    )
+    $signatures = @{}
+    if (-not $CheatCatalog) { $CheatCatalog = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\hashes.csv' }
+    try {
+        if (Test-Path -LiteralPath $CheatCatalog -PathType Leaf) {
+            foreach ($row in (Import-Csv -LiteralPath $CheatCatalog)) {
+                if ($row.SHA256 -notmatch '^[a-f0-9]{64}$' -or $row.Kind -notin 'Jar', 'Standalone' -or $row.Name -notmatch '^[\p{L}\p{N} ._()\-]{1,100}$') {
+                    $issues.Add('A hash catalog row was skipped. Expected Name, SHA256, and Kind (Jar or Standalone).')
+                    continue
+                }
+                $signatures[$row.SHA256] = $row
+            }
+        }
+    } catch { $issues.Add('The optional hash catalog could not be read.') }
+
+    $hasStandalone = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count -gt 0
+    $files = @{}
+    $found = [Collections.Generic.List[string]]::new()
+    $identifiers = [Collections.Generic.List[string]]::new()
+    $review = [Collections.Generic.List[string]]::new()
+    $loaded = [Collections.Generic.List[string]]::new()
+    $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect) {
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($Path)
+        while ($pending.Count) {
+            $directory = $pending.Pop()
+            try {
+                $item = Get-Item -LiteralPath $directory -ErrorAction Stop
+                if (-not $item.PSIsContainer) { continue }
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    $issues.Add("Linked folder skipped: $directory")
+                    continue
+                }
+                foreach ($child in (Get-ChildItem -LiteralPath $directory -Force)) {
+                    if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        if (($child.PSIsContainer -and $Recurse) -or $child.Extension -in $Extensions) {
+                            $issues.Add("Linked item skipped: $($child.FullName)")
+                        }
+                        continue
+                    }
+                    if ($child.PSIsContainer) {
+                        if ($Recurse -and $child.Name -notin 'assets', 'libraries', 'saves', 'natives', 'runtime') { $pending.Push($child.FullName) }
+                    } elseif ($child.Extension -in $Extensions) {
+                        if ($files.ContainsKey($child.FullName)) { $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect }
+                        else { $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = $Inspect } }
+                    }
+                }
+            } catch [System.Management.Automation.ItemNotFoundException] {
+                if ($directory -ne $Path) { $issues.Add("Folder disappeared during scan: $directory") }
+            } catch { $issues.Add("Folder could not be read: $directory") }
+        }
+    }
+    foreach ($root in $roots) {
+        Add-ScanFiles $root @('.jar', '.zip') $false $true
+        foreach ($subfolder in 'mods', 'versions') {
+            Add-ScanFiles (Join-Path $root $subfolder) @('.jar', '.zip') $true $true
+        }
+        if ($hasStandalone) { Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false }
+    }
+    if ($hasStandalone) {
+        foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
+            Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false
+        }
+    }
+
+    Show-ScanStatus 65 'Inspecting files' -Stage
+    $index = 0
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($candidate in ($files.Values | Sort-Object { $_.File.FullName })) {
+            $index++
+            Show-ScanStatus (65 + [int][Math]::Floor(27 * $index / $files.Count)) "Inspecting files | $index/$($files.Count)"
+            $file = $candidate.File
+            $path = $file.FullName
+            $stream = $null
+            $archive = $null
+            try {
+                $stream = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+                if ($signatures.Count -and ($candidate.Inspect -or $hasStandalone)) {
+                    $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+                    if ($signatures.ContainsKey($id) -and ($signatures[$id].Kind -eq 'Standalone' -or $candidate.Inspect)) {
+                        $found.Add("$($signatures[$id].Name) | SHA-256 $id | $path")
+                        continue
+                    }
+                    $stream.Position = 0
+                }
+                if (-not $candidate.Inspect) { continue }
+                if ($stream.Length -gt 512MB) {
+                    $issues.Add("Archive inspection skipped above 512 MiB: $path")
+                    continue
+                }
+                $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+                if ($archive.Entries.Count -gt 50000) {
+                    $issues.Add("Archive inspection skipped above 50,000 entries: $path")
+                    continue
+                }
+                $modIds = @()
+                $entrypoints = @()
+                foreach ($metadataPath in 'fabric.mod.json', 'quilt.mod.json', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml') {
+                    $entry = $archive.GetEntry($metadataPath)
+                    if (-not $entry) { continue }
+                    if ($entry.Length -gt 128KB) {
+                        $issues.Add("Oversized mod metadata skipped ($metadataPath): $path")
+                        continue
+                    }
+                    $reader = [IO.StreamReader]::new($entry.Open())
+                    try {
+                        $buffer = New-Object char[] 131073
+                        $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
+                        if ($count -eq $buffer.Length) { throw 'Metadata exceeded the read limit.' }
+                        $metadata = [string]::new($buffer, 0, $count)
+                        if ($metadataPath -eq 'fabric.mod.json') {
+                            $manifest = $metadata | ConvertFrom-Json
+                            $modIds += [string]$manifest.id
+                            foreach ($group in $manifest.entrypoints.PSObject.Properties) {
+                                foreach ($point in $group.Value) {
+                                    if ($point -is [string]) { $entrypoints += $point }
+                                    else { $entrypoints += [string]$point.value }
+                                }
+                            }
+                        } elseif ($metadataPath -eq 'quilt.mod.json') {
+                            $modIds += [string]($metadata | ConvertFrom-Json).quilt_loader.id
+                        } else {
+                            foreach ($block in [regex]::Matches($metadata, '(?ms)^\s*\[\[mods\]\][^\r\n]*\r?\n(?<body>.*?)(?=^[ \t]*\[|\z)')) {
+                                $token = [regex]::Match($block.Groups['body'].Value, '(?m)^[ \t]*modId[ \t]*=[ \t]*["'']([a-z0-9_-]+)["'']')
+                                if ($token.Success) { $modIds += $token.Groups[1].Value }
+                            }
+                        }
+                    } catch { $issues.Add("Mod metadata could not be read ($metadataPath): $path") }
+                    finally { $reader.Dispose() }
+                }
+                foreach ($rule in $catalog) {
+                    $signals = @()
+                    if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
+                    if ($rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
+                    foreach ($entry in $archive.Entries) {
+                        if ($entry.FullName.StartsWith($rule.Package, [StringComparison]::Ordinal) -and $entry.FullName.EndsWith('.class', [StringComparison]::Ordinal)) {
+                            $signals += "class package $($rule.Package)"
+                            break
+                        }
+                    }
+                    if ($rule.Id -cin $modIds) { $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
+                    elseif ($signals.Count) { $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
+                }
+            } catch { $issues.Add("File could not be inspected: $path") }
+            finally {
+                if ($archive) { $archive.Dispose() }
+                if ($stream) { $stream.Dispose() }
+            }
+        }
+    } finally { $sha256.Dispose() }
+
+    Show-ScanStatus 94 'Checking launch logs' -Stage
+    foreach ($folder in $logDirectories) {
+        $path = Join-Path $folder 'latest.log'
+        try {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            $lineNumber = 0
+            $listing = $false
+            foreach ($line in (Get-Content -LiteralPath $path -TotalCount 2000)) {
+                $lineNumber++
+                if ($line -match '\[main/INFO\]: Loading \d+ mods:\s*$') { $listing = $true; continue }
+                if (-not $listing) { continue }
+                if ($line -notmatch '^\s*[-|\\]+\s+(?<id>[a-z0-9_-]+)\s+\S+') { $listing = $false; continue }
+                foreach ($rule in $catalog) {
+                    if ($Matches['id'] -ceq $rule.Id) { $loaded.Add("$($rule.Name) | Loader listed $($rule.Id) | $($path):$lineNumber") }
+                }
+            }
+        } catch { $issues.Add("Launch log could not be read: $path") }
+    }
+    $report = @(
+        'Rains Cheat Finder'
+        "Scan date: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz')"
+        ''
+        'Known files (exact SHA-256 match)'
+        if ($found.Count) { $found.ToArray() } else { 'No exact hash matches in checked files.' }
+        ''
+        'Mod identifier matches'
+        if ($identifiers.Count) { $identifiers.ToArray() } else { 'No cataloged mod IDs found.' }
+        ''
+        'Needs review'
+        if ($review.Count) { $review.ToArray() } else { 'No matching package or entrypoint indicators without a mod ID.' }
+        ''
+        'Launch evidence (latest client logs)'
+        if ($loaded.Count) { $loaded.ToArray() } else { 'No matching loader entries found.' }
+        ''
+        'Coverage'
+        "Candidate files: $($files.Count) | Cataloged mod IDs: $($catalog.Count) | Exact hashes: $($signatures.Count)"
+        if (-not $signatures.Count) { 'Exact hash coverage unavailable. No file hashes are configured.' }
+        if ($hasStandalone) { 'Standalone hash scan: Downloads, Desktop, and discovered Minecraft folders.' }
+        else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
+        if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
+        'A file match shows presence. A loader entry is evidence from a local log.'
+        if ($issues.Count) {
+            ''
+            'Skipped or unreadable'
+            $issues | Sort-Object -Unique
+        }
+    )
+    Save-ScanReport $title $report "$($found.Count) known files  |  $($identifiers.Count) ID matches  |  $($review.Count) to review"
+    return
+}
 $folderIndex = 0
 Show-ScanStatus 65 'Reading game logs' -Stage
 foreach ($logs in $logDirectories) {
@@ -627,48 +889,7 @@ $report = @(
     }
 )
 
-Show-ScanStatus 99 'Saving report' -Stage
-[IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
-$index = 1
-while ($true) {
-    $name = if ($index -eq 1) { 'Rains Alt Checker.log' } else { "Rains Alt Checker ($index).log" }
-    $path = Join-Path $DownloadsDirectory $name
-    try {
-        $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
-        break
-    } catch [IO.IOException] {
-        if (-not [IO.File]::Exists($path)) { throw }
-        $index++
-    }
-}
-$writer = [IO.StreamWriter]::new($output, [Text.UTF8Encoding]::new($false))
-try {
-    foreach ($line in $report) { $writer.WriteLine($line) }
-} finally {
-    $writer.Dispose()
-}
-(Get-Item -LiteralPath $path).IsReadOnly = $true
-$reportBytes = [IO.File]::OpenRead($path)
-$sha256 = [Security.Cryptography.SHA256]::Create()
-try {
-    $fingerprint = [BitConverter]::ToString($sha256.ComputeHash($reportBytes)).Replace('-', '')
-} finally {
-    $sha256.Dispose()
-    $reportBytes.Dispose()
-}
-Show-ScanStatus 100 'Done' -Stage
-if ($interactive) { Write-Host '' }
 $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else { "$($current.Count) verified" }
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
-Write-Host ('  {0}  |  {1:0.0}s' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
-Write-Output "Saved read-only report to $path"
-Write-Output "SHA-256: $fingerprint"
-if ($OpenDownloads) {
-    try {
-        $explorer = Join-Path $env:WINDIR 'explorer.exe'
-        Start-Process -FilePath $explorer -ArgumentList ('/select,"{0}"' -f $path)
-    } catch {
-        Write-Warning 'The report was saved, but File Explorer could not be opened.'
-    }
-}
+Save-ScanReport 'Rains Alt Checker' $report $resultSummary

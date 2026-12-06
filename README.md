@@ -19,3 +19,15 @@ Evidence gives the timestamp, source file, and line number for each name's lates
 To keep a known rename in the report, create `%LOCALAPPDATA%\Rains Alt Checker\renames.json` with mappings such as `{ "OldName": "CurrentName" }`. The checker shows the alias only when the old name appears in the logs, has no current profile, and the current name is verified in the same report. The rename file stays on the PC.
 
 For a local-only run, download `AccountReport.ps1` from this repository and run it in PowerShell with `-Offline`. Use `-FullScan` to search fixed drives, or `-MinecraftDirectory "D:\Games\My Instance"` to check a specific game folder. The report reflects retained local launch records. A launch record does not establish account ownership or play activity on a particular server.
+
+## Rains Cheat Finder
+
+Run this in Windows Command Prompt to create a separate `Rains Cheat Finder.log` in Downloads:
+
+```cmd
+curl -fsSLo "%TEMP%\rains-cheat-finder.cmd" https://raw.githubusercontent.com/raincakecat/rains-alt-checker/main/run-cheats.cmd && call "%TEMP%\rains-cheat-finder.cmd"
+```
+
+Cheat Finder uses the same installation discovery, including moved instances. It inspects JAR and ZIP files at game-folder roots and under `mods` and `versions`. Its built-in identifiers cover [Meteor Client](https://github.com/MeteorDevelopment/meteor-client/blob/master/src/main/resources/fabric.mod.json) and [Wurst](https://github.com/Wurst-Imperium/Wurst7/blob/master/src/main/resources/fabric.mod.json). It lists exact hash matches, mod ID matches, and package or entrypoint indicators separately. It also checks for cataloged Fabric loader IDs in the current client logs. It never runs the files it inspects.
+
+For exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with columns `Name,SHA256,Kind`. Use a trusted reference SHA-256 and set `Kind` to `Jar` or `Standalone`. Standalone rules enable hash checks of `.exe`, `.dll`, `.msi`, `.jar`, and `.zip` files in Downloads, Desktop, and discovered game folders. Without a hash catalog, built-in identifier checks still run and hash coverage is marked unavailable. Linked items and unreadable or oversized archives can limit inspection.
