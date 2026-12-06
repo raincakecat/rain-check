@@ -63,10 +63,19 @@ function Get-LiveEndStatus($Instances) {
     }
     'Live findings reflect the time they were observed.'
 }
-function Get-ServiceHistory([datetime]$Since) {
-    $tracked = @('EventLog','SysMain','PcaSvc','Sysmon','Sysmon64')
+function Get-ServiceHistory([datetime]$Since, [datetime]$TestWindow) {
+    $sysmonImpact = 'Disabling Sysmon can leave gaps in process starts, module loads, and file activity that its rules would otherwise record.'
+    $impact = [ordered]@{
+        EventLog = 'Windows Event Log writes and serves records used to reconstruct system activity. Disabling it can leave gaps across several event logs.'
+        SysMain = 'SysMain is associated with Prefetch, which can supply program launch evidence. Changes to SysMain can affect what evidence is available. Performance tuning is also a possible reason.'
+        PcaSvc = 'The Program Compatibility Assistant can record recent application launches on supported Windows versions. Disabling it can leave gaps in that launch history.'
+        Sysmon = $sysmonImpact
+        Sysmon64 = $sysmonImpact
+    }
+    $tracked = @($impact.Keys)
     $services = @{}
     $displayNames = @{}
+    $startTypes = @{}
     $observed = Format-LocalTimestamp (Get-Date)
     $currentAvailable = $true
     try {
@@ -85,12 +94,15 @@ function Get-ServiceHistory([datetime]$Since) {
             if ($service) {
                 $mode = try { $service.StartType } catch {}
                 if (-not $mode) { $mode = 'Unavailable' }
+                $startTypes[$name] = [string]$mode
                 "$name | Startup: $mode | State: $($service.Status)"
             } elseif ($name -notin 'Sysmon','Sysmon64') { "$name | Service not found" }
         }
         if (-not $services['Sysmon'] -and -not $services['Sysmon64']) { 'Sysmon | No service found under the standard names' }
     } else { 'Current service configuration unavailable.' }
     $changes = [Collections.Generic.List[string]]::new()
+    $lastChange = @{}
+    $lastDisabled = @{}
     $coverage = 'Checked'
     $unreadable = 0
     try {
@@ -110,6 +122,11 @@ function Get-ServiceHistory([datetime]$Since) {
                     $previous = $fields['param2'] -replace '[\p{C}|]',' '
                     $next = $fields['param3'] -replace '[\p{C}|]',' '
                     $changes.Add("$time | $name | $previous -> $next | System event 7040")
+                    $record = [pscustomobject]@{ At=$event.TimeCreated; Previous=$previous.Trim(); Next=$next.Trim() }
+                    if (-not $lastChange[$name] -or $lastChange[$name].At -lt $record.At) { $lastChange[$name] = $record }
+                    if ($record.Next -eq 'disabled' -and (-not $lastDisabled[$name] -or $lastDisabled[$name].At -lt $record.At)) {
+                        $lastDisabled[$name] = $record
+                    }
                 } elseif ($event.Id -eq 104 -and $event.ProviderName -eq 'Microsoft-Windows-Eventlog') {
                     $channel = [string]$xml.Event.UserData.LogFileCleared.Channel
                     if ($channel -in 'System','Microsoft-Windows-Sysmon/Operational') {
@@ -141,6 +158,27 @@ function Get-ServiceHistory([datetime]$Since) {
     $changes | Select-Object -First 60
     if (-not $changes.Count) { 'No tracked startup changes or log clears found in the available System log.' }
     if ($changes.Count -gt 60) { "Showing 60 of $($changes.Count) matching events." }
+    $disabledServices = @($tracked | Where-Object { $startTypes[$_] -eq 'Disabled' -or $lastDisabled[$_] })
+    if ($disabledServices.Count) {
+        ''
+        'Disabled service review'
+        foreach ($name in $disabledServices) {
+            $mode = $startTypes[$name]
+            $disable = $lastDisabled[$name]
+            $latest = $lastChange[$name]
+            $still = if ($mode -eq 'Disabled') { 'Yes' } elseif ($mode -and $mode -ne 'Unavailable') { "No ($mode)" } else { 'Unknown (current startup setting unavailable)' }
+            "  $name | Still disabled: $still"
+            if ($disable) {
+                $window = if ($disable.At -ge $TestWindow) { ' [test window]' } else { '' }
+                "    Last recorded disable: $(Format-LocalTimestamp $disable.At)$window | $($disable.Previous) -> $($disable.Next) | System event 7040"
+                if ($latest.At -gt $disable.At) {
+                    "    Later recorded change: $(Format-LocalTimestamp $latest.At) | $($latest.Previous) -> $($latest.Next)"
+                    if ($mode -eq 'Disabled') { '    The start time of the current disabled setting is unknown.' }
+                }
+            } else { '    Disabled since: Unknown. No matching disable event was retained.' }
+            "    Why it matters: $($impact[$name])"
+        }
+    }
     'Service settings and log gaps describe evidence coverage. They do not establish why a change was made.'
 }
 if ($Combined) { $CheatScan = $true }
@@ -3483,7 +3521,7 @@ try {
         }
         if (-not $history.Count) { 'No relevant events found in the available sources.' }
         ''
-        Get-ServiceHistory $since
+        Get-ServiceHistory $since $testWindow
         ''
         'Deleted files and Recycle Bin'
         '-----------------------------'
