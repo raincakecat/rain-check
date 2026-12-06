@@ -410,10 +410,50 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace RainsAltChecker {
     public static class ArchiveIndicators {
+        public static string FabricContentDigest(ZipArchive archive) {
+            if (archive.Entries.Count > 2000) throw new InvalidDataException("Library archive limit.");
+            var entries = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            long total = 0;
+            using (var hash = SHA256.Create()) {
+                foreach (var entry in archive.Entries) {
+                    string path = entry.FullName;
+                    if (entry.Name.Length == 0) continue;
+                    if (path.StartsWith("META-INF/", StringComparison.Ordinal) &&
+                        path.IndexOf('/', 9) < 0 &&
+                        (path.EndsWith(".RSA", StringComparison.OrdinalIgnoreCase) ||
+                         path.EndsWith(".SF", StringComparison.OrdinalIgnoreCase) ||
+                         path.EndsWith(".DSA", StringComparison.OrdinalIgnoreCase) ||
+                         path.EndsWith(".EC", StringComparison.OrdinalIgnoreCase))) continue;
+                    if ((total += entry.Length) > 32 * 1024 * 1024) throw new InvalidDataException("Library archive limit.");
+                    using (var stream = entry.Open()) {
+                        if (path == "META-INF/MANIFEST.MF") {
+                            if (entry.Length > 65536) throw new InvalidDataException("Manifest limit.");
+                            using (var reader = new StreamReader(stream)) {
+                                string manifest = reader.ReadToEnd().Replace("\r\n", "\n").TrimEnd('\n');
+                                string[] sections = manifest.Split(new[] { "\n\n" }, StringSplitOptions.None);
+                                for (int i = 1; i < sections.Length; i++) {
+                                    foreach (string line in sections[i].Split('\n')) {
+                                        if (!line.StartsWith("Name: ", StringComparison.Ordinal) &&
+                                            !line.StartsWith(" ", StringComparison.Ordinal) &&
+                                            line.IndexOf("-Digest: ", StringComparison.Ordinal) < 0)
+                                            throw new InvalidDataException("Unexpected manifest section.");
+                                    }
+                                }
+                                entries.Add(path, BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(sections[0]))));
+                            }
+                        } else entries.Add(path, BitConverter.ToString(hash.ComputeHash(stream)));
+                    }
+                }
+                var summary = new StringBuilder();
+                foreach (var entry in entries) summary.Append(entry.Key.Length).Append(':').Append(entry.Key).Append(entry.Value);
+                return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(summary.ToString())));
+            }
+        }
         private static int Byte(BinaryReader reader) { return reader.ReadByte(); }
         private static int Short(BinaryReader reader) { return (Byte(reader) << 8) | Byte(reader); }
         private static void Skip(BinaryReader reader, int count) {
@@ -591,6 +631,9 @@ namespace RainsAltChecker {
     $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
     $verifiedLibraries = [Collections.Generic.List[string]]::new()
+    $fabricReferences = @{}
+    $macroEvidence = [Collections.Generic.List[string]]::new()
+    $macroFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     # Both builds have identical non-signing entries. Lunar repackages the upstream Fabric module.
     $libraryHashes = @{
         '60686' = '4BE43E50E5926130DDEA9D14F5F93ED657FF549FA553E48CB82FD65E271ED60D'
@@ -601,6 +644,36 @@ namespace RainsAltChecker {
     $loaderRecords = @{}
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    function Test-FabricReference($Archive) {
+        $metadata = $Archive.GetEntry('fabric.mod.json')
+        if (-not $metadata -or $metadata.Length -gt 64KB) { return $false }
+        $reader = [IO.StreamReader]::new($metadata.Open())
+        try { $profile = $reader.ReadToEnd() | ConvertFrom-Json } catch { return $false } finally { $reader.Dispose() }
+        $artifact = [string]$profile.id
+        $version = [string]$profile.version
+        if ($artifact -cnotmatch '^fabric-[a-z0-9-]{3,64}$' -or $version -cnotmatch '^[0-9][A-Za-z0-9.+-]{3,63}$') { return $false }
+        $key = "$artifact/$version"
+        if (-not $fabricReferences.ContainsKey($key)) {
+            if ($fabricReferences.Count -ge 20) { return $false }
+            $fabricReferences[$key] = $null
+            $download = Join-Path $env:TEMP ("RainsFabric-" + [guid]::NewGuid().ToString('N') + '.jar')
+            try {
+                $ProgressPreference = 'SilentlyContinue'
+                $url = "https://maven.fabricmc.net/net/fabricmc/fabric-api/$key/$artifact-$version.jar"
+                Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 5 -Uri $url -OutFile $download
+                $reference = [IO.File]::OpenRead($download)
+                try {
+                    $official = [IO.Compression.ZipArchive]::new($reference, 'Read', $true)
+                    try { $fabricReferences[$key] = [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($official) }
+                    finally { $official.Dispose() }
+                } finally { $reference.Dispose() }
+            } catch { $issues.Add("Fabric reference could not be verified: $artifact $version") }
+            finally { if ([IO.File]::Exists($download)) { [IO.File]::Delete($download) } }
+        }
+        if (-not $fabricReferences[$key]) { return $false }
+        try { return [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key] }
+        catch { return $false }
+    }
     function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $pending.Push($Path)
@@ -657,6 +730,71 @@ namespace RainsAltChecker {
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
         Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
     }
+    Show-ScanStatus 64 'Checking macro scripts' -Stage
+    $macroFolders = @(
+        $DownloadsDirectory
+        [Environment]::GetFolderPath('DesktopDirectory')
+        if ([Environment]::GetFolderPath('MyDocuments')) { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AutoHotkey' }
+        foreach ($root in $roots) { $root; Join-Path $root 'macros'; Join-Path $root 'config' }
+    ) | Where-Object { $_ } | Sort-Object -Unique
+    foreach ($folder in $macroFolders) {
+        try {
+            if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+            foreach ($script in (Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.lua')) {
+                if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
+                if ($script.Length -gt 256KB) { $issues.Add("Macro script skipped above 256 KiB: $($script.FullName)"); continue }
+                $lines = [IO.File]::ReadAllLines($script.FullName)
+                if ($script.Extension -ieq '.lua') {
+                    $eventLine = 0; $actionLine = 0; $scheduleLine = 0
+                    for ($line = 0; $line -lt $lines.Length; $line++) {
+                        if ($lines[$line] -match '^\s*--') { continue }
+                        if ($lines[$line] -match '^\s*function\s+OnEvent\s*\(' -and -not $eventLine) { $eventLine = $line + 1 }
+                        if ($lines[$line] -match '\b(?:PressAndReleaseMouseButton|PressMouseButton|PressAndReleaseKey|PressKey)\s*\(' -and -not $actionLine) { $actionLine = $line + 1 }
+                        if ($lines[$line] -match '^\s*(?:repeat\b|while\b|for\b)|\bSleep\s*\(' -and -not $scheduleLine) { $scheduleLine = $line + 1 }
+                    }
+                    if ($eventLine -and $actionLine -and $scheduleLine) {
+                        $macroEvidence.Add("$($script.FullName) | Logitech-style event, synthetic input, and timing or loop at lines $eventLine, $actionLine, and $scheduleLine")
+                    }
+                    continue
+                }
+                $repeat = 0; $click = 0; $keyboard = 0; $minecraftContext = 0; $hotkey = 0
+                $actionLines = [Collections.Generic.List[int]]::new()
+                $sequence = 0
+                $inComment = $false
+                for ($line = 0; $line -lt $lines.Length; $line++) {
+                    $statement = $lines[$line].Trim()
+                    if ($inComment) { if ($statement -match '\*/') { $inComment = $false }; continue }
+                    if ($statement.StartsWith('/*')) { $inComment = $statement -notmatch '\*/'; continue }
+                    if ($statement -match '^(?:;|/\*|\*)') { continue }
+                    if ($statement -match '^[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::' -and -not $hotkey) { $hotkey = $line + 1 }
+                    if ($statement -match '(?i)\b(?:SetTimer|Loop|While)\b' -and -not $repeat) { $repeat = $line + 1 }
+                    $clickCommand = $statement -match '(?i)\b(?:Click|MouseClick|ControlClick)(?:\s*[,(]|\s*$)|\{[LRM]Button\b'
+                    $sendCommand = $statement -match '(?i)\b(?:Send|SendInput|SendEvent|ControlSend)(?:\s*[,(]|\s+["'']|\s*$)'
+                    if ($clickCommand -and -not $click) { $click = $line + 1 }
+                    if ($sendCommand -and -not $keyboard) { $keyboard = $line + 1 }
+                    if ($clickCommand -or $sendCommand) { $actionLines.Add($line + 1) }
+                    if ($sendCommand -and ([regex]::Matches($statement, '\{[^{}]+\}').Count -ge 2 -or $statement -match '\{[^{}]+\s[2-9][0-9]*\}')) {
+                        if (-not $sequence) { $sequence = $line + 1 }
+                    }
+                    if ($statement -match '(?i)^(?:#HotIf|#IfWinActive|#If)\b.*\b(?:Minecraft|Lunar Client|Prism Launcher)\b' -and -not $minecraftContext) { $minecraftContext = $line + 1 }
+                }
+                if ($repeat -and ($click -or $keyboard)) {
+                    $description = if ($click) { "Repeated-click indicators at lines $repeat and $click" } else { "Repeated-keyboard-input indicators at lines $repeat and $keyboard" }
+                    if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
+                    $macroEvidence.Add("$($script.FullName) | $description")
+                } elseif ($hotkey -and ($actionLines.Count -ge 2 -or $sequence)) {
+                    $inputLines = if ($sequence) { [string]$sequence } else { $actionLines[0..1] -join ', ' }
+                    $description = "Hotkey definition at line $hotkey | Multiple synthetic input indicators at lines $inputLines"
+                    if ($minecraftContext) { $description += " | Minecraft window condition at line $minecraftContext" }
+                    $macroEvidence.Add("$($script.FullName) | $description")
+                } elseif ($minecraftContext -and ($click -or $keyboard)) {
+                    $macroEvidence.Add("$($script.FullName) | Input command at line $([Math]::Max($click,$keyboard)) | Minecraft window condition at line $minecraftContext")
+                }
+            }
+        } catch { $issues.Add("Macro scripts could not be checked: $folder") }
+    }
+    $macroProcesses = @(Get-Process -ErrorAction SilentlyContinue | Where-Object ProcessName -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$' |
+        Select-Object -ExpandProperty ProcessName -Unique | Sort-Object)
 
     Show-ScanStatus 65 'Inspecting files' -Stage
     $index = 0
@@ -703,12 +841,18 @@ namespace RainsAltChecker {
                 $vanillaLayout = $file.Directory.Parent -and $file.Directory.Parent.Name -eq 'versions' -and
                     $file.BaseName -eq $file.Directory.Name -and $archive.GetEntry('version.json') -and
                     $archive.GetEntry('net/minecraft/client/main/Main.class')
+                $bytecodeHits = @()
+                if (-not $knownLibrary -and -not $vanillaLayout) {
+                    $bytecodeHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive))
+                    if ($bytecodeHits -match '^(?:TOTEM|INVENTORY|PACKET|ATTACK|ITEMUSE|BLOCKACTION|SLOTSELECT)\|' -and
+                        (Test-FabricReference $archive)) { $knownLibrary = $true }
+                }
                 if ($knownLibrary) {
-                    $verifiedLibraries.Add("Fabric Events Interaction (verified build) | $path")
+                    $verifiedLibraries.Add("Fabric API (verified upstream content) | $path")
                 } elseif ($vanillaLayout) {
                     $issues.Add("Base-game layout skipped for bytecode analysis: $path")
                 } else {
-                    foreach ($hit in [RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive)) {
+                    foreach ($hit in $bytecodeHits) {
                         $kind, $class = $hit.Split('|', 2)
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
@@ -982,6 +1126,12 @@ namespace RainsAltChecker {
             foreach ($reason in $reasons) {
                 "    - $reason"
                 "      $(Get-FlagExplanation $reason)"
+                if ($reason -eq 'AutoTotem indicator') {
+                    foreach ($hit in ($evidenceByFile[$file] | Where-Object { $_ -like 'Totem reference and inventory action*' } | Sort-Object)) {
+                        "      Class: $($hit -replace '^.+? \| ', '')"
+                    }
+                    if ($evidenceByFile[$file] -like 'Automatic totem equip*') { '      Mod metadata also declares automatic equipping.' }
+                }
             }
             if ($DetailedReport) {
                 '  Evidence:'
@@ -1001,6 +1151,14 @@ namespace RainsAltChecker {
             $archiveNames.ToArray()
             ''
         }
+        'Macro evidence'
+        '--------------'
+        if ($macroEvidence.Count) {
+            $macroEvidence.ToArray()
+            'Script references can indicate automation. They do not show whether it ran during a test.'
+        } else { "No matching macro patterns in $($macroFiles.Count) scripts checked." }
+        if ($macroProcesses.Count) { "Automation programs running (context only): $($macroProcesses -join ', ')" }
+        ''
         if ($KeepReviewZip -and -not $DetailedReport) { $sourceReviews | Where-Object { $_ -like 'Decompiled source archive:*' } }
         if ($DetailedReport) {
             if ($sourceReviews.Count) {

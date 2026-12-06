@@ -40,7 +40,11 @@ To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with
 
 The default report gives each suspected file its own block with the full path, reasons, and an explanation of each flag. Launch evidence and scan coverage have separate sections. ZIP containers with unusual extensions in mod folders are inspected and reported separately. Pass `-DetailedReport` to `AccountReport.ps1 -CheatScan` for the full mod inventory, loader references, and scan limits. A loader ID does not identify the exact archive when multiple files declare it.
 
-Known builds of Fabric Events Interaction are excluded from packet heuristics only when their full archive SHA-256 matches. The upstream build and a Lunar-packaged build were compared entry by entry. Their non-signing entries match. Changing the archive or copying its mod ID does not inherit the exception.
+Verified Fabric API dependencies are excluded from packet heuristics. The checker can identify pinned builds by SHA-256. For flagged modules with a supported Fabric API ID and version, it fetches the matching public Maven artifact and compares archive contents, including executable manifest attributes, apart from signing metadata. Copying a mod ID or modifying a class does not inherit the exception. An unavailable reference leaves the finding in review.
+
+### Macro evidence
+
+The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Desktop, the Documents AutoHotkey folder, and discovered Minecraft roots, macro folders, and config folders. It reports source line numbers for combinations such as repeated input, keybinds issuing multiple synthetic actions, and Logitech-style event handlers with timing or loops. Running automation programs are listed separately as context. The script checks cannot show whether a macro ran during a test and do not cover all compiled, proprietary, or hardware-stored profiles.
 
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 
