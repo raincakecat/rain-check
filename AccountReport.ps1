@@ -11,6 +11,10 @@ param(
     [string]$LiveBaseline,
     [switch]$RecordLiveBaseline,
     [string]$CheatCatalog,
+    [ValidateRange(1,720)] [int]$HistoryHours = 168,
+    [ValidateRange(1,43200)] [int]$TestWindowMinutes = 120,
+    [string]$FileHistoryCsv,
+    [string]$StandaloneRules,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
 )
@@ -537,11 +541,19 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace RainsAltChecker {
     public static class ArchiveIndicators {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern int QueryDosDevice(string name, StringBuilder target, int capacity);
+
+        public static string DevicePath(string drive) {
+            var target = new StringBuilder(1024);
+            return QueryDosDevice(drive, target, target.Capacity) > 0 ? target.ToString().Split('\0')[0] : null;
+        }
         public static string FabricContentDigest(ZipArchive archive) {
             if (archive.Entries.Count > 2000) throw new InvalidDataException("Library archive limit.");
             var entries = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -810,6 +822,18 @@ namespace RainsAltChecker {
     $latestLogRecords = @{}
     $latestLogListings = @{}
     $standaloneNames = '^(?:prestige[ ._-]*(?:client|launcher)|doomsday(?:[ ._-]*(?:client|launcher))?)(?:[ ._-]+(?:v?\d[0-9a-z._-]*|setup|installer|windows|win64|x64))*$'
+    $standaloneRuleset = @()
+    if (-not $StandaloneRules) { $StandaloneRules = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\standalone.csv' }
+    try {
+        if (Test-Path -LiteralPath $StandaloneRules -PathType Leaf) {
+            if ((Get-Item -LiteralPath $StandaloneRules).Length -gt 1MB) { throw 'Standalone rules exceed 1 MiB.' }
+            $standaloneRuleset = @(Import-Csv -LiteralPath $StandaloneRules | Where-Object {
+                $_.Name -match '^[\p{L}\p{N} ._()-]{1,100}$' -and $_.Publisher -match '^[\p{L}\p{N} ._()-]{3,100}$' -and
+                $_.Product -match '^[\p{L}\p{N} ._()-]{3,100}$' -and
+                (-not $_.Marker -or $_.Marker -match '^[\x20-\x7E]{12,120}$')
+            } | Select-Object -First 128)
+        }
+    } catch { $issues.Add('Standalone metadata rules could not be read.') }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
     function Test-FabricReference($Archive) {
         $metadata = $Archive.GetEntry('fabric.mod.json')
@@ -976,10 +1000,10 @@ namespace RainsAltChecker {
         Add-ScanFiles $root @('.jar', '.zip') $false $true
         Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip') $true $true $false $root
         Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip') $true $true
-        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
+        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not ($hasStandalone -or $standaloneRuleset.Count))
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
-        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not $hasStandalone)
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip') $true $false (-not ($hasStandalone -or $standaloneRuleset.Count))
     }
     Show-ScanStatus 64 'Checking macro scripts' -Stage
     $macroFolders = @(
@@ -991,9 +1015,34 @@ namespace RainsAltChecker {
     foreach ($folder in $macroFolders) {
         try {
             if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
-            foreach ($script in (Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.lua')) {
+            foreach ($script in (Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.lua','.xml')) {
                 if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
                 if ($script.Length -gt 256KB) { $issues.Add("Macro script skipped above 256 KiB: $($script.FullName)"); continue }
+                if ($script.Extension -ieq '.xml') {
+                    $settings = [Xml.XmlReaderSettings]::new()
+                    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+                    $settings.XmlResolver = $null
+                    $settings.MaxCharactersInDocument = 262144
+                    try {
+                        $xml = [Xml.XmlReader]::Create($script.FullName, $settings)
+                        try {
+                            $document = [Xml.XmlDocument]::new()
+                            $document.XmlResolver = $null
+                            $document.Load($xml)
+                            foreach ($profile in $document.SelectNodes("//*[local-name()='profile' and namespace-uri()='http://www.logitech.com/Cassandra/2010.1/Profile']")) {
+                                foreach ($macro in $profile.SelectNodes(".//*[local-name()='macro']")) {
+                                    $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
+                                    $delays = $macro.SelectNodes(".//*[local-name()='delay' or local-name()='pause' or @delay]")
+                                    if ($steps.Count -ge 2 -and $delays.Count) {
+                                        $macroEvidence.Add("$($script.FullName) | Exported Logitech profile contains a macro with multiple recorded steps and timing.")
+                                        break
+                                    }
+                                }
+                            }
+                        } finally { $xml.Dispose() }
+                    } catch [Xml.XmlException] {}
+                    continue
+                }
                 $lines = [IO.File]::ReadAllLines($script.FullName)
                 if ($script.Extension -ieq '.lua') {
                     $eventLine = 0; $actionLine = 0; $scheduleLine = 0
@@ -1062,6 +1111,29 @@ namespace RainsAltChecker {
                 $inventory.Add($inventoryItem)
             }
             if ($file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
+            if ($standaloneRuleset.Count -and $file.Extension -in '.exe','.dll') {
+                try {
+                    $versionInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($path)
+                    foreach ($rule in $standaloneRuleset) {
+                        if ($versionInfo.CompanyName -ine $rule.Publisher -or $versionInfo.ProductName -ine $rule.Product) { continue }
+                        $signer = Get-AuthenticodeSignature -LiteralPath $path
+                        if ($signer.Status -eq 'Valid' -and $signer.SignerCertificate -and
+                            $signer.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName,$false) -ieq $rule.Publisher) {
+                            $review.Add("Standalone publisher and product match | $($rule.Name) verified signer and product | $path")
+                        } elseif ($rule.Marker) {
+                            $binary = [IO.File]::OpenRead($path)
+                            $reader = [IO.BinaryReader]::new($binary)
+                            try {
+                                $sample = $reader.ReadBytes(8MB)
+                                if ([Text.Encoding]::ASCII.GetString($sample).Contains($rule.Marker) -or
+                                    [Text.Encoding]::Unicode.GetString($sample).Contains($rule.Marker)) {
+                                    $review.Add("Standalone product and embedded marker match | $($rule.Name) metadata and marker | $path")
+                                }
+                            } finally { $reader.Dispose() }
+                        }
+                    }
+                } catch { $issues.Add("Standalone file metadata unavailable: $path") }
+            }
             if (-not $candidate.Inspect -and -not $hasStandalone) { continue }
             $stream = $null
             $archive = $null
@@ -1389,7 +1461,6 @@ namespace RainsAltChecker {
             $loaded.Add("$($rule.Name) | $($record.SeenAt.ToString('yyyy-MM-dd HH:mm:ss')) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
         }
     }
-    $scanIssues = @($issues | Sort-Object -Unique)
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
@@ -1440,6 +1511,8 @@ namespace RainsAltChecker {
             '^Packet (?:cancellation hook|redirect hook|argument modification hook) indicator$' { $parts[0]; break }
             '^Bundled ' { "$($parts[0]) ($($parts[1]))"; break }
             '^Possible standalone client$' { 'Possible client filename'; break }
+            '^Standalone publisher and product match$' { $parts[1]; break }
+            '^Standalone product and embedded marker match$' { $parts[1]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
                 if ($parts[1] -like 'SHA-256 *') { "$($parts[0]) (exact hash)" }
@@ -1451,6 +1524,152 @@ namespace RainsAltChecker {
         [void]$suspects[$file].Add($reason)
         if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
+    }
+    Show-ScanStatus 96 'Checking Windows history' -Stage
+    $history = [Collections.Generic.List[object]]::new()
+    $since = (Get-Date).AddHours(-$HistoryHours)
+    $testWindow = (Get-Date).AddMinutes(-$TestWindowMinutes)
+    $instancePrefixes = @($roots | ForEach-Object { $_.TrimEnd('\') + '\' })
+    function Test-TrackedPath([string]$Path, [switch]$IncludeGameFiles) {
+        if ($Path -notmatch '(?i)^[A-Z]:\\[^\r\n|]+$') { return $false }
+        if ($suspects.ContainsKey($Path)) { return $true }
+        $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+        if ($name -match $standaloneNames -or $name -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$') { return $true }
+        if (-not $IncludeGameFiles -or [IO.Path]::GetExtension($Path) -notin '.jar','.zip','.exe','.dll','.ahk','.ahk2') { return $false }
+        foreach ($root in $instancePrefixes) {
+            if ($Path.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)) { return $true }
+        }
+        return $false
+    }
+    function Add-History([datetime]$At,[string]$Path,[string]$Action,[string]$Source,[string]$PreviousPath) {
+        if ($At -ge $since -and $At -le (Get-Date).AddMinutes(5)) {
+            $history.Add([pscustomobject]@{ At=$At; Path=$Path; Action=$Action; Source=$Source; PreviousPath=$PreviousPath })
+        }
+    }
+    $pca = Join-Path $env:WINDIR 'appcompat\pca\PcaAppLaunchDic.txt'
+    try {
+        if (-not (Test-Path -LiteralPath $pca -PathType Leaf)) { throw 'PCA not available.' }
+        foreach ($line in (Get-Content -LiteralPath $pca -Tail 12000)) {
+            $path,$stamp = $line -split '\|',2
+            if (-not $stamp -or $path -notlike '*.exe' -or -not (Test-TrackedPath $path)) { continue }
+            $time = [datetimeoffset]::MinValue
+            if ([datetimeoffset]::TryParse($stamp,$dateCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$time)) {
+                Add-History $time.LocalDateTime $path 'Recorded program launch' 'Windows PCA'
+            }
+        }
+    } catch { $issues.Add('Windows PCA launch history unavailable or inaccessible.') }
+
+    try {
+        $userSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $bamPaths = @("HKLM:\SYSTEM\CurrentControlSet\Services\bam\State\UserSettings\$userSid",
+            "HKLM:\SYSTEM\CurrentControlSet\Services\bam\UserSettings\$userSid")
+        $driveMap = @{}
+        foreach ($drive in $systemDrives | Where-Object DriveType -eq 'Fixed') {
+            $letter = $drive.Name.TrimEnd('\')
+            $device = [RainsAltChecker.ArchiveIndicators]::DevicePath($letter)
+            if ($device) { $driveMap[$device] = $letter }
+        }
+        $readBam = $false
+        foreach ($bamPath in $bamPaths) {
+            if (-not (Test-Path -LiteralPath $bamPath)) { continue }
+            $key = Get-Item -LiteralPath $bamPath
+            $readBam = $true
+            foreach ($value in $key.GetValueNames()) {
+                if ($value -notmatch '^(\\Device\\[^\\]+)(\\.+)$' -or -not $driveMap.ContainsKey($Matches[1])) { continue }
+                $path = $driveMap[$Matches[1]] + $Matches[2]
+                if (-not (Test-TrackedPath $path)) { continue }
+                $bytes = $key.GetValue($value)
+                if ($bytes -is [byte[]] -and $bytes.Length -ge 8) {
+                    try { Add-History ([datetime]::FromFileTime([BitConverter]::ToInt64($bytes,0))) $path 'Last recorded executable activity' 'Windows BAM' }
+                    catch {}
+                }
+            }
+        }
+        if (-not $readBam) { $issues.Add('Windows BAM history unavailable for the current user.') }
+    } catch { $issues.Add('Windows BAM history could not be read.') }
+
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
+        if ($events.Count -eq 3000) { $issues.Add('Sysmon history reached the 3,000-event read limit.') }
+        $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $parsed = foreach ($ev in $events) {
+            $data = @{}
+            foreach ($field in ([xml]$ev.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
+            if ($ev.Id -eq 1 -and $data['Image'] -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b' -and $data['ProcessGuid']) {
+                [void]$gameGuids.Add($data['ProcessGuid'])
+            }
+            $data.Remove('CommandLine')
+            $data.Remove('ParentCommandLine')
+            [pscustomobject]@{ Id=$ev.Id; Time=$ev.TimeCreated; Data=$data }
+        }
+        foreach ($event in $parsed) {
+            $data = $event.Data
+            $eventHash = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
+            $catalogMatch = if ($eventHash.Success) { $signatures[$eventHash.Groups[1].Value] }
+            $hashNote = if ($catalogMatch) { " | Exact historical hash: $($catalogMatch.Name)" } else { '' }
+            if ($event.Id -eq 1 -and ((Test-TrackedPath $data['Image']) -or $catalogMatch.Kind -eq 'Standalone')) {
+                Add-History $event.Time $data['Image'] "Recorded process start$hashNote" 'Sysmon event 1'
+            } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.Contains($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch)) {
+                Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft process$hashNote" 'Sysmon events 1 and 7'
+            } elseif (($event.Id -eq 11 -and (Test-TrackedPath $data['TargetFilename'])) -or
+                ($event.Id -in 23,26 -and (Test-TrackedPath $data['TargetFilename'] -IncludeGameFiles))) {
+                $action = if ($event.Id -eq 11) { 'File creation or overwrite recorded' } else { 'File deletion recorded' }
+                Add-History $event.Time $data['TargetFilename'] $action "Sysmon event $($event.Id)"
+            }
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $issues.Add('Historical Sysmon records unavailable or inaccessible.') }
+    }
+
+    if (-not $FileHistoryCsv) { $FileHistoryCsv = Join-Path $env:LOCALAPPDATA 'Rains Cheat Finder\file-history.csv' }
+    try {
+        if (Test-Path -LiteralPath $FileHistoryCsv -PathType Leaf) {
+            $csv = Get-Item -LiteralPath $FileHistoryCsv
+            if ($csv.Length -gt 4MB) { throw 'File history import is over the limit.' }
+            foreach ($row in (Import-Csv -LiteralPath $csv.FullName)) {
+                $time = [datetimeoffset]::MinValue
+                if ($row.Action -notin 'Renamed','Deleted','Created' -or
+                    $row.Timestamp -notmatch '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$' -or
+                    -not [datetimeoffset]::TryParse($row.Timestamp,$dateCulture,'None',[ref]$time) -or
+                    (-not (Test-TrackedPath $row.Path -IncludeGameFiles) -and -not ($row.Action -eq 'Renamed' -and (Test-TrackedPath $row.PreviousPath -IncludeGameFiles)))) { continue }
+                if ($row.Path -notmatch '^[A-Za-z]:\\[^\r\n|]+$') { continue }
+                $previous = if ($row.Action -eq 'Renamed' -and $row.PreviousPath -match '^[A-Za-z]:\\[^\r\n|]+$') { $row.PreviousPath }
+                if ($row.Action -eq 'Renamed' -and -not $previous) { continue }
+                $action = if ($previous) { "File renamed from $previous to $($row.Path)" } else { "File $($row.Action.ToLowerInvariant())" }
+                Add-History $time.LocalDateTime $row.Path $action 'Imported file history' $previous
+            }
+        } else { $issues.Add('Rename history unavailable. No normalized file-history CSV supplied.') }
+    } catch { $issues.Add('The optional file-history CSV could not be read.') }
+
+    $streamEvidence = [Collections.Generic.List[string]]::new()
+    $streamTargets = @($suspects.Keys | Sort-Object)
+    if ($streamTargets.Count -gt 100) { $issues.Add('Alternate stream checks were capped at 100 flagged files.') }
+    $streamHasher = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($path in ($streamTargets | Select-Object -First 100)) {
+            if ($path -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+            try {
+                foreach ($streamInfo in (Get-Item -LiteralPath $path -Stream '*')) {
+                    if ($streamInfo.Stream -in ':$DATA','Zone.Identifier' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
+                    $label = 'Additional NTFS stream (review only)'
+                    if ($signatures.Count -and $streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
+                        $bytes = [byte[]](Get-Content -LiteralPath $path -Stream $streamInfo.Stream -Encoding Byte -TotalCount 4194305 -ReadCount 0)
+                        if ($bytes.Length -le 4MB) {
+                            $digest = [BitConverter]::ToString($streamHasher.ComputeHash($bytes)).Replace('-', '')
+                            if ($signatures.ContainsKey($digest)) { $label = "Exact catalog hash in stream ($($signatures[$digest].Name))" }
+                        }
+                    }
+                    $streamEvidence.Add("$path | $($streamInfo.Stream) | $($streamInfo.Length) bytes | $label")
+                }
+            } catch { $issues.Add("NTFS streams could not be read: $path") }
+        }
+    } finally { $streamHasher.Dispose() }
+    if ($history.Count -gt 150) { $issues.Add('The report shows only the 150 most recent matching history records.') }
+    $history = @($history | Sort-Object At -Descending | Select-Object -First 150)
+    $scanIssues = @($issues | Sort-Object -Unique)
+    function Format-History($Record) {
+        $window = if ($Record.At -ge $testWindow) { ' [test window]' } else { '' }
+        "$($Record.At.ToString('yyyy-MM-dd HH:mm:ss'))$window | $($Record.Action) | $($Record.Source)"
     }
     $report = @(
         'Rains Cheat Finder'
@@ -1473,6 +1692,9 @@ namespace RainsAltChecker {
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
             "  Latest log: $(Get-LatestModLogStatus $mod)"
+            foreach ($record in ($history | Where-Object { $_.Path -eq $file -or $_.PreviousPath -eq $file } | Select-Object -First 8)) {
+                "  History: $(Format-History $record)"
+            }
             $reasons = @($suspects[$file] | Sort-Object)
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
@@ -1507,6 +1729,22 @@ namespace RainsAltChecker {
             $archiveNames.ToArray()
             ''
         }
+        'Windows history'
+        '---------------'
+        "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
+        $otherHistory = @($history | Where-Object { -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
+        foreach ($record in $otherHistory) {
+            $presence = if (Test-Path -LiteralPath $record.Path -PathType Leaf) { '' } else { ' | File currently missing or inaccessible' }
+            "$(Format-History $record) | $($record.Path)$presence"
+        }
+        if (-not $history.Count) { 'No relevant events found in the available sources.' }
+        if ($streamEvidence.Count) {
+            ''
+            'Alternate file streams'
+            '----------------------'
+            $streamEvidence.ToArray()
+        }
+        ''
         'Macro evidence'
         '--------------'
         if ($macroEvidence.Count) {
@@ -1539,6 +1777,7 @@ namespace RainsAltChecker {
         }
         if ($hasStandalone) { 'Standalone hashes checked in Downloads, Desktop, and discovered Minecraft folders.' }
         else { 'Standalone hash coverage unavailable. No standalone hashes are configured.' }
+        if ($standaloneRuleset.Count) { "Standalone publisher and product rules: $($standaloneRuleset.Count)" }
         if ($FullScan) { "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')" }
         if ($scanIssues.Count) {
             "Scan limits or read issues: $($scanIssues.Count)"

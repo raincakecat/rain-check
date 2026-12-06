@@ -34,7 +34,9 @@ Built-in identifiers come from published project metadata: [Meteor Client](https
 
 The catalog also includes [Wurst+3](https://github.com/WurstPlus/wurst-plus-three/blob/main/src/main/resources/mcmod.info), [SalHack](https://github.com/ionar2/SalHack/blob/master/src/main/resources/mcmod.info), [Phobot](https://github.com/3arthqu4ke/phobot/blob/1.20.4/src/fabric/resources/fabric.mod.json), and [FDPClient](https://github.com/SkidderMC/FDPClient/blob/main/src/main/resources/mcmod.info). FDPClient uses an ID rule because its shared package name does not uniquely identify it.
 
-To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with columns `Name,SHA256,Kind`. Use a trusted reference SHA-256 and set `Kind` to `Jar` or `Standalone`. Standalone rules enable hash checks of `.exe`, `.dll`, `.msi`, `.jar`, and `.zip` files in Downloads, Desktop, and discovered game folders. Standalone coverage requires standalone reference hashes. Linked items and unreadable or oversized archives can limit inspection. A report with zero matches only describes the catalog and locations checked.
+To add exact matches, create `%LOCALAPPDATA%\Rains Cheat Finder\hashes.csv` with columns `Name,SHA256,Kind`. Use a trusted reference SHA-256 and set `Kind` to `Jar` or `Standalone`. Standalone entries enable hash checks of `.exe`, `.dll`, `.msi`, `.jar`, and `.zip` files in Downloads, Desktop, and discovered game folders. Linked items and unreadable or oversized archives can limit inspection. A report with zero matches only describes the catalog and locations checked.
+
+To add checks for renamed Windows executables and DLLs, create `%LOCALAPPDATA%\Rains Cheat Finder\standalone.csv` with columns `Name,Publisher,Product,Marker`. Use the exact publisher and product values from a trusted reference binary. A valid Authenticode signature with the matching signer and version fields is shown as a publisher and product match. The optional `Marker` is a distinctive ASCII string of 12 to 120 characters. A marker found in the first 8 MiB alongside matching version fields is a review finding. `-StandaloneRules` accepts another path to the CSV.
 
 ### Reviewing a mod
 
@@ -44,7 +46,7 @@ Verified Fabric API dependencies are excluded from packet heuristics. The checke
 
 ### Macro evidence
 
-The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Desktop, the Documents AutoHotkey folder, and discovered Minecraft roots, macro folders, and config folders. It reports source line numbers for combinations such as repeated input, keybinds issuing multiple synthetic actions, and Logitech-style event handlers with timing or loops. Running automation programs are listed separately as context. The script checks cannot show whether a macro ran during a test and do not cover all compiled, proprietary, or hardware-stored profiles.
+The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Desktop, the Documents AutoHotkey folder, and discovered Minecraft roots, macro folders, and config folders. It reports source line numbers for combinations such as repeated input, keybinds issuing multiple synthetic actions, and Logitech-style event handlers with timing or loops. It also looks for multiple input actions and delays in supported Logitech Gaming Software XML exports placed in those folders. Running automation programs are listed separately as context. These checks describe configured actions and available scripts. Compiled, proprietary, and hardware-stored profiles can be outside the scan's coverage.
 
 ### Live process evidence
 
@@ -53,6 +55,14 @@ Keep Minecraft open before starting Cheat Finder. It checks recognized Java clie
 If Sysmon was already active and configured, the checker reads retained module-load, remote-thread, and process-access events tied to that process and its start time. Remote-thread, module-load, and process-access records appear in the report. The checker does not install or change Sysmon settings. A closed game, blocked access, or missing events limits what the scan can observe.
 
 To compare DLL locations against a trusted clean launch, run `AccountReport.ps1 -CheatScan -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline` with one verified clean Minecraft instance open, then run again with the same `-LiveBaseline` value and omit `-RecordLiveBaseline`. This compares paths. It does not verify that files at existing paths have unchanged contents.
+
+### Windows history
+
+The default scan checks the last seven days of available Windows PCA, current-user BAM, and Sysmon history. Relevant entries can show executable activity after the file disappears, or a DLL load after Minecraft closes. Historical DLL loads require retained Sysmon process-start and module-load events with the same process GUID. The report includes exact SHA-256 matches when Sysmon recorded the hash and it appears in the catalog. A path or filename alone is a review lead. Sysmon can also show retained file deletions and creation or overwrite events. The scan labels the last two hours as the test window. Override the defaults with `-HistoryHours` or `-TestWindowMinutes`.
+
+To include rename records from a file-history export, place a normalized CSV at `%LOCALAPPDATA%\Rains Cheat Finder\file-history.csv` or pass its path with `-FileHistoryCsv`. Use columns `Timestamp,Action,Path,PreviousPath`. `Timestamp` uses ISO 8601 with a UTC offset or `Z`. `Action` is `Renamed`, `Deleted`, or `Created`. For a rename, `Path` is the destination and `PreviousPath` is the original. These entries are attributed to the supplied export. The checker does not read the raw NTFS journal.
+
+For up to 100 flagged files, the scan lists additional NTFS streams, excluding the normal Windows download marker. It compares streams up to 4 MiB against the hash catalog. An unfamiliar stream is listed for review.
 
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 
