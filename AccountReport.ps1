@@ -564,6 +564,7 @@ namespace RainsAltChecker {
                 }
                 $modIds = @()
                 $entrypoints = @()
+                $descriptions = @()
                 foreach ($metadataPath in 'fabric.mod.json', 'quilt.mod.json', 'mcmod.info', 'META-INF/mods.toml', 'META-INF/neoforge.mods.toml') {
                     $entry = $archive.GetEntry($metadataPath)
                     if (-not $entry) { continue }
@@ -580,6 +581,7 @@ namespace RainsAltChecker {
                         if ($metadataPath -eq 'fabric.mod.json') {
                             $manifest = $metadata | ConvertFrom-Json
                             $modIds += [string]$manifest.id
+                            $descriptions += [string]$manifest.description
                             foreach ($group in $manifest.entrypoints.PSObject.Properties) {
                                 foreach ($point in $group.Value) {
                                     if ($point -is [string]) { $entrypoints += $point }
@@ -587,7 +589,9 @@ namespace RainsAltChecker {
                                 }
                             }
                         } elseif ($metadataPath -eq 'quilt.mod.json') {
-                            $modIds += [string]($metadata | ConvertFrom-Json).quilt_loader.id
+                            $quilt = ($metadata | ConvertFrom-Json).quilt_loader
+                            $modIds += [string]$quilt.id
+                            $descriptions += [string]$quilt.metadata.description
                         } elseif ($metadataPath -eq 'mcmod.info') {
                             $legacy = $metadata | ConvertFrom-Json
                             if ($legacy.modList) { $legacy = $legacy.modList }
@@ -600,6 +604,13 @@ namespace RainsAltChecker {
                         }
                     } catch { $issues.Add("Mod metadata could not be read ($metadataPath): $path") }
                     finally { $reader.Dispose() }
+                }
+                $described = $descriptions -join ' '
+                if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
+                    $review.Add("Automatic totem equip | Declared mod behavior | $path")
+                }
+                if ($described -match '\bremoves?\s+(?:the\s+)?(?:hidden\s+)?shield(?:\s+blocking)?\s+delay\b') {
+                    $review.Add("Shield timing change | Declared mod behavior | $path")
                 }
                 $packageMatches = [RainsAltChecker.ArchiveIndicators]::FindPackages($archive, $prefixes)
                 $identified = $false
