@@ -8,6 +8,8 @@ param(
     [switch]$NoDecompile,
     [switch]$KeepReviewZip,
     [switch]$DetailedReport,
+    [string]$LiveBaseline,
+    [switch]$RecordLiveBaseline,
     [string]$CheatCatalog,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
@@ -403,6 +405,131 @@ namespace RainsAltChecker {
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
 if ($CheatScan) {
+    $liveEvidence = [Collections.Generic.List[string]]::new()
+    Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
+    try {
+        $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'")
+        $games = @($javaProcesses | Where-Object {
+            $_.CommandLine -match '(?i)(?:^|[\s"])(?:net\.minecraft\.client\.main\.Main|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient)(?=$|[\s"])|(?:^|\s)--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)(?=$|[\s"])'
+        })
+        if (-not $games.Count) {
+            if ($javaProcesses.Count) { $liveEvidence.Add('Java processes were running, but no Minecraft client could be identified from accessible launch information.') }
+            else { $liveEvidence.Add('No running Minecraft Java client found. Live module and agent checks were skipped.') }
+        }
+        $sysmonLog = $null
+        if ($games.Count) {
+            try { $sysmonLog = Get-WinEvent -ListLog 'Microsoft-Windows-Sysmon/Operational' -ErrorAction Stop }
+            catch { $liveEvidence.Add('Sysmon history unavailable. The event log is missing or inaccessible.') }
+        }
+        $baselinePaths = $null
+        if ($LiveBaseline -and -not $RecordLiveBaseline) {
+            try {
+                $baselineFile = Get-Item -LiteralPath $LiveBaseline -ErrorAction Stop
+                if ($baselineFile.Length -gt 1MB) { throw 'Baseline exceeds the read limit.' }
+                $baselinePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($line in (Get-Content -LiteralPath $baselineFile.FullName)) {
+                    if ($line -match '^[A-Za-z]:\\.+\.dll$') { [void]$baselinePaths.Add($line) }
+                }
+                if (-not $baselinePaths.Count) { throw 'No DLL paths in baseline.' }
+            } catch {
+                $baselinePaths = $null
+                $liveEvidence.Add('Clean-launch baseline could not be read.')
+            }
+        }
+        foreach ($game in $games) {
+            $gamePid = [int]$game.ProcessId
+            $liveEvidence.Add("Minecraft Java process | PID $gamePid")
+            $agentCount = 0
+            $agentPattern = '(?i)(?:^|\s)(?:"(?<whole>-(?:javaagent|agentpath|agentlib):[^"]+)"|(?<flag>-(?:javaagent|agentpath|agentlib):)(?:"(?<quoted>[^"]+)"|(?<plain>[^\s"]+)))'
+            foreach ($match in [regex]::Matches($game.CommandLine, $agentPattern)) {
+                $argument = if ($match.Groups['whole'].Success) { $match.Groups['whole'].Value }
+                    elseif ($match.Groups['quoted'].Success) { $match.Groups['flag'].Value + $match.Groups['quoted'].Value }
+                    else { $match.Groups['flag'].Value + $match.Groups['plain'].Value }
+                if ($argument -match '^-(?<type>javaagent|agentpath):(?<agent>[^=\r\n]+\.(?:jar|dll|so|dylib))(?:=|$)') {
+                    $liveEvidence.Add("  Explicit $($Matches['type']): $($Matches['agent'])")
+                } elseif ($argument -match '^-agentlib:(?<agent>[A-Za-z0-9_.-]+)(?:=|$)') {
+                    $liveEvidence.Add("  Explicit native agent library: $($Matches['agent'])")
+                } else { $liveEvidence.Add('  Explicit Java agent argument present. Path could not be safely separated from options.') }
+                $agentCount++
+            }
+            if (-not $agentCount) { $liveEvidence.Add('  No explicit Java agents in launch options.') }
+            $gameStart = $null
+            $process = $null
+            try {
+                $process = Get-Process -Id $gamePid -ErrorAction Stop
+                $gameStart = $process.StartTime
+                if ($game.CreationDate -and [Math]::Abs(($gameStart - [datetime]$game.CreationDate).TotalSeconds) -gt 2) {
+                    $gameStart = $null
+                    throw 'The process ID changed.'
+                }
+                $modules = @($process.Modules | Where-Object { $_.FileName -like '*.dll' })
+                if (-not $modules.Count) { throw 'No readable module list.' }
+                $windowsRoot = $env:WINDIR.TrimEnd('\') + '\'
+                $javaRoot = if ($game.ExecutablePath) { (Split-Path -Parent (Split-Path -Parent $game.ExecutablePath)).TrimEnd('\') + '\' }
+                $reviewModules = @($modules | Where-Object {
+                    -not $_.FileName.StartsWith($windowsRoot, [StringComparison]::OrdinalIgnoreCase) -and
+                    (-not $javaRoot -or -not $_.FileName.StartsWith($javaRoot, [StringComparison]::OrdinalIgnoreCase))
+                } | Sort-Object FileName -Unique)
+                $liveEvidence.Add("  Loaded DLLs: $($modules.Count) | Outside Windows and Java folders: $($reviewModules.Count)")
+                if ($baselinePaths) {
+                    $newPaths = @($modules.FileName | Where-Object { -not $baselinePaths.Contains($_) } | Sort-Object -Unique)
+                    $liveEvidence.Add("  DLL paths absent from clean-launch baseline: $($newPaths.Count)")
+                    foreach ($path in ($newPaths | Select-Object -First 25)) { $liveEvidence.Add("    New path: $path") }
+                }
+                if ($RecordLiveBaseline -and $games.Count -eq 1 -and $LiveBaseline) {
+                    try {
+                        $baselineOutput = [IO.File]::Open($LiveBaseline, 'CreateNew', 'Write', 'None')
+                        $baselineWriter = [IO.StreamWriter]::new($baselineOutput)
+                        try {
+                            foreach ($path in ($modules.FileName | Sort-Object -Unique)) { $baselineWriter.WriteLine($path) }
+                        } finally { $baselineWriter.Dispose() }
+                        $liveEvidence.Add("  Clean-launch baseline saved: $LiveBaseline")
+                    } catch { $liveEvidence.Add('  Clean-launch baseline was not saved. Check the path and use a new filename.') }
+                }
+                $selected = if ($DetailedReport) { $modules | Sort-Object FileName -Unique }
+                    else { $reviewModules | Select-Object -First 25 }
+                foreach ($module in $selected) {
+                    $signature = 'signature not checked'
+                    if ($reviewModules.FileName -contains $module.FileName -and $module.FileName -match '^[A-Za-z]:\\') {
+                        try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $module.FileName -ErrorAction Stop).Status }
+                        catch { $signature = 'signature unavailable' }
+                    }
+                    $liveEvidence.Add("    $($module.FileName) | $signature")
+                }
+                if (-not $DetailedReport -and $reviewModules.Count -gt 25) { $liveEvidence.Add('  Use -DetailedReport to list the remaining DLLs.') }
+            } catch { $liveEvidence.Add('  Loaded DLLs unavailable. The process may have closed or Windows denied access.') }
+            finally { if ($process) { $process.Dispose() } }
+
+            if ($sysmonLog -and $gameStart) {
+                $utc = $gameStart.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+                $xpath = "*[System[(EventID=7 or EventID=8 or EventID=10) and TimeCreated[@SystemTime >= '$utc']]] and *[EventData[Data[@Name='TargetProcessId']='$gamePid' or Data[@Name='ProcessId']='$gamePid']]"
+                try {
+                    $events = @(Get-WinEvent -LogName $sysmonLog.LogName -FilterXPath $xpath -MaxEvents 80 -ErrorAction Stop)
+                    $liveEvidence.Add("  Sysmon events checked: $($events.Count) (up to 80 since this process started)")
+                    foreach ($event in $events) {
+                        $data = @{}
+                        foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
+                        if ($event.Id -eq 8) {
+                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Remote thread | Source: $($data['SourceImage']) | Start module: $($data['StartModule'])")
+                        } elseif ($event.Id -eq 10 -and $DetailedReport) {
+                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Process access (context) | Source: $($data['SourceImage'])")
+                        } elseif ($event.Id -eq 7 -and $DetailedReport) {
+                            $liveEvidence.Add("    $($event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')) | Module loaded | $($data['ImageLoaded']) | Signature: $($data['SignatureStatus'])")
+                        }
+                    }
+                } catch {
+                    if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') {
+                        $liveEvidence.Add('  No matching Sysmon events in the available log. Event coverage depends on its configuration.')
+                    } else { $liveEvidence.Add('  Sysmon events could not be queried for this process.') }
+                }
+            }
+        }
+        if ($RecordLiveBaseline -and ($games.Count -ne 1 -or -not $LiveBaseline)) {
+            $liveEvidence.Add('Recording a clean-launch baseline requires one identified Minecraft process and an explicit output path.')
+        }
+    } catch { $liveEvidence.Add('Live process information could not be read.') }
+    $liveEvidence.Add('Loaded DLLs, agents, and process events are review evidence. Legitimate software can produce them.')
+
     Add-Type -AssemblyName System.IO.Compression
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
         Add-Type -ReferencedAssemblies ([IO.Compression.ZipArchive].Assembly.Location) -TypeDefinition @'
@@ -1241,6 +1368,10 @@ namespace RainsAltChecker {
             'Script references can indicate automation. They do not show whether it ran during a test.'
         } else { "No matching macro patterns in $($macroFiles.Count) scripts checked." }
         if ($macroProcesses.Count) { "Automation programs running (context only): $($macroProcesses -join ', ')" }
+        ''
+        'Live process evidence'
+        '---------------------'
+        $liveEvidence.ToArray()
         ''
         if ($KeepReviewZip -and -not $DetailedReport) { $sourceReviews | Where-Object { $_ -like 'Decompiled source archive:*' } }
         if ($DetailedReport) {

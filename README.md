@@ -46,6 +46,14 @@ Verified Fabric API dependencies are excluded from packet heuristics. The checke
 
 The scan inspects `.ahk`, `.ahk2`, and exported `.lua` scripts in Downloads, Desktop, the Documents AutoHotkey folder, and discovered Minecraft roots, macro folders, and config folders. It reports source line numbers for combinations such as repeated input, keybinds issuing multiple synthetic actions, and Logitech-style event handlers with timing or loops. Running automation programs are listed separately as context. The script checks cannot show whether a macro ran during a test and do not cover all compiled, proprietary, or hardware-stored profiles.
 
+### Live process evidence
+
+Keep Minecraft open before starting Cheat Finder. It checks recognized Java client processes for loaded DLL paths and explicit JVM startup agents. It reports agent paths without arguments or account tokens. The default report samples DLLs outside Windows and the Java runtime, with signature status where available. `-DetailedReport` lists all readable DLL paths.
+
+If Sysmon was already active and configured, the checker reads retained module-load, remote-thread, and process-access events tied to that process and its start time. Remote-thread records appear in the main report. Module loads and process-access records appear in the detailed report. The checker does not install or change Sysmon settings. A closed game, blocked access, or missing events limits what the scan can observe.
+
+To compare DLL locations against a trusted clean launch, run `AccountReport.ps1 -CheatScan -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline` with one verified clean Minecraft instance open, then run again with the same `-LiveBaseline` value and omit `-RecordLiveBaseline`. This compares paths. It does not verify that files at existing paths have unchanged contents.
+
 Cheat Finder looks for Prestige Client and Doomsday filenames in Downloads, Desktop, and discovered game folders. These are review hints. A recognizable filename does not establish the file's contents, and a renamed binary needs a trusted reference hash for exact identification. [Prestige publishership information](https://www.prestigeclient.vip/safety) · [Doomsday project](https://doomsdayclient.com/)
 
 For archives without a catalog match, Cheat Finder flags recognizable module class names across two or more families: combat, inventory, movement, and rendering. This is static triage. It does not determine what the bytecode does. Chest looting, automated armor/offhand swaps, and dropping unwanted items are useful behaviors to investigate alongside combat automation. Inventory sorting and slot changes alone are insufficient evidence because ordinary inventory mods use them too. [LiquidBounce inventory modules](https://liquidbounce.net/docs/modules/shared-settings/inventory-constraints) · [Inventory++ metadata](https://modrinth.com/mod/inventory)
