@@ -518,9 +518,50 @@ namespace RainsAltChecker {
             return args.ToArray();
         }
     }
+
+    public static class ActiveLog {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Owner {
+            public int Pid;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Start;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string App;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string Service;
+            public uint Type, Status, Session;
+            [MarshalAs(UnmanagedType.Bool)] public bool Restartable;
+        }
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmStartSession(out uint session, int flags, StringBuilder key);
+        [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+        private static extern int RmRegisterResources(uint session, uint files, string[] paths, uint apps, IntPtr appList, uint services, IntPtr serviceList);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] Owner[] owners, ref uint reason);
+        [DllImport("rstrtmgr.dll")]
+        private static extern int RmEndSession(uint session);
+
+        public static bool HeldByProcess(string path, int pid, long started) {
+            uint session;
+            if (RmStartSession(out session, 0, new StringBuilder(33)) != 0) return false;
+            try {
+                if (RmRegisterResources(session, 1, new[] { path }, 0, IntPtr.Zero, 0, IntPtr.Zero) != 0) return false;
+                uint needed, count = 0, reason = 0;
+                if (RmGetList(session, out needed, ref count, null, ref reason) != 234 || needed > 64) return false;
+                count = needed;
+                var owners = new Owner[count];
+                if (RmGetList(session, out needed, ref count, owners, ref reason) != 0) return false;
+                for (int i = 0; i < count; i++) {
+                    var owner = owners[i];
+                    long actual = ((long)owner.Start.dwHighDateTime << 32) | (uint)owner.Start.dwLowDateTime;
+                    if (owner.Pid == pid && Math.Abs(actual - started) <= TimeSpan.TicksPerSecond * 2) return true;
+                }
+                return false;
+            } finally { RmEndSession(session); }
+        }
+    }
 }
 '@
     }
+    $clientEntryPattern = '^(?:net\.minecraft\.client\.main\.Main|net\.minecraft\.client\.Minecraft|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient|com\.moonsworth\.lunar\.genesis\.Genesis|org\.(?:prismlauncher|multimc|polymc)\.EntryPoint)$'
+    $javaOptionEndPattern = $clientEntryPattern + '|^(?:net\.minecraft\.launchwrapper\.Launch|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$'
     function Get-LocalJavaPath([string]$Path) {
         if ($Path -notmatch '^[A-Za-z]:\\[^\x00-\x1f:|<>"?*]+$') { return }
         try {
@@ -547,15 +588,23 @@ namespace RainsAltChecker {
                     $tokens = [RainsAltChecker.JavaArguments]::FromArgumentFile($reader.ReadToEnd())
                     $result.AddRange($tokens)
                     $argFiles.Add($path)
-                    if ($tokens -cmatch '^(?:--disable-@files|net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { $expand = $false }
+                    if ($tokens -ccontains '--disable-@files' -or $tokens -cmatch $javaOptionEndPattern) { $expand = $false }
                 } catch { $unavailable++ }
                 finally { if ($reader) { $reader.Dispose() } }
             } else {
                 $result.Add($arg)
-                if ($arg -cmatch '^(?:--disable-@files|net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { $expand = $false }
+                if ($arg -ceq '--disable-@files' -or $arg -cmatch $javaOptionEndPattern) { $expand = $false }
             }
         }
         [pscustomobject]@{ Args = $result.ToArray(); Files = $argFiles.ToArray(); Unavailable = $unavailable }
+    }
+    function Get-LaunchGameDirectory([string[]]$Arguments) {
+        for ($j = 0; $j -lt $Arguments.Count; $j++) {
+            if ($Arguments[$j] -ceq '--gameDir' -and $j + 1 -lt $Arguments.Count) {
+                return (Get-LocalJavaPath $Arguments[$j + 1].Replace('/','\'))
+            }
+            if ($Arguments[$j] -cmatch '^--gameDir=(.+)$') { return (Get-LocalJavaPath $Matches[1].Replace('/','\')) }
+        }
     }
     $javaArchivePaths = @{}
     $liveInstances = @{}
@@ -619,15 +668,32 @@ namespace RainsAltChecker {
     $moduleChecks = @{}
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
-        $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'")
+        try {
+            $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
+        } catch {
+            $liveEvidence.Add('Java launch arguments unavailable. Checking game windows and open logs.')
+            $javaProcesses = @(foreach ($java in (Get-Process -Name java,javaw -ErrorAction SilentlyContinue)) {
+                $started = try { $java.StartTime } catch {}
+                $javaPath = try { $java.Path } catch {}
+                [pscustomobject]@{ ProcessId=$java.Id; CreationDate=$started; ExecutablePath=$javaPath; CommandLine=$null }
+            })
+        }
         $games = @(foreach ($candidate in $javaProcesses) {
             $launch = Read-JavaLaunchArguments $candidate.CommandLine
             $launchTarget = [Array]::IndexOf($launch.Args,'--launchTarget')
-            $clientEntry = @($launch.Args -cmatch '^(?:net\.minecraft\.client\.main\.Main|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient)$').Count
-            if ($clientEntry -or ($launchTarget -ge 0 -and $launch.Args[$launchTarget + 1] -in 'forgeclient','neoforgeclient','fmlclient') -or
-                ($launch.Args -match '^--launchTarget=(?:forgeclient|neoforgeclient|fmlclient)$')) {
-                $candidate | Add-Member -NotePropertyName RainsLaunch -NotePropertyValue $launch -PassThru
+            $entry = $launch.Args -cmatch $clientEntryPattern | Select-Object -First 1
+            $vanillaDirectory = Get-LaunchGameDirectory $launch.Args
+            $reason = if ($entry) { $entry } elseif (($launchTarget -ge 0 -and $launch.Args[$launchTarget + 1] -in 'forgeclient','neoforgeclient','fmlclient') -or
+                ($launch.Args -cmatch '^--launchTarget=(?:forgeclient|neoforgeclient|fmlclient)$')) { 'Forge launch target' }
+            elseif ($vanillaDirectory -and ($launch.Args -cmatch '^--username(?:=|$)') -and ($launch.Args -cmatch '^--version(?:=|$)') -and ($launch.Args -cmatch '^--(?:assetIndex|assetsDir)(?:=|$)')) { 'Minecraft client launch arguments' }
+            else {
+                try {
+                    $window = (Get-Process -Id $candidate.ProcessId -ErrorAction Stop).MainWindowTitle
+                    if ($window -match '^(?:Minecraft(?: Java Edition)?\s+\d+\.\d+|Lunar Client\s*(?:\(|\d))') { 'Minecraft game window' }
+                } catch {}
             }
+            if (-not $reason) { continue }
+            $candidate | Add-Member -NotePropertyMembers @{ RainsLaunch=$launch; GameDirectory=$vanillaDirectory; GameSignal=$reason } -PassThru
         })
         if (-not $games.Count) {
             if ($javaProcesses.Count) { $liveEvidence.Add('Java processes were running, but no Minecraft client could be identified from accessible launch information.') }
@@ -658,14 +724,54 @@ namespace RainsAltChecker {
             $observedAt = Get-Date
             $processStart = if ($game.CreationDate) { [datetime]$game.CreationDate }
             $launch = $game.RainsLaunch
-            $instancePosition = [Array]::IndexOf($launch.Args,'--gameDir')
-            $instance = if ($instancePosition -ge 0 -and $instancePosition + 1 -lt $launch.Args.Count) {
-                Get-LocalJavaPath $launch.Args[$instancePosition + 1].Replace('/','\')
+            $instance = $game.GameDirectory
+            $instanceSource = if ($instance) { 'game directory argument' }
+            if ($game.GameSignal -ceq 'com.moonsworth.lunar.genesis.Genesis') {
+                foreach ($arg in $launch.Args) {
+                    if ($arg -cmatch '^-Dichor\.logsFile=(.+)$') {
+                        $bootLog = Get-LocalJavaPath $Matches[1].Replace('/','\')
+                        if ($bootLog) {
+                            $parent = Split-Path -Parent $bootLog
+                            if ((Split-Path -Leaf $parent) -eq 'logs') {
+                                $instance = Split-Path -Parent $parent
+                                $instanceSource = 'Lunar profile log argument'
+                                break
+                            }
+                        }
+                    }
+                }
+                if ($instanceSource -ne 'Lunar profile log argument') {
+                    foreach ($arg in $launch.Args) {
+                        if ($arg -cmatch '^-Dichor\.fabric\.localModPath=(.+)$') {
+                            $modDirectory = Get-LocalJavaPath $Matches[1].Replace('/','\')
+                            if ($modDirectory -and (Split-Path -Leaf $modDirectory) -eq 'mods') {
+                                $instance = Split-Path -Parent $modDirectory
+                                $instanceSource = 'Lunar profile mods argument'
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            if (-not $instance -and $processStart) {
+                $candidateLogs = foreach ($directory in $logDirectories) {
+                    Get-Item -LiteralPath (Join-Path $directory 'latest.log') -ErrorAction SilentlyContinue |
+                        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.LastWriteTime -ge $processStart.AddSeconds(-2) }
+                }
+                $openLogs = @(foreach ($log in ($candidateLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 12)) {
+                    if ([RainsAltChecker.ActiveLog]::HeldByProcess($log.FullName, $gamePid, $processStart.ToFileTimeUtc())) { $log }
+                })
+                if ($openLogs.Count -eq 1) {
+                    $instance = $openLogs[0].Directory.Parent.FullName
+                    $instanceSource = 'latest.log held open by this process'
+                }
             }
             $liveInstances[$gamePid] = [pscustomobject]@{ Root=$instance; Start=$processStart; Observed=$observedAt; Invalid=$false }
             $startText = if ($processStart) { Format-LocalTimestamp $processStart } else { 'unavailable' }
             $liveEvidence.Add("Minecraft Java process | PID $gamePid | Started: $startText | Observed: $(Format-LocalTimestamp $observedAt)")
-            if ($instance) { $liveEvidence.Add("  Instance: $instance") }
+            $liveEvidence.Add("  Identified from: $($game.GameSignal)")
+            if ($instance) { $liveEvidence.Add("  Instance: $instance | $instanceSource") }
+            else { $liveEvidence.Add('  Instance directory could not be verified.') }
             foreach ($argFile in $launch.Files) { $liveEvidence.Add("  Java argument file read: $argFile") }
             if ($launch.Unavailable) { $liveEvidence.Add("  Java argument files unavailable or outside limits: $($launch.Unavailable)") }
             if ($instance -and (Test-Path -LiteralPath $instance -PathType Container -ErrorAction SilentlyContinue)) {
@@ -676,7 +782,7 @@ namespace RainsAltChecker {
             $agentCount = 0
             for ($i = 0; $i -lt $launch.Args.Count; $i++) {
                 $argument = $launch.Args[$i]
-                if ($argument -match '^(?:net\.minecraft\.client\.main\.Main|.*\.KnotClient|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$') { break }
+                if ($argument -cmatch $javaOptionEndPattern) { break }
                 if ($argument -match '^-(?<type>javaagent|agentpath|agentlib):(?<value>[^=]+)') {
                     $type = $Matches.type
                     $value = $Matches.value
@@ -2555,7 +2661,7 @@ namespace RainsAltChecker {
                     "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
                 }
             }
-            if ($Mod -and $Mod.Root) {
+            if ($Mod -and $Mod.Root -and $Path -notlike '*.disabled') {
                 foreach ($id in $Mod.Ids) {
                     $key = "$($Mod.Root)|$id"
                     $record = $latestLogRecords[$key]
@@ -2574,6 +2680,7 @@ namespace RainsAltChecker {
         )
         if ($active) { return ($active -join ' / ') }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No live Minecraft process identified at scan time.' }
+        if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
         'No matching evidence for a live Minecraft instance.'
     }
     function Get-FileTimes([string]$Path) {

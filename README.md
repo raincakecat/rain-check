@@ -52,7 +52,9 @@ The CMD full scan finds `.ahk` and `.ahk2` scripts on the same drive walk it use
 
 ### Live process evidence
 
-With Minecraft open, the checker reads loaded DLL paths and startup agent paths from recognized Java clients. It checks the DLLs on disk by signature and SHA-256, including DLLs in Windows and Java folders. The report gives full paths for missing or invalid signatures, unreadable files, baseline mismatches, and exact standalone catalog matches. Unsigned DLLs go to review.
+With Minecraft open, the checker recognizes Java clients from the entry point, client arguments, or game window. It uses Lunar's profile paths when the game directory and profile directory differ. When a wrapper such as Prism leaves the instance directory out of the launch arguments, the checker can match a discovered `latest.log` that Windows reports as held open by that process. If it can't verify the directory, it reports the process without assigning it an instance's mod list.
+
+The checker reads loaded DLL paths and startup agent paths from identified Java clients. It checks the DLLs on disk by signature and SHA-256, including DLLs in Windows and Java folders. The report gives full paths for missing or invalid signatures, unreadable files, baseline mismatches, and exact standalone catalog matches. Unsigned DLLs go to review.
 
 The checker reads supported [Java argument files](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#java-command-line-argument-files) named by absolute local paths. It scans local JARs named in classpath, module path, launcher, and agent options. The report shows relevant paths and coverage and omits raw command lines, argument-file contents, agent options, and account tokens. Relative paths and loose class directories have limited coverage. A launcher reference can include a library that Java never initializes.
 
