@@ -532,6 +532,7 @@ $shippedSignatures = @{
     '1c367093f29078e62286f10fe9514479bdcc1594b95d35458c4d9a14faffcb3c' = @{ Name = 'Prestige Injector'; Kind = 'Jar'; Bytes = 11567 }
     '4cfe6e550f42de91e389eb36bb8f78aba4351f4b6570343fb292f466880539af' = @{ Name = 'Prestige psloader'; Kind = 'Standalone'; Bytes = 13312 }
     'B7FACE8F799B9B8C97A5A3367447FA8ECC9D6E36FDFB917826846D44BBC78B31' = @{ Name = 'Doomsday vendor loader (2026-12-06)'; Kind = 'Jar'; Bytes = 3061232; Source = 'Doomsday official download' }
+    '1FB93E0E7B2041079D060F4B149069C0DE261573D372C38A3624E3235D561153' = @{ Name = 'Flow 1.1 (archived build)'; Kind = 'Jar'; Bytes = 52237082; Source = 'Wonderland Library archive' }
     '747978D22B343DC999D3ECECD6D0183C8B52CBF27D8CC6BCCA772DA58AF0CC48' = @{ Name = 'Dqrkis official download (2026-12-06)'; Kind = 'Jar'; Bytes = 1563190; Source = 'Dqrkis official site' }
     '928a3ca933b66b967e1cbd051f6f240817338656619208dc3c94d885591604f8' = @{ Name = 'Aoba 26.3 (2026-11-28)'; Kind = 'Jar'; Bytes = 16448760; Source = 'Cocolots GitHub releases' }
     '29c69e9f75542c49b7c35d4a4323ffea9687cb161dc1093a9ba2c8f1239b5c2b' = @{ Name = 'Aoba 26.3 (2026-10-31)'; Kind = 'Jar'; Bytes = 16442689; Source = 'Cocolots GitHub releases' }
@@ -2398,6 +2399,12 @@ namespace RainsAltChecker {
     $compiledClassCounts = [Collections.Generic.HashSet[int]]::new([int[]]@($compiledReferences.Values.Classes))
     $maxFingerprintClasses = ($compiledClassCounts | Measure-Object -Maximum).Maximum
     $selectedClassReferences = @(
+        @{
+            Paths = [string[]]@('dev/rawrl/flow/Flow.class', 'dev/rawrl/flow/module/combat/KillAura.class', 'dev/rawrl/flow/module/combat/AutoClicker.class')
+            Matches = @{
+                'CED73772C5EE9F9CCE0B3BDBE140072171F62720F5318E43006630A72A6C9123' = 'Flow 1.1 (archived build)'
+            }
+        }
         @{
             Paths = [string[]]@('cally72jhb/addon/VectorAddon.class', 'cally72jhb/addon/modules/combat/PacketHoleFill.class', 'cally72jhb/addon/modules/combat/SurroundPlus.class')
             Matches = @{
