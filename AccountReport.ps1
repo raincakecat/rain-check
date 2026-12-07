@@ -21,6 +21,7 @@ param(
     [switch]$NoPrefetchPrompt,
     [switch]$ShowAllSkippedArchives,
     [switch]$ShowCoverageDetails,
+    [switch]$ShowGenericReviewDetails,
     [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory
@@ -1223,7 +1224,7 @@ namespace RainsAltChecker {
                     if (-not $module.Hash) { $notes += 'File hash unavailable' }
                     elseif ($expected -and $module.Hash -ne $expected) { $notes += 'Review: SHA-256 differs from clean baseline' }
                     elseif ($expected) { $notes += 'SHA-256 matches clean baseline' }
-                    if ($DetailedReport -or $module.Signature -ne 'Valid' -or $notes -match 'Review|Exact catalog|unavailable') {
+                    if ($ShowCoverageDetails -or $module.Signature -ne 'Valid' -or $notes -match 'Review|Exact catalog|unavailable') {
                         $liveEvidence.Add("    $($module.Path) | $($notes -join ' | ')")
                     }
                 }
@@ -1241,9 +1242,9 @@ namespace RainsAltChecker {
                         foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
                         if ($event.Id -eq 8) {
                             $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Remote thread | Source: $($data['SourceImage']) | Start module: $($data['StartModule'])")
-                        } elseif ($event.Id -eq 10 -and $DetailedReport) {
+                        } elseif ($event.Id -eq 10 -and $ShowCoverageDetails) {
                             $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Process access (context) | Source: $($data['SourceImage'])")
-                        } elseif ($event.Id -eq 7 -and $DetailedReport) {
+                        } elseif ($event.Id -eq 7 -and $ShowCoverageDetails) {
                             $liveEvidence.Add("    $(Format-LocalTimestamp $event.TimeCreated) | Module loaded | $($data['ImageLoaded']) | Signature: $($data['SignatureStatus'])")
                         }
                     }
@@ -4110,6 +4111,7 @@ namespace RainsAltChecker {
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
     $genericReasonPattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
+    $genericEvidencePattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
     $jvmArchiveLoads = @{}
     $jvmLiveLoads = @{}
     $jvmLogStatus = $null
@@ -4890,6 +4892,14 @@ try {
                 "  History: $(Format-History $record)"
             }
             $reasons = @($suspects[$file] | Sort-Object)
+            $allEvidence = @($evidenceByFile[$file] | Sort-Object)
+            $visibleEvidence = $allEvidence
+            if (-not $ShowGenericReviewDetails) {
+                $strongReasons = @($reasons -notmatch $genericReasonPattern)
+                if ($strongReasons.Count) { $reasons = $strongReasons }
+                $visibleEvidence = @($allEvidence -notmatch $genericEvidencePattern)
+                if (-not $visibleEvidence.Count) { $visibleEvidence = @($allEvidence | Select-Object -First 1) }
+            }
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
             foreach ($reason in $reasons) {
@@ -4902,12 +4912,14 @@ try {
                     if ($evidenceByFile[$file] -like 'Automatic totem equip*') { '      Mod metadata also declares automatic equipping.' }
                 }
             }
-            foreach ($evidence in ($evidenceByFile[$file] | Where-Object { $_ -match ' \| Bundled ' } | Sort-Object)) {
-                "  Bundled source: $($evidence -replace '^.+? \| Bundled ', '')"
+            if (-not $DetailedReport) {
+                foreach ($evidence in ($visibleEvidence | Where-Object { $_ -match ' \| Bundled ' })) {
+                    "  Bundled source: $($evidence -replace '^.+? \| Bundled ', '')"
+                }
             }
             if ($DetailedReport) {
                 '  Evidence:'
-                foreach ($evidence in ($evidenceByFile[$file] | Sort-Object)) { "    - $evidence" }
+                foreach ($evidence in $visibleEvidence) { "    - $evidence" }
                 $bundleIssues = $bundleIssuesByFile[$file]
                 if ($bundleIssues) {
                     foreach ($issue in ($bundleIssues | Select-Object -First 5)) { "    - $issue" }
@@ -4920,7 +4932,31 @@ try {
             }
             ''
         }
-        if ($reviewGroups.Count) {
+        if ($reviewGroups.Count -and -not $ShowGenericReviewDetails) {
+            "Generic review signals ($($reviewGroups.Count) groups, $($reviewPaths.Count) paths)"
+            '----------------------'
+            'These signals can occur in ordinary mods. Counts are by file path.'
+            $signalCounts = @{}
+            foreach ($path in $reviewPaths) {
+                foreach ($signal in $suspects[$path]) {
+                    $name = $signal -replace '^Module names \(.+\)$','Module names'
+                    if ($name -eq 'Declared Mixin hook with gameplay code') { $name = 'Declared Mixin hooks' }
+                    $signalCounts[$name] = 1 + [int]$signalCounts[$name]
+                }
+            }
+            foreach ($signal in ($signalCounts.GetEnumerator() | Sort-Object -Property @{ Expression='Value'; Descending=$true },Key)) {
+                "  $($signal.Value) | $($signal.Key)"
+            }
+            $fileLeads = @($reviewPaths | Where-Object { 'Possible client filename' -in $suspects[$_] } |
+                Sort-Object -Property @{Expression={ if ($runningTools.ContainsKey($_)) { 0 } else { 1 } }}, @{Expression={ [IO.Path]::GetFileName($_) }}, @{Expression={ $_ }})
+            foreach ($path in ($fileLeads | Select-Object -First 6)) {
+                $running = if ($runningTools.ContainsKey($path)) { ' | Running at scan time' } else { '' }
+                "  Filename lead: $path$running"
+            }
+            if ($fileLeads.Count -gt 6) { "  $($fileLeads.Count - 6) more filename leads." }
+            'Use -ShowGenericReviewDetails in PowerShell to include per-file evidence for these signals.'
+            ''
+        } elseif ($reviewGroups.Count) {
             "Generic review signals ($($reviewGroups.Count) groups, $($reviewPaths.Count) paths)"
             '----------------------'
             'These signals can occur in ordinary mods. They indicate code or file patterns to review.'

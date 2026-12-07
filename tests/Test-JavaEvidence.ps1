@@ -161,8 +161,7 @@ function Get-Process {
 $reportPath = Join-Path $downloads "Raincake's Checker.log"
 $report = Get-Content -LiteralPath $reportPath -Raw
 foreach ($expected in @(
-    'entity from a hit result flows into an attack', 'Declared Mixin hook with gameplay code',
-    '@Inject target send(Ljava/lang/Object;)V, send at HEAD in Lnet/minecraft/network/ClientConnection;',
+    'entity from a hit result flows into an attack', '1 | Declared Mixin hooks',
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
@@ -170,7 +169,23 @@ foreach ($expected in @(
 )) {
     if (-not $report.Contains($expected)) { throw "Missing regression evidence: $expected. Report: $reportPath" }
 }
-if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
+if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
-'PASS: exact argument trace, legacy aliases, declared Mixin targets, ordinary Mixin control, and class-log attribution for duplicate IDs'
+
+$expandedDownloads = Join-Path $workspace 'Expanded Downloads'
+& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ShowGenericReviewDetails | Out-Null
+$expandedPath = Join-Path $expandedDownloads "Raincake's Checker.log"
+$expanded = Get-Content -LiteralPath $expandedPath -Raw
+foreach ($expected in @(
+    '@Inject target send(Ljava/lang/Object;)V, send at HEAD in Lnet/minecraft/network/ClientConnection;',
+    'send-hook.jar',
+    'entity from a hit result flows into an attack',
+    "JVM loaded class TracedAttack from this archive | PID $fixturePid"
+)) {
+    if (-not $expanded.Contains($expected)) { throw "Expanded report lost evidence: $expected. Report: $expandedPath" }
+}
+if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
+    throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
+}
+'PASS: argument tracing, legacy aliases, duplicate-ID attribution, compact public report, and opt-in Mixin evidence'
