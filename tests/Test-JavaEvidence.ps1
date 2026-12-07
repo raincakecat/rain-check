@@ -126,7 +126,8 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
 }
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
 $different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
-[void](New-FixtureArchive 'legacy.jar' 'LegacyAttack' '')
+$legacy = New-FixtureArchive 'legacy.jar' 'LegacyAttack' ''
+Copy-Item -LiteralPath $legacy -Destination (Join-Path (Split-Path -Parent $legacy) 'legacy-copy.jar')
 [void](New-FixtureArchive 'disabled-mod.jar.disabled' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'loader-listed.jar' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'unusual-mod.tmp' 'ReadOnlyHook' '')
@@ -148,6 +149,7 @@ $differentUri = ([uri]$different).AbsoluteUri
     "[$($when.ToString('yyyy-MM-dd HH:mm:ss'))] [main/INFO]: Loading 2 mods:"
     ' - wurst 1.0'
     ' - meteor-client 1.0'
+    "[$($when.ToString('HH:mm:ss'))] [Render thread/INFO]: Setting user: SharedLogIGN"
 ) | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
 
 function Get-CimInstance {
@@ -173,19 +175,27 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 2 lines across 1 logs and linked 2 flagged archives', 'declared game version 1.21.11 | declared mapping namespace named'
+    'Read 2 lines across 1 logs and linked 2 flagged archives', 'declared game version 1.21.11 | declared mapping namespace named',
+    'Account logs reused | 1',
+    'latest.log:4', 'Setting user: SharedLogIGN'
 )) {
     if (-not $report.Contains($expected)) { throw "Missing regression evidence: $expected. Report: $reportPath" }
+}
+if ($report -notmatch '(?m)^Archive bytecode analyses reused \| [1-9]\d*\r?$') {
+    throw "The scanner did not reuse the analysis of identical archives. Report: $reportPath"
 }
 if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
 $currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt)').Value
+$linkedSection,$folderSection = $currentSection -split '(?m)^In the running instance mod folder \(load unverified\)\r?\n',2
 if ($currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
     $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
     $currentSection -notmatch 'Only enabled match on disk' -or
-    $currentSection -match 'disabled-mod|duplicate-id|legacy\.jar' -or
+    $currentSection -match 'disabled-mod' -or $linkedSection -match 'duplicate-id|legacy(?:-copy)?\.jar' -or
+    $folderSection -notmatch 'duplicate-id\.jar' -or
+    [regex]::Matches([string]$folderSection,'legacy(?:-copy)?\.jar').Count -ne 2 -or
     [regex]::Matches($currentSection, 'Mod ID wurst seen \| File unresolved').Count -ne 1 -or
     $currentSection -notmatch 'renamed-first\.jar \| entity from a hit result flows into an attack') {
     throw "Incorrect current instance summary.$([Environment]::NewLine)$currentSection"
@@ -211,7 +221,7 @@ foreach ($expected in @(
 if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }
-'PASS: argument tracing, legacy aliases, duplicate-ID attribution, compact public report, and opt-in Mixin evidence'
+'PASS: argument tracing, legacy aliases, duplicate-ID attribution, compact report, Mixin evidence, and archive and log reuse'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

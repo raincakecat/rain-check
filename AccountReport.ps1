@@ -30,6 +30,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $elapsed = [Diagnostics.Stopwatch]::StartNew()
+$scanPhases = [ordered]@{}
+function Start-ScanPhase([string]$Name) {
+    if ($scanPhases.Count) { $scanPhases[$scanPhases.Count - 1].Stop() }
+    if ($Name) { $scanPhases[$Name] = [Diagnostics.Stopwatch]::StartNew() }
+}
+Start-ScanPhase 'Find Minecraft installations'
+$sharedAccountLogs = @{}
+$sharedAccountLogLines = 0
+$reusedAccountLogs = 0
 $interactive = -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
@@ -283,6 +292,16 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
             $ConsoleDetails += "Recheck    $stillRunning/$($LiveInstances.Count) original Minecraft processes still verified"
         }
     }
+    Start-ScanPhase
+    $Report += @(
+        ''
+        'Scan timings'
+        '------------'
+        foreach ($phase in $scanPhases.GetEnumerator()) { '{0} | {1:0.00}s' -f $phase.Key, $phase.Value.Elapsed.TotalSeconds }
+        if ($CheatScan) { "Archive bytecode analyses reused | $($combatCacheStats.Hits)" }
+        if ($Combined) { "Account logs reused | $reusedAccountLogs" }
+        'Elapsed before writing report | {0:0.00}s' -f $elapsed.Elapsed.TotalSeconds
+    )
     $encoding = [Text.UTF8Encoding]::new($false)
     $newline = [Environment]::NewLine
     $body = $encoding.GetBytes(($Report -join $newline) + $newline)
@@ -1034,6 +1053,7 @@ namespace RainsAltChecker {
     }
     $moduleChecks = @{}
     $liveAgentOptions = 0
+    Start-ScanPhase 'Live Minecraft and scan setup'
     Show-ScanStatus 64 'Looking for running Minecraft' -Stage
     try {
         try {
@@ -1488,6 +1508,12 @@ namespace RainsAltChecker {
             public List<int> TickCallbacks;
             public List<string> QueueFields;
             public List<string> Hooks, MixinTargets;
+
+            internal MethodActions InArchive(string archive) {
+                var copy = (MethodActions)MemberwiseClone();
+                copy.Archive = archive;
+                return copy;
+            }
         }
 
         public sealed class CombatGraph {
@@ -1504,13 +1530,19 @@ namespace RainsAltChecker {
                 return true;
             }
 
+            internal bool TryReserve(int count, long bytes) {
+                if (classes + count > 8000 || classBytes + bytes > 64 * 1024 * 1024) return false;
+                classes += count;
+                classBytes += bytes;
+                return true;
+            }
+
             internal void Merge(Dictionary<string, MethodActions> parsedMethods, HashSet<string> targets, List<string> parsedOwners, string archive) {
                 foreach (string owner in parsedOwners) if (!owners.Add(owner)) duplicates.Add(owner);
                 callbacks.UnionWith(targets);
                 foreach (var method in parsedMethods.Values) {
                     if (methods.Count >= 40000) { limited = true; break; }
-                    method.Archive = archive;
-                    methods[method.Key] = method;
+                    methods[method.Key] = method.InArchive(archive);
                 }
             }
 
@@ -2210,12 +2242,30 @@ namespace RainsAltChecker {
             }
         }
 
-        public static string[] FindCombatCode(ZipArchive archive) { return FindCombatCode(archive, null, null); }
+        public sealed class CombatAnalysis {
+            internal Dictionary<string, MethodActions> Methods;
+            internal HashSet<string> TickTargets;
+            internal List<string> Owners;
+            internal int Classes;
+            internal long ClassBytes;
 
-        public static string[] CollectBehaviorFingerprints(ZipArchive archive) { return InspectCombatCode(archive, null, null, true); }
-        public static string[] FindCombatCode(ZipArchive archive, CombatGraph graph, string archiveName) {
-            return InspectCombatCode(archive, graph, archiveName, false);
+            public string[] Hits { get; internal set; }
+            public int MethodCount { get { return Methods.Count; } }
+            public long DecodedBytes { get { return ClassBytes; } }
+
+            public void AddToGraph(ZipArchive archive, CombatGraph graph, string archiveName) {
+                if (graph.TryReserve(Classes, ClassBytes)) {
+                    graph.Merge(Methods, TickTargets, Owners, archiveName);
+                } else {
+                    // The remaining graph budget changes the parsed prefix and therefore method and owner resolution.
+                    InspectCombatCode(archive, graph, archiveName, false);
+                }
+            }
         }
+
+        public static CombatAnalysis AnalyzeCombatCode(ZipArchive archive) { return InspectCombatCode(archive, null, null, false); }
+
+        public static string[] CollectBehaviorFingerprints(ZipArchive archive) { return InspectCombatCode(archive, null, null, true).Hits; }
 
         private static readonly string[][] BehaviorReferenceRules = new string[][] {
             // Vector Addon 0.4.0: PacketHoleFill.onPreTick and SurroundPlus.onPreTick.
@@ -2230,11 +2280,11 @@ namespace RainsAltChecker {
             return rows;
         }
 
-        private static string[] InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints) {
+        private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints) {
             var hits = new List<string>();
             var methods = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             var tickTargets = new HashSet<string>(StringComparer.Ordinal);
-            var parsedOwners = graph != null ? new List<string>() : null;
+            var parsedOwners = new List<string>();
             bool methodLimit = false;
             long bytes = 0;
             int classes = 0;
@@ -2242,7 +2292,9 @@ namespace RainsAltChecker {
                 string path = entry.FullName;
                 if (!path.EndsWith(".class", StringComparison.Ordinal)) continue;
                 if (graph != null && !graph.Reserve(entry.Length)) break;
-                if (++classes > 8000 || (bytes += entry.Length) > 64 * 1024 * 1024) {
+                classes++;
+                bytes += entry.Length;
+                if (classes > 8000 || bytes > 64 * 1024 * 1024) {
                     hits.Add("LIMIT");
                     break;
                 }
@@ -2417,7 +2469,10 @@ namespace RainsAltChecker {
                     hits.Add("REBUILT|" + first.Path + "|" + reference[0] + " | " + first.Name + " + " + second.Name);
                 }
             }
-            return hits.ToArray();
+            return new CombatAnalysis {
+                Hits = hits.ToArray(), Methods = methods, TickTargets = tickTargets, Owners = parsedOwners,
+                Classes = classes, ClassBytes = bytes
+            };
         }
         public static bool[] FindClassPaths(ZipArchive archive, string[] selectors) {
             var found = new bool[selectors.Length];
@@ -3428,7 +3483,8 @@ namespace RainsAltChecker {
                     $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
                     continue
                 }
-                $nestedHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested))
+                $nestedAnalysis = Get-CombatAnalysis $nested $nestedHash
+                $nestedHits = $nestedAnalysis.Hits
                 $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)')
                 $inspectGraphMember = $Budget.Graph -and $DeclaredChain -and $isDeclared
                 $verifiedFabric = ($hasNestedCodeHits -or $inspectGraphMember) -and (Test-FabricReference $nested)
@@ -3436,7 +3492,7 @@ namespace RainsAltChecker {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $OuterPath > $location")
                 } else {
                     if ($inspectGraphMember -and -not $verifiedFabric) {
-                        [void][RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested,$Budget.Graph,$location)
+                        $nestedAnalysis.AddToGraph($nested,$Budget.Graph,$location)
                     }
                     foreach ($hit in $nestedHits) {
                         $kind, $class, $method = $hit.Split('|', 3)
@@ -3699,6 +3755,29 @@ namespace RainsAltChecker {
         }
     }
 
+    Start-ScanPhase 'Inspect mods and tools'
+    $combatCache = @{}
+    $combatCacheStats = @{ Bytes = [long]0; Methods = 0; Hits = 0 }
+    function Get-CombatAnalysis($Archive, [string]$Hash) {
+        if ($Hash -and $combatCache.ContainsKey($Hash)) {
+            $combatCacheStats.Hits++
+            return $combatCache[$Hash]
+        }
+        $analysis = [RainsAltChecker.ArchiveIndicators]::AnalyzeCombatCode($Archive)
+        if ($Hash -and $combatCache.Count -lt 64 -and
+            $combatCacheStats.Bytes + $analysis.DecodedBytes -le 64MB -and
+            $combatCacheStats.Methods + $analysis.MethodCount -le 40000) {
+            $combatCache[$Hash] = $analysis
+            $combatCacheStats.Bytes += $analysis.DecodedBytes
+            $combatCacheStats.Methods += $analysis.MethodCount
+        }
+        return $analysis
+    }
+
+    $archiveLengths = @{}
+    foreach ($candidate in $files.Values) {
+        if ($candidate.Inspect) { $archiveLengths[$candidate.File.Length]++ }
+    }
     Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
     $index = 0
     $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -3750,6 +3829,8 @@ namespace RainsAltChecker {
             $stream = $null
             $archive = $null
             $exactMatch = $null
+            $id = $null
+            $combatHash = $null
             try {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
                 if ($filenameLead -and ($file.Extension -notin '.exe','.dll' -or (Test-PortableExecutable $stream))) {
@@ -3838,7 +3919,15 @@ namespace RainsAltChecker {
                 }
                 $bytecodeHits = @()
                 if (-not $knownLibrary) {
-                    $bytecodeHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive))
+                    $combatHash = $id
+                    if (-not $combatHash -and $archiveLengths[$stream.Length] -gt 1) {
+                        $stream.Position = 0
+                        try { $combatHash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+                        catch [IO.IOException] { $combatHash = $null }
+                        finally { $stream.Position = 0 }
+                    }
+                    $combatAnalysis = Get-CombatAnalysis $archive $combatHash
+                    $bytecodeHits = $combatAnalysis.Hits
                     if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and
                         (Test-FabricReference $archive)) { $knownLibrary = $true }
                 }
@@ -3931,7 +4020,7 @@ namespace RainsAltChecker {
                 $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0; Graph = $null }
                 if ($declaredArchives.Count -and -not $knownLibrary) {
                     $budget.Graph = [RainsAltChecker.ArchiveIndicators+CombatGraph]::new()
-                    [void][RainsAltChecker.ArchiveIndicators]::FindCombatCode($archive,$budget.Graph,'Outer archive')
+                    $combatAnalysis.AddToGraph($archive,$budget.Graph,'Outer archive')
                 }
                 Inspect-NestedArchives $archive $path '' 1 $budget $declaredArchives
                 if ($budget.Graph) {
@@ -3981,7 +4070,9 @@ namespace RainsAltChecker {
                 }
                 if (($review.Count + $identifiers.Count + $codeReview.Count) -gt $archiveEvidenceStart) {
                     $stream.Position = 0
-                    $archiveFingerprints[$path] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+                    $archiveFingerprints[$path] = if ($combatHash) { $combatHash } elseif ($id) { $id } else {
+                        (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+                    }
                 }
             } catch {
                 $cause = $_.Exception.GetBaseException()
@@ -3995,6 +4086,9 @@ namespace RainsAltChecker {
             }
         }
     } finally { $sha256.Dispose() }
+    $combatCache.Clear()
+    $combatAnalysis = $null
+    Start-ScanPhase 'Archive follow-up and source review'
 
     function Open-VerifiedSourceArchive([string]$Path, [string]$ExpectedHash) {
         $original = $null
@@ -4162,6 +4256,7 @@ namespace RainsAltChecker {
         }
     }
 
+    Start-ScanPhase 'Read mod launch logs'
     Show-ScanStatus 94 'Matching files to Minecraft launch logs' -Stage
     $launchLogFolders = 0
     $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
@@ -4196,8 +4291,19 @@ namespace RainsAltChecker {
                 $isLatestLog = $log.Name -ieq 'latest.log'
                 $originLog = $log.Name -in 'latest.log','debug.log' -or $log.Name -match '^\d{4}-\d{2}-\d{2}.*\.log\.gz$'
                 $completeResourceListing = $false
+                $accountLines = if ($Combined -and $log.Name -ne 'debug.log' -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768) {
+                    ,([Collections.Generic.List[object]]::new())
+                }
                 while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                     $lineNumber++
+                    if ($null -ne $accountLines) {
+                        # Forge launch argument lines can contain credentials. Read those logs directly in the account phase.
+                        if ($line.Contains('/MODLAUNCHER]: Launching target ')) { $accountLines = $null }
+                        elseif ($line.Contains(']: Setting user: ')) {
+                            if ($line.Length -gt 512 -or $accountLines.Count -ge 64) { $accountLines = $null }
+                            else { $accountLines.Add(@{ Number = $lineNumber; Text = $line }) }
+                        }
+                    }
                     if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
                         $warning = [regex]::Match($line,'^(?:\[(?<time>\d{2}:\d{2}:\d{2})\] \[[^\]\r\n]{1,100}\]: )?WARNING: A (?<kind>Java|JVM TI) agent has been loaded dynamically \((?<path>[^|\x00-\x1f]{1,2048})\)\s*$')
                         if ($warning.Success) {
@@ -4315,6 +4421,14 @@ namespace RainsAltChecker {
                     $latestLogLimits[$root] = $log.FullName
                     $issues.Add("Latest launch log reached the 2,000-line inspection limit: $($log.FullName)")
                 }
+                if ($null -ne $accountLines -and $sharedAccountLogLines + $accountLines.Count -le 32768) {
+                    $snapshot = [IO.FileInfo]::new($log.FullName)
+                    if ($snapshot.Exists -and $snapshot.Length -eq $log.Length -and
+                        $snapshot.LastWriteTimeUtc -eq $log.LastWriteTimeUtc -and $snapshot.CreationTimeUtc -eq $log.CreationTimeUtc) {
+                        $sharedAccountLogs[$log.FullName] = @{ File = $log; Lines = $accountLines }
+                        $sharedAccountLogLines += $accountLines.Count
+                    }
+                }
             } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
             finally {
                 if ($reader) { $reader.Dispose() }
@@ -4323,6 +4437,7 @@ namespace RainsAltChecker {
             }
         }
     }
+    Start-ScanPhase 'Match live game and launch evidence'
     foreach ($rule in $catalog) {
         foreach ($record in ($loaderRecords.Values | Where-Object Id -ceq $rule.Id | Sort-Object SeenAt -Descending)) {
             $loaded.Add("$($rule.Name) | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
@@ -4725,6 +4840,7 @@ namespace RainsAltChecker {
         }
         if ($macro) { $description }
     })
+    Start-ScanPhase 'Windows history and findings'
     Show-ScanStatus 96 'Checking Windows history' -Stage
     $history = [Collections.Generic.List[object]]::new()
     $bamHistory = [Collections.Generic.List[object]]::new()
@@ -5418,9 +5534,13 @@ try {
     } catch {
         if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') {
             $sysmonStatus = 'Event log missing'
-            $issues.Add('Sysmon history unavailable because the event log is missing.')
+            $sysmonAccessStatus = 'Unavailable (Sysmon event channel missing)'
         } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sysmonStatus = 'No matching Windows events' }
-        else { $sysmonStatus = 'Could not be read'; $issues.Add('Sysmon history could not be read.') }
+        else {
+            $sysmonStatus = 'Could not be read'
+            $sysmonAccessStatus = 'Unavailable (could not read Sysmon event channel)'
+            $issues.Add('Sysmon history could not be read.')
+        }
     }
 
     function Get-RecordedProcessEnd($Start,$Exit,[string]$Path) {
@@ -5666,6 +5786,7 @@ try {
         'Suspicious mods in current instance'
         '-----------------------------------'
         $unresolvedIds = @{}
+        $folderOnly = [Collections.Generic.List[string]]::new()
         $currentMods = @(foreach ($block in $findingBlocks) {
             foreach ($path in $block.Paths) {
                 if ($path -like '*.disabled' -or (-not $inventoryByFile.ContainsKey($path) -and $path -notmatch '\.(?:jar|zip)$')) { continue }
@@ -5673,6 +5794,18 @@ try {
                 if ($links.Count) {
                     "$($block.Id) | $([IO.Path]::GetFileName($path)) | $($findingHeadlines[$block.Id])"
                     foreach ($link in $links) { "  $link" }
+                } else {
+                    $mod = $inventoryByFile[$path]
+                    if (-not $mod -or -not $mod.Root) { continue }
+                    $modsPath = [IO.Path]::Combine($mod.Root, 'mods').TrimEnd('\') + '\'
+                    if (-not $path.StartsWith($modsPath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                    $folderPids = @($liveInstances.Keys | Where-Object {
+                        $game = $liveInstances[$_]
+                        -not $game.Invalid -and $game.Root -and $game.Root.TrimEnd('\') -eq $mod.Root.TrimEnd('\')
+                    } | Sort-Object)
+                    if ($folderPids.Count) {
+                        $folderOnly.Add("$($block.Id) | $([IO.Path]::GetFileName($path)) | $($findingHeadlines[$block.Id]) | PID $($folderPids -join ', ')")
+                    }
                 }
             }
         })
@@ -5684,6 +5817,11 @@ try {
             'No live Minecraft Java process identified.'
         } else {
             'No flagged archive tied to the running game by the available loader or JVM records.'
+        }
+        if ($folderOnly.Count) {
+            ''
+            'In the running instance mod folder (load unverified)'
+            $folderOnly
         }
         ''
     )
@@ -5896,6 +6034,9 @@ try {
             else { 'NTFS USN Journal: No eligible local volumes' }
         }
 
+        if ($sysmonStatus -eq 'Event log missing') {
+            'Sysmon history unavailable. Windows has no Microsoft-Windows-Sysmon/Operational event channel.'
+        }
         "Sysmon process access and remote threads: $sysmonAccessStatus"
         'BAM shows the last retained timestamp per matching executable path.'
         foreach ($record in ($bamHistory | Sort-Object At -Descending | Select-Object -First 150)) {
@@ -6105,6 +6246,7 @@ try {
     $progressSection = 'Accounts'
 }
 $folderIndex = 0
+Start-ScanPhase 'Read account launch logs'
 Show-ScanStatus 65 'Reading game logs' -Stage
 foreach ($logs in $logDirectories) {
     $folderIndex++
@@ -6124,18 +6266,35 @@ foreach ($logs in $logDirectories) {
                 $stream = $null
                 $reader = $null
                 try {
-                    $file = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
-                    $stream = $file
-                    if ($log.Extension -eq '.gz') {
-                        $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress, $true)
+                    $cached = $sharedAccountLogs[$log.FullName]
+                    if ($null -ne $cached -and $cached.File.Length -eq $log.Length -and
+                        $cached.File.LastWriteTimeUtc -eq $log.LastWriteTimeUtc -and $cached.File.CreationTimeUtc -eq $log.CreationTimeUtc) {
+                        $reusedAccountLogs++
+                    } else {
+                        $cached = $null
+                        $file = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+                        $stream = $file
+                        if ($log.Extension -eq '.gz') {
+                            $stream = [IO.Compression.GZipStream]::new($file, [IO.Compression.CompressionMode]::Decompress, $true)
+                        }
+                        $reader = [IO.StreamReader]::new($stream)
                     }
-                    $reader = [IO.StreamReader]::new($stream)
+                    $cachedIndex = 0
                     $linesRead = 0
                     $forgeProfiles = @{}
                     $archiveDate = $null
                     if ($log.Name -match '^\d{4}-\d{2}-\d{2}') { $archiveDate = $Matches[0] }
-                    while ($linesRead -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
-                        $linesRead++
+                    while ($linesRead -lt 2000) {
+                        if ($null -ne $cached) {
+                            if ($cachedIndex -ge $cached.Lines.Count) { break }
+                            $recordedLine = $cached.Lines[$cachedIndex++]
+                            $line = $recordedLine.Text
+                            $linesRead = $recordedLine.Number
+                        } else {
+                            $line = $reader.ReadLine()
+                            if ($null -eq $line) { break }
+                            $linesRead++
+                        }
                         if ($line.Contains('/MODLAUNCHER]: Launching target ') -and $line -cmatch "^\[[^\]]+\] \[main/INFO\] \[cpw\.mods\.modlauncher\.LaunchServiceHandler/MODLAUNCHER\]: Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[") {
                             # Launch arguments may include credentials. Keep only the validated name and UUID.
                             $nameArg = [regex]::Match($line, '(?:\[|, )--username, ([A-Za-z0-9_]{1,16})(?:,|\])')
@@ -6207,6 +6366,8 @@ $conflicts = @{}
 $knownIds = @{}
 $candidateNames = @((@($minecraft.Keys) + @($identityRecords.Keys)) | Sort-Object -Unique)
 $nameIndex = 0
+$sharedAccountLogs.Clear()
+Start-ScanPhase 'Check account names and UUIDs'
 Show-ScanStatus 90 'Checking IGNs' -Stage
 foreach ($ign in $candidateNames) {
     $nameIndex++
