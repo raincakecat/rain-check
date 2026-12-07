@@ -337,32 +337,16 @@ function Resolve-ConfiguredDirectory([string]$Path) {
     }
 }
 
-if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
-    $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
-    try {
-        if (Test-Path -LiteralPath $prismConfig -PathType Leaf) {
-            $entry = Select-String -LiteralPath $prismConfig -Pattern '^InstanceDir=(.+)$' | Select-Object -First 1
-            if ($entry) {
-                $path = $entry.Matches[0].Groups[1].Value.Trim().Trim('"')
-                if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $prismRoot $path }
-                $configured = Resolve-ConfiguredDirectory $path
-                if ($configured) { $prismInstances = $configured }
-                else { $issues.Add('The configured Prism instance directory was not on an available local drive.') }
-            }
-        }
-    } catch { $issues.Add('Prism instance settings could not be read.') }
-
-    if (@($modrinthRoots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'app.db') -PathType Leaf }).Count) {
-        try {
-            if (-not ('RainsAltChecker.ModrinthSettings' -as [type])) {
-                Add-Type -TypeDefinition @'
+function Initialize-CheckerSqlite {
+    if (-not ('RainsAltChecker.SettingsDatabase' -as [type])) {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
 namespace RainsAltChecker {
-    public static class ModrinthSettings {
+    public static class SettingsDatabase {
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
@@ -384,20 +368,25 @@ namespace RainsAltChecker {
             return Read(file, "SELECT username, uuid FROM minecraft_users LIMIT 512", 2);
         }
 
+        public static string[] LogitechSettings(string file) {
+            // Inspect just the settings document and bound the amount decoded from the database.
+            return Read(file, "SELECT CASE WHEN length(CAST(FILE AS BLOB)) <= 16777216 THEN CAST(FILE AS TEXT) END FROM DATA LIMIT 1", 1);
+        }
+
         private static string[] Read(string file, string query, int columns) {
             IntPtr db = IntPtr.Zero;
             IntPtr stmt = IntPtr.Zero;
             try {
                 if (sqlite3_open_v2(Encoding.UTF8.GetBytes(file + "\0"), out db, 1, IntPtr.Zero) != 0 ||
                     sqlite3_prepare_v2(db, query, -1, out stmt, IntPtr.Zero) != 0)
-                    throw new InvalidOperationException("Unsupported Modrinth database.");
+                    throw new InvalidOperationException("Unsupported settings database.");
                 var values = new List<string>();
                 int result;
                 while ((result = sqlite3_step(stmt)) == 100) {
                     for (int i = 0; i < columns; i++)
                         values.Add(Marshal.PtrToStringUni(sqlite3_column_text16(stmt, i)));
                 }
-                if (result != 101) throw new InvalidOperationException("Could not read Modrinth metadata.");
+                if (result != 101) throw new InvalidOperationException("Could not read settings database.");
                 return values.ToArray();
             } finally {
                 if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
@@ -407,12 +396,32 @@ namespace RainsAltChecker {
     }
 }
 '@
+    }
+}
+
+if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+    $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
+    try {
+        if (Test-Path -LiteralPath $prismConfig -PathType Leaf) {
+            $entry = Select-String -LiteralPath $prismConfig -Pattern '^InstanceDir=(.+)$' | Select-Object -First 1
+            if ($entry) {
+                $path = $entry.Matches[0].Groups[1].Value.Trim().Trim('"')
+                if (-not [IO.Path]::IsPathRooted($path)) { $path = Join-Path $prismRoot $path }
+                $configured = Resolve-ConfiguredDirectory $path
+                if ($configured) { $prismInstances = $configured }
+                else { $issues.Add('The configured Prism instance directory was not on an available local drive.') }
             }
+        }
+    } catch { $issues.Add('Prism instance settings could not be read.') }
+
+    if (@($modrinthRoots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'app.db') -PathType Leaf }).Count) {
+        try {
+            Initialize-CheckerSqlite
             foreach ($root in $modrinthRoots) {
                 $database = Join-Path $root 'app.db'
                 if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { continue }
                 try {
-                    foreach ($customDir in [RainsAltChecker.ModrinthSettings]::Paths($database)) {
+                    foreach ($customDir in [RainsAltChecker.SettingsDatabase]::Paths($database)) {
                         if ($customDir) {
                             $configured = Resolve-ConfiguredDirectory $customDir
                             if ($configured) { $instanceRoots.Add((Join-Path $configured 'profiles')) }
@@ -422,7 +431,7 @@ namespace RainsAltChecker {
                 } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
                 if ($CheatScan -and -not $Combined) { continue }
                 try {
-                    $profiles = [RainsAltChecker.ModrinthSettings]::Profiles($database)
+                    $profiles = [RainsAltChecker.SettingsDatabase]::Profiles($database)
                     for ($index = 0; $index -lt $profiles.Length; $index += 2) {
                         $id = [guid]::Empty
                         if ($profiles[$index] -cmatch '^[A-Za-z0-9_]{1,16}$' -and [guid]::TryParse($profiles[$index + 1], [ref]$id) -and $id -ne [guid]::Empty) {
@@ -532,6 +541,11 @@ $shippedSignatures = @{
     '1c367093f29078e62286f10fe9514479bdcc1594b95d35458c4d9a14faffcb3c' = @{ Name = 'Prestige Injector'; Kind = 'Jar'; Bytes = 11567 }
     '4cfe6e550f42de91e389eb36bb8f78aba4351f4b6570343fb292f466880539af' = @{ Name = 'Prestige psloader'; Kind = 'Standalone'; Bytes = 13312 }
     'B7FACE8F799B9B8C97A5A3367447FA8ECC9D6E36FDFB917826846D44BBC78B31' = @{ Name = 'Doomsday vendor loader (2026-12-06)'; Kind = 'Jar'; Bytes = 3061232; Source = 'Doomsday official download' }
+    '5772C668E4519E8698DFFBBF733A833021FD7407C460950CD9AE6B64A202388F' = @{ Name = 'Inertia 3.1.3 for 1.12.2'; Kind = 'Jar'; Bytes = 5591617; Source = 'OpenEye SHA-256 and Wonderland Library archive' }
+    'BC371F5E9F6C2DA7C715D1F52B15593C838D2DB85CA62F732750E86DAF382244' = @{ Name = 'Inertia 3.1.3 for 1.14.4'; Kind = 'Jar'; Bytes = 3919111; Source = 'Wonderland Library archive' }
+    'F258F8D7251B5BE6039FB2E69CD953608785D6CCA02EBA04F10D98AEB8DC6F62' = @{ Name = 'Inertia 3.1.3 for 1.16.5'; Kind = 'Jar'; Bytes = 4273674; Source = 'Wonderland Library archive' }
+    'D2BF21C069565AB8506121BAE8897CB82C13B636B94E2DD28C14A126742B1071' = @{ Name = 'Konas (archived build)'; Kind = 'Jar'; Bytes = 6648637; Source = 'Wonderland Library archive' }
+    'B3ACCEDB909FB460DC3552DF28E4B3B1D2B4EB4C5F88E04C4C0D06A3CB35E5DD' = @{ Name = 'Rise 5.100r1 (archived build)'; Kind = 'Jar'; Bytes = 31779767; Source = 'Wonderland Library archive' }
     '0BCE4E6832A3DDB729A69FF49EFAE8BE85C663BDFF6D4F0F8E2039882E14E8AD' = @{ Name = 'Aristois free v546'; Kind = 'Jar'; Bytes = 4681565; Source = 'Aristois publisher Maven' }
     '1FB93E0E7B2041079D060F4B149069C0DE261573D372C38A3624E3235D561153' = @{ Name = 'Flow 1.1 (archived build)'; Kind = 'Jar'; Bytes = 52237082; Source = 'Wonderland Library archive' }
     '747978D22B343DC999D3ECECD6D0183C8B52CBF27D8CC6BCCA772DA58AF0CC48' = @{ Name = 'Dqrkis official download (2026-12-06)'; Kind = 'Jar'; Bytes = 1563190; Source = 'Dqrkis official site' }
@@ -2379,6 +2393,8 @@ namespace RainsAltChecker {
         @{ Name = 'Wurst+2'; Id = 'wurstplus'; Package = 'me/travis/wurstplus/' }
         @{ Name = 'OyVey'; Id = 'oyvey'; Entry = 'me.alpha432.oyvey.OyVey'; Class = 'me/alpha432/oyvey/OyVey.class' }
         @{ Name = 'Phobos'; Id = ''; Class = 'me/earth/phobos/Phobos.class' }
+        @{ Name = 'Inertia Client'; Id = 'inertia'; Package = 'inertia/' }
+        @{ Name = 'Konas Client'; Id = ''; Class = 'me/darki/konas/KonasMod.class' }
         @{ Name = 'Shoreline Client'; Id = 'shoreline'; Entry = 'net.shoreline.client.ShorelineMod'; Class = 'net/shoreline/client/ShorelineMod.class' }
         @{ Name = 'Impact'; Id = ''; Package = 'net/impactclient/' }
         @{ Name = 'Impact Java installer'; Id = ''; Class = 'io/github/ImpactDevelopment/installer/Installer.class' }
@@ -2392,6 +2408,11 @@ namespace RainsAltChecker {
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
     $compiledReferences = @{
+        'CE76C5230C2F600DD6375D117AABD39ABD13F677DD1F2F335D8B9B36B3D11EB9' = @{ Name = 'Inertia 3.1.3 for 1.12.2'; Classes = 1892 }
+        '9675F09753F0A047C794234100E52A3458FDECFBA4DA5BA0143D85916E8F8553' = @{ Name = 'Inertia 3.1.3 for 1.14.4'; Classes = 1187 }
+        'A62BAEFBDF57B9395440FD7468C727C4B3BD91EE7946F0CB699794B4F3092E7B' = @{ Name = 'Inertia 3.1.3 for 1.16.5'; Classes = 1416 }
+        'F3E75B855AB9AF6E592BE0AE945BB2B954C84F13F94ECA909B4643FB1C1D543F' = @{ Name = 'Konas (archived build)'; Classes = 3438 }
+        'A32CF56072EF9A75C97F508832A087C03D64E5CA93374C431F06FE5058629ED4' = @{ Name = 'Rise 5.100r1 (archived build)'; Classes = 3271 }
         'CBE324641F78A55FD293E903F8AD7E60B5075189181BD9A0067ECBAA77A6DC48' = @{ Name = 'Aristois free v546'; Classes = 161 }
         '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = @{ Name = 'Dqrkis official build (2026-12-06)'; Classes = 2139 }
         '1fc627cbc176f84544b9c5770181770b2d73a792ffa4779f74ea9a31b217c2b1' = @{ Name = 'Raven XD 3.2'; Classes = 945 }
@@ -2905,6 +2926,65 @@ namespace RainsAltChecker {
                 }
             } catch { $issues.Add("Resource pack folder unreadable: $root") }
         }
+        $shaderFolder = Get-Item -LiteralPath (Join-Path $root 'shaderpacks') -Force -ErrorAction SilentlyContinue
+        if ($shaderFolder -and $shaderFolder.PSIsContainer -and -not ($shaderFolder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            try {
+                $shaders = @(Get-ChildItem -LiteralPath $shaderFolder.FullName -Force -ErrorAction Stop |
+                    Where-Object { $_.PSIsContainer -or $_.Extension -ieq '.zip' } | Select-Object -First 65)
+                if ($shaders.Count -gt 64) { $issues.Add("Shader pack folder reached the 64-pack inspection limit: $root") }
+                foreach ($pack in ($shaders | Select-Object -First 64)) {
+                    if ($pack.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    $zip = $null; $stream = $null
+                    try {
+                        if (-not $pack.PSIsContainer) {
+                            if ($pack.Length -gt 256MB) { throw 'Shader pack exceeds the file size limit.' }
+                            $stream = [IO.File]::OpenRead($pack.FullName)
+                            $zip = [IO.Compression.ZipArchive]::new($stream,'Read',$true)
+                            if ($zip.Entries.Count -gt 50000) { throw 'Shader pack exceeds the entry limit.' }
+                        }
+                        $mapping = Read-GameAssetText $pack.FullName 'shaders/block.properties' $zip
+                        if (-not $mapping) { continue }
+                        $vertexPath = 'shaders/gbuffers_terrain.vsh'
+                        $fragmentPath = 'shaders/gbuffers_terrain.fsh'
+                        $vertex = Read-GameAssetText $pack.FullName $vertexPath $zip 131072
+                        $fragment = Read-GameAssetText $pack.FullName $fragmentPath $zip 131072
+                        if (-not $vertex -or -not $fragment) { continue }
+                        $commentPattern = '(?s)/\*.*?\*/|(?m://[^\r\n]*)'
+                        $vertex = $vertex -creplace $commentPattern,' '
+                        $fragment = $fragment -creplace $commentPattern,' '
+                        $blockAssignments = @([regex]::Matches($vertex,'\b(?<symbol>[A-Za-z_]\w{0,63})\s*=\s*int\s*\(\s*mc_Entity\.x\s*\)\s*;') | Select-Object -First 13)
+                        if (-not $blockAssignments.Count) { continue }
+                        if ($blockAssignments.Count -gt 12) { $issues.Add("Shader block assignment limit reached: $($pack.FullName)") }
+                        $marked = $false
+                        $groupsChecked = 0
+                        foreach ($group in [regex]::Matches($mapping,'(?m)^[ \t]*block\.(?<id>[0-9]{1,5})[ \t]*=[ \t]*(?<names>[^\r\n#]+)')) {
+                            if (++$groupsChecked -gt 128) { $issues.Add("Shader block group limit reached: $($pack.FullName)"); break }
+                            $blocks = @(($group.Groups['names'].Value.Trim() -split '\s+') -creplace '^minecraft:','')
+                            $terrainNames = @($blocks | Where-Object { $_ -cin $terrainBlocks } | Sort-Object -Unique)
+                            if ($terrainNames.Count -lt 4 -or @($blocks | Where-Object { $_ -cin $oreBlocks }).Count) { continue }
+                            $id = $group.Groups['id'].Value
+                            foreach ($assigned in ($blockAssignments | Select-Object -First 12)) {
+                                $symbol = [regex]::Escape($assigned.Groups['symbol'].Value)
+                                if ($fragment -cmatch "\bflat\s+in\s+int\s+$symbol\s*;" -and
+                                    $fragment -cmatch "\bif\s*\(\s*$symbol\s*==\s*$id\s*\)\s*(?:\{\s*)?discard\s*;") {
+                                    $javaAssetFindingCount++
+                                    $javaAssetEvidence.Add("Possible X-ray shader pack | $($pack.FullName) | modified $(Format-LocalTimestamp $pack.LastWriteTimeUtc)")
+                                    $javaAssetEvidence.Add("  $fragmentPath discards block group $id, which shaders/block.properties maps to $($terrainNames -join ', ').")
+                                    $marked = $true
+                                    break
+                                }
+                            }
+                            if ($marked) { break }
+                        }
+                    } catch { $issues.Add("Shader pack could not be checked within scan limits: $($pack.FullName)") }
+                    finally {
+                        if ($zip) { $zip.Dispose() }
+                        if ($stream) { $stream.Dispose() }
+                    }
+                }
+            } catch { $issues.Add("Shader pack folder unreadable: $root") }
+        }
+
         if ($scriptHits.Count -or $packHits.Count) {
             try {
                 $log = Read-GameAssetText $root 'logs/latest.log' $null 4194304
@@ -3311,6 +3391,52 @@ namespace RainsAltChecker {
         }
     }
     Show-ScanStatus 64 'Checking macro scripts' -Stage
+    $logitechStatus = 'Settings database absent'
+    if ($env:LOCALAPPDATA) {
+        $logitechDirectory = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'LGHUB') -Force -ErrorAction SilentlyContinue
+        if ($logitechDirectory -and $logitechDirectory.PSIsContainer -and -not ($logitechDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $logitechDatabase = Get-Item -LiteralPath (Join-Path $logitechDirectory.FullName 'settings.db') -Force -ErrorAction SilentlyContinue
+            if ($logitechDatabase) {
+                $logitechStatus = 'Settings database skipped because of size or file type'
+                if (-not $logitechDatabase.PSIsContainer -and -not ($logitechDatabase.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $logitechDatabase.Length -le 32MB) {
+                    try {
+                        Initialize-CheckerSqlite
+                        $documents = [RainsAltChecker.SettingsDatabase]::LogitechSettings($logitechDatabase.FullName)
+                        if (-not $documents.Count -or -not $documents[0]) { throw 'Settings payload is empty or exceeds the read limit.' }
+                        $settings = ConvertFrom-Json -InputObject $documents[0] -ErrorAction Stop
+                        if (-not $settings.cards -or $settings.cards.cards -isnot [array]) { throw 'Unsupported card format.' }
+                        $cards = $settings.cards.cards
+                        $assignments = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                        foreach ($profile in @($settings.profiles.profiles)) {
+                            foreach ($assignment in @($profile.assignments)) {
+                                if ($assignment.cardId -and $assignment.slotId) { [void]$assignments.Add([string]$assignment.cardId) }
+                            }
+                        }
+                        $logitechStatus = 'Read macro cards'
+                        if ($cards.Count -gt 4096) { $logitechStatus = 'Read first 4,096 macro cards' }
+                        $matched = 0
+                        for ($index = 0; $index -lt [Math]::Min($cards.Count,4096); $index++) {
+                            $card = $cards[$index]
+                            if ($card.attribute -cne 'MACRO_PLAYBACK' -or $card.macro.type -cne 'SEQUENCE') { continue }
+                            $sequence = $card.macro.sequence
+                            $steps = $sequence.simpleSequence.components
+                            if ($steps -isnot [array] -or $steps.Count -lt 2 -or $steps.Count -gt 4096) { continue }
+                            $keys = @($steps | Where-Object { $_.keyboard.isDown -is [bool] -and $_.keyboard.isDown }).Count
+                            $buttons = @($steps | Where-Object { $_.mouse.button.isDown -is [bool] -and $_.mouse.button.isDown }).Count
+                            $timed = $sequence.useDefaultDelay -eq $true -and $sequence.defaultDelay -is [ValueType] -and $sequence.defaultDelay -gt 0
+                            if (-not $timed) {
+                                $timed = [bool]($steps | Where-Object { $_.delay.durationMs -is [ValueType] -and $_.delay.durationMs -gt 0 } | Select-Object -First 1)
+                            }
+                            if (($keys + $buttons) -lt 2 -or -not $timed) { continue }
+                            $assignmentStatus = if ($card.id -and $assignments.Contains([string]$card.id)) { 'assigned in a saved profile' } else { 'no saved profile assignment found' }
+                            Add-MacroEvidence $logitechDatabase "Logitech G HUB macro card $($index + 1) | $keys key presses, $buttons mouse button presses, timed sequence | $assignmentStatus"
+                            if (++$matched -eq 40) { $logitechStatus = 'Report limited to 40 matching cards'; break }
+                        }
+                    } catch { $logitechStatus = 'Settings could not be read in the supported format' }
+                }
+            }
+        } elseif ($logitechDirectory) { $logitechStatus = 'Linked or invalid settings directory skipped' }
+    }
     $macroFolders = @(
         $DownloadsDirectory
         [Environment]::GetFolderPath('DesktopDirectory')
@@ -3872,6 +3998,7 @@ namespace RainsAltChecker {
     }
 
     Show-ScanStatus 94 'Checking launch history' -Stage
+    $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
     $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
     foreach ($folder in $logDirectories) {
         if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
@@ -3903,6 +4030,18 @@ namespace RainsAltChecker {
                 $completeResourceListing = $false
                 while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
                     $lineNumber++
+                    if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
+                        $warning = [regex]::Match($line,'^(?:\[(?<time>\d{2}:\d{2}:\d{2})\] \[[^\]\r\n]{1,100}\]: )?WARNING: A (?<kind>Java|JVM TI) agent has been loaded dynamically \((?<path>[^|\x00-\x1f]{1,2048})\)\s*$')
+                        if ($warning.Success) {
+                            $value = $warning.Groups['path'].Value
+                            $agentPath = Get-ArchiveEvidencePath $value
+                            if (-not $agentPath) { $agentPath = Get-LocalJavaPath $value }
+                            $location = if ($agentPath) { $agentPath } else { 'Agent path unavailable' }
+                            $time = if ($warning.Groups['time'].Success) { "log time $($warning.Groups['time'].Value)" } else { 'time unavailable' }
+                            $dynamicAgentEvidence.Add("$($warning.Groups['kind'].Value) dynamic-agent warning | $location | $time | $($log.FullName):$lineNumber")
+                        }
+                    }
+
                     if ($originLog -and $line.Contains('Found valid mod file ')) {
                         $origin = $modOriginPattern.Match($line)
                         if ($origin.Success) {
@@ -4354,6 +4493,141 @@ namespace RainsAltChecker {
             Add-Timeline $At $Action $Path $Source
         }
     }
+    $usnStatus = [Collections.Generic.List[string]]::new()
+    if ($FullScan) {
+        try {
+            if (-not ('RainsAltChecker.NtfsHistory' -as [type])) {
+                Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
+
+namespace RainsAltChecker {
+    public static class NtfsHistory {
+        private const uint QueryJournal = 0x000900f4, ReadJournal = 0x000900bb;
+        private const uint FileDelete = 0x200, RenameOld = 0x1000, RenameNew = 0x2000;
+        private const long Window = 32L * 1024 * 1024;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int inputSize,
+            [Out] byte[] output, int outputSize, out int transferred, IntPtr overlapped);
+
+        public sealed class Entry {
+            public DateTime Time { get; set; }
+            public string Name { get; set; }
+            public string Action { get; set; }
+        }
+
+        public static Entry[] Read(string drive, DateTime since, string[] names, string standalonePattern, string archivePattern) {
+            if (drive == null || !Regex.IsMatch(drive, @"\A[A-Za-z]:\\\z"))
+                throw new ArgumentException("Expected a local drive letter.");
+            var known = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+            var options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            var standalone = new Regex(standalonePattern, options);
+            var archive = new Regex(archivePattern, options);
+            var found = new Queue<Entry>();
+            using (var volume = CreateFile(@"\\.\" + drive.TrimEnd('\\'), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                if (volume.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var journal = new byte[80];
+                int count;
+                if (!DeviceIoControl(volume, QueryJournal, null, 0, journal, journal.Length, out count, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                if (count < 24) throw new InvalidDataException("Truncated journal metadata.");
+                long end = BitConverter.ToInt64(journal, 16);
+                long current = Math.Max(BitConverter.ToInt64(journal, 8), (end - Window) & ~7L);
+                var request = new byte[48];
+                Buffer.BlockCopy(BitConverter.GetBytes(FileDelete | RenameOld | RenameNew), 0, request, 8, 4);
+                Buffer.BlockCopy(journal, 0, request, 32, 8);
+                request[40] = 2;
+                request[42] = 3;
+                var data = new byte[65536];
+                for (int batch = 0; current < end && batch < 64; batch++) {
+                    Buffer.BlockCopy(BitConverter.GetBytes(current), 0, request, 0, 8);
+                    if (!DeviceIoControl(volume, ReadJournal, request, request.Length, data, data.Length, out count, IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if (count < 8) throw new InvalidDataException("Truncated journal response.");
+                    for (int offset = 8; offset < count;) {
+                        if (count - offset < 8) throw new InvalidDataException("Truncated journal record.");
+                        int length = BitConverter.ToInt32(data, offset);
+                        if (length < 8 || length > count - offset) throw new InvalidDataException("Invalid journal record size.");
+                        Entry entry = Parse(data, offset, length, since);
+                        if (entry != null && (known.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
+                            (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) &&
+                             standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name))))) {
+                            if (found.Count == 100) found.Dequeue();
+                            found.Enqueue(entry);
+                        }
+                        offset += length;
+                    }
+                    long next = BitConverter.ToInt64(data, 0);
+                    if (next <= current) break;
+                    current = next;
+                }
+            }
+            return found.ToArray();
+        }
+
+        private static Entry Parse(byte[] data, int offset, int length, DateTime since) {
+            int version = BitConverter.ToUInt16(data, offset + 4);
+            int shift = version == 2 ? 0 : version == 3 ? 16 : -1;
+            if (shift < 0 || length < 60 + shift) return null;
+            uint reason = BitConverter.ToUInt32(data, offset + 40 + shift);
+            uint attributes = BitConverter.ToUInt32(data, offset + 52 + shift);
+            int nameLength = BitConverter.ToUInt16(data, offset + 56 + shift);
+            int nameOffset = BitConverter.ToUInt16(data, offset + 58 + shift);
+            long stamp = BitConverter.ToInt64(data, offset + 32 + shift);
+            if (stamp <= 0 || (attributes & 16) != 0 || (reason & (FileDelete | RenameOld | RenameNew)) == 0 ||
+                nameLength == 0 || (nameLength & 1) != 0 || nameOffset < 60 + shift || nameOffset + nameLength > length) return null;
+            DateTime time = DateTime.FromFileTimeUtc(stamp);
+            if (time < since) return null;
+            string name = Encoding.Unicode.GetString(data, offset + nameOffset, nameLength);
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+            string action = (reason & FileDelete) != 0 ? "Deleted name" :
+                (reason & RenameOld) != 0 ? "Previous name recorded" : "New name recorded";
+            return new Entry { Time = time, Name = name, Action = action };
+        }
+    }
+}
+'@
+            }
+            $knownUsnNames = [string[]]@($suspects.Keys | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
+            foreach ($drive in $systemDrives) {
+                if (-not $drive.IsReady -or $drive.DriveType -notin 'Fixed','Removable') { continue }
+                try {
+                    if ($drive.DriveFormat -ne 'NTFS') { continue }
+                    $records = @([RainsAltChecker.NtfsHistory]::Read($drive.Name,$since.ToUniversalTime(),$knownUsnNames,$standaloneNames,$knownArchiveNames))
+                    $usnStatus.Add("$($drive.Name) sampled ($($records.Count) matches)")
+                    foreach ($entry in $records) {
+                        $action = "$($entry.Action) in NTFS journal (filename lead)"
+                        $filename = "$($entry.Name) [volume $($drive.Name)]"
+                        Add-History $entry.Time.ToLocalTime() $filename $action 'NTFS USN Journal' -Deletion:($entry.Action -eq 'Deleted name')
+                    }
+                } catch {
+                    $cause = $_.Exception.GetBaseException()
+                    $status = if ($cause -is [ComponentModel.Win32Exception]) {
+                        switch ($cause.NativeErrorCode) {
+                            5 { 'access denied' }
+                            1178 { 'journal being deleted' }
+                            1179 { 'journal inactive' }
+                            1181 { 'records rolled over during read' }
+                            default { "unavailable (Windows error $($cause.NativeErrorCode))" }
+                        }
+                    } else { 'unavailable' }
+                    $usnStatus.Add("$($drive.Name) $status")
+                }
+            }
+        } catch { $usnStatus.Add('Reader unavailable') }
+    }
+
+
     $readPrefetchFiles = {
         param([string]$Directory, [string[]]$ExeNames, [string]$NamePattern)
         $names = [Collections.Generic.HashSet[string]]::new($ExeNames,[StringComparer]::OrdinalIgnoreCase)
@@ -5106,6 +5380,11 @@ try {
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
         "Windows BAM: $bamStatus"
         "Windows Prefetch: $prefetchStatus"
+        if ($FullScan) {
+            if ($usnStatus.Count) { "NTFS USN Journal: $($usnStatus -join ' | ')" }
+            else { 'NTFS USN Journal: No eligible local volumes' }
+        }
+
         "Sysmon process access and remote threads: $sysmonAccessStatus"
         'BAM shows the last retained timestamp per matching executable path.'
         foreach ($record in ($bamHistory | Sort-Object At -Descending | Select-Object -First 150)) {
@@ -5164,6 +5443,7 @@ try {
         }
         'Macro evidence'
         '--------------'
+        "Logitech G HUB: $logitechStatus"
         if ($FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
         if ($macroEvidence.Count) {
             foreach ($entry in $macroEvidence) {
@@ -5187,6 +5467,7 @@ try {
         '---------------------'
         $liveEvidence.ToArray()
         if ($jvmLogStatus) { "JVM class-load log: $jvmLogStatus" }
+        if ($dynamicAgentEvidence.Count) { $dynamicAgentEvidence.ToArray() }
         if ($javaArchivePaths.Count) {
             "Local files referenced by Java arguments: $($javaArchivePaths.Count)"
             foreach ($path in ($javaArchivePaths.Keys | Sort-Object)) {
