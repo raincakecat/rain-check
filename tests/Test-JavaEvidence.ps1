@@ -8,6 +8,7 @@ $mods = Join-Path $game 'mods'
 $logs = Join-Path $game 'logs'
 $downloads = Join-Path $workspace 'Downloads'
 $classes = Join-Path $workspace 'classes'
+try {
 foreach ($directory in @($mods,$logs,$downloads,$classes)) {
     [void][IO.Directory]::CreateDirectory($directory)
 }
@@ -184,8 +185,10 @@ $currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current insta
 if ($currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
     $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
     $currentSection -notmatch 'Only enabled match on disk' -or
-    $currentSection -match 'disabled-mod|duplicate-id|legacy\.jar') {
-    throw "Incorrect current instance summary. Report: $reportPath"
+    $currentSection -match 'disabled-mod|duplicate-id|legacy\.jar' -or
+    [regex]::Matches($currentSection, 'Mod ID wurst seen \| File unresolved').Count -ne 1 -or
+    $currentSection -notmatch 'renamed-first\.jar \| entity from a hit result flows into an attack') {
+    throw "Incorrect current instance summary.$([Environment]::NewLine)$currentSection"
 }
 $archiveSection = [regex]::Match($report,'(?ms)^Archives with unexpected extensions\r?\n.*?(?=^Windows history|^Process overlap)').Value
 if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.disabled' -or
@@ -209,3 +212,13 @@ if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }
 'PASS: argument tracing, legacy aliases, duplicate-ID attribution, compact public report, and opt-in Mixin evidence'
+} finally {
+    $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if ($resolved -and $resolved.FullName -eq $workspace -and $resolved.Parent.FullName -eq $temp -and
+        $resolved.Name -match '^Raincake Java Evidence [0-9a-f]{32}$' -and
+        -not ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $resolved.FullName -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $workspace) { throw 'Java test workspace was not cleaned up.' }
+}

@@ -17,6 +17,9 @@ try {
     $copy = Join-Path $mods 'session-copy.exe'
     [IO.File]::WriteAllText($first,'Harmless executable-name fixture')
     [IO.File]::Copy($first,$copy)
+    [IO.File]::WriteAllText((Join-Path $downloads 'Vape Lite.exe'),'Harmless name fixture')
+    [IO.File]::WriteAllBytes((Join-Path $downloads 'Vape V4.exe'),[byte[]](77,90,0,0))
+    [IO.File]::Copy((Join-Path $env:WINDIR 'System32/cmd.exe'),(Join-Path $downloads 'Slinky Client.exe'))
     $sha = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
     $catalog = Join-Path $workspace 'hashes.csv'
     [IO.File]::WriteAllLines($catalog,@('Name,SHA256,Kind,Bytes', "Session test reference,$sha,Standalone,$((Get-Item -LiteralPath $first).Length)"))
@@ -96,6 +99,9 @@ try {
     foreach ($name in 'http-client.ahk','printed-examples.ahk') {
         if ($report.Contains($name)) { throw "False AutoHotkey evidence for $name." }
     }
+    if ($report -match 'Vape (?:Lite|V4)\.exe' -or $report -notmatch 'Filename lead: .*Slinky Client\.exe') {
+        throw 'Expected a filename lead only for the valid PE fixture.'
+    }
     $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
     'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, UUID evidence, and AutoHotkey input parsing.'
@@ -107,4 +113,5 @@ try {
         -not ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Remove-Item -LiteralPath $resolved.FullName -Recurse -Force
     }
+    if (Test-Path -LiteralPath $workspace) { throw 'Session test workspace was not cleaned up.' }
 }

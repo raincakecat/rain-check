@@ -3675,6 +3675,30 @@ namespace RainsAltChecker {
         } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
 
+    function Test-PortableExecutable([IO.Stream]$Stream) {
+        $reader = [IO.BinaryReader]::new($Stream,[Text.Encoding]::ASCII,$true)
+        try {
+            if ($Stream.Length -lt 64 -or $reader.ReadUInt16() -ne 0x5A4D) { return $false }
+            $Stream.Position = 60
+            $offset = $reader.ReadInt32()
+            if ($offset -lt 64 -or $offset -gt $Stream.Length - 26) { return $false }
+            $Stream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x4550 -or -not $reader.ReadUInt16()) { return $false }
+            $sections = $reader.ReadUInt16()
+            $Stream.Position += 12
+            $optionalSize = $reader.ReadUInt16()
+            $flags = $reader.ReadUInt16()
+            $magic = $reader.ReadUInt16()
+            if ($magic -notin 0x10B,0x20B) { return $false }
+            $minimum = if ($magic -eq 0x10B) { 96 } else { 112 }
+            ($flags -band 2) -ne 0 -and $sections -in 1..96 -and $optionalSize -ge $minimum -and
+                ([long]$offset + 24 + $optionalSize + 40 * $sections) -le $Stream.Length
+        } finally {
+            $reader.Dispose()
+            $Stream.Position = 0
+        }
+    }
+
     Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
     $index = 0
     $sha256 = [Security.Cryptography.SHA256]::Create()
@@ -3689,7 +3713,7 @@ namespace RainsAltChecker {
                 $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @() }
                 $inventory.Add($inventoryItem)
             }
-            if ($file.Extension -in '.exe','.dll','.msi','.jar','.zip' -and $file.BaseName -match $standaloneNames) { $review.Add("Possible standalone client | Filename match only | $path") }
+            $filenameLead = $file.Extension -in '.exe','.dll','.msi','.jar','.zip' -and $file.BaseName -match $standaloneNames
             if ($file.Extension -in '.exe','.dll' -and $file.BaseName -match '^prestige' -and $file.BaseName -match $standaloneNames) {
                 try {
                     $signer = Get-AuthenticodeSignature -LiteralPath $path
@@ -3722,12 +3746,15 @@ namespace RainsAltChecker {
                 } catch { $issues.Add("Standalone file metadata unavailable: $path") }
             }
             $hashCandidate = $signatureSizes.Contains($file.Length) -or $hasUnsizedStandalone -or ($candidate.Inspect -and $hasUnsizedJarHash)
-            if (-not $candidate.Inspect -and -not $candidate.ProbeClasses -and -not $hashCandidate) { continue }
+            if (-not $candidate.Inspect -and -not $candidate.ProbeClasses -and -not $hashCandidate -and -not $filenameLead) { continue }
             $stream = $null
             $archive = $null
             $exactMatch = $null
             try {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+                if ($filenameLead -and ($file.Extension -notin '.exe','.dll' -or (Test-PortableExecutable $stream))) {
+                    $review.Add("Possible standalone client | Filename match only | $path")
+                }
                 $knownLibrary = $false
                 $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
                 $checkPublisher = $candidate.Inspect -and $publisherSizes.Contains($stream.Length)
@@ -4361,7 +4388,7 @@ namespace RainsAltChecker {
         if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
-    function Get-CurrentInstanceEvidence([string]$Path, $Mod, [switch]$ModEvidenceOnly) {
+    function Get-CurrentInstanceEvidence([string]$Path, $Mod, [switch]$ModEvidenceOnly, [hashtable]$UnresolvedIds) {
         if ($Path -like '*.disabled') { return }
         foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
             $game = $liveInstances[$gamePid]
@@ -4402,7 +4429,14 @@ namespace RainsAltChecker {
                     if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
                         $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
                 })
-                if (-not $candidates.Count -or ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $enabledModIdCounts[$key] -ne 1))) { continue }
+                if (-not $candidates.Count) { continue }
+                if ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $enabledModIdCounts[$key] -ne 1)) {
+                    if ($null -ne $UnresolvedIds) {
+                        $location = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "possible PIDs $($candidates -join ', ')" }
+                        $UnresolvedIds[$key] = "Mod ID $id seen | File unresolved | $location | $($enabledModIdCounts[$key]) enabled matches | $($record.Kind) | $(Format-LocalTimestamp $record.SeenAt)"
+                    }
+                    continue
+                }
                 $pidText = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "Shared game directory, possible PIDs $($candidates -join ', ')" }
                 $shared = if ($enabledModIdCounts[$key] -eq 1 -and $modIdCounts[$key] -gt 1) {
                     ' | Only enabled match on disk (log names the mod ID only)'
@@ -5561,7 +5595,19 @@ try {
         if ($Row.To) { "Overlapped Minecraft | $(Format-LocalTimestamp $Row.From) to $(Format-LocalTimestamp $Row.To)" }
         else { 'Session overlap unknown (missing process endpoint)' }
     }
+    function Get-FindingHeadline([string[]]$Reasons) {
+        foreach ($pattern in '\((exact hash|class fingerprint|selected class match)\)$','^Shield timing change$',
+            '^AutoTotem indicator$','^Bytecode behavior: offhand and totem','^Bytecode behavior:','\(mod ID\)$') {
+            $match = $Reasons | Where-Object { $_ -match $pattern } | Select-Object -First 1
+            if ($match) {
+                if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: offhand and totem)') { return 'Offhand auto-equip indicator' }
+                return ($match -replace '^Bytecode behavior: ','')
+            }
+        }
+        $Reasons | Select-Object -First 1
+    }
     $findingEvidenceLabels = @{}
+    $findingHeadlines = @{}
     $observedFlaggedArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $ticketExcerpt = @(
         'Ticket excerpt'
@@ -5597,10 +5643,13 @@ try {
                     "Ran on this PC | $(Format-LocalTimestamp $ran.At) | $($ran.Source) ($basis)"
                 }
                 elseif (@($block.Paths | Where-Object { $suspects[$_] -match '\((?:exact hash|class fingerprint|selected class match)\)$' }).Count) { 'Found on disk | catalog file or class comparison' }
-                else { 'Needs review | local scan evidence' }
-            $findingEvidenceLabels[$block.Id] = $label
+                else { 'Needs review' }
+            $reasons = @($block.Paths | ForEach-Object { $suspects[$_] } | Sort-Object -Unique)
+            $headline = Get-FindingHeadline $reasons
+            $findingHeadlines[$block.Id] = $headline
+            $findingEvidenceLabels[$block.Id] = if ($headline) { "$label | $headline" } else { $label }
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
-            if ($findingEvidenceLabels.Count -le 12) { "$($block.Id) | $name$disabled | $label" }
+            if ($findingEvidenceLabels.Count -le 12) { "$($block.Id) | $name$disabled | $($findingEvidenceLabels[$block.Id])" }
         }
         if ($findingBlocks.Count -gt 12) { "Additional findings in details: $($findingBlocks.Count - 12)" }
         if (-not $findingBlocks.Count) { 'No file findings in the inspected sources.' }
@@ -5616,17 +5665,21 @@ try {
     $currentModSummary = @(
         'Suspicious mods in current instance'
         '-----------------------------------'
+        $unresolvedIds = @{}
         $currentMods = @(foreach ($block in $findingBlocks) {
             foreach ($path in $block.Paths) {
                 if ($path -like '*.disabled' -or (-not $inventoryByFile.ContainsKey($path) -and $path -notmatch '\.(?:jar|zip)$')) { continue }
-                $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly)
+                $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly -UnresolvedIds $unresolvedIds)
                 if ($links.Count) {
-                    "$($block.Id) | $([IO.Path]::GetFileName($path))"
+                    "$($block.Id) | $([IO.Path]::GetFileName($path)) | $($findingHeadlines[$block.Id])"
                     foreach ($link in $links) { "  $link" }
                 }
             }
         })
-        if ($currentMods.Count) { $currentMods }
+        if ($currentMods.Count -or $unresolvedIds.Count) {
+            $currentMods
+            $unresolvedIds.Values | Sort-Object -Unique
+        }
         elseif (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) {
             'No live Minecraft Java process identified.'
         } else {
