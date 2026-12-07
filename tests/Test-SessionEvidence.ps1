@@ -6,7 +6,13 @@ $downloads = Join-Path $workspace 'reports'
 $mods = Join-Path $game 'mods'
 $logs = Join-Path $game 'logs'
 try {
-    $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs
+    $macros = Join-Path $game 'macros'
+    $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs,$macros
+    [IO.File]::WriteAllLines((Join-Path $macros 'http-client.ahk'),@('Loop 3 {','  req.send()','  req . Click()','}'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'printed-examples.ahk'),@('Loop 3 {','  FileAppend("SendInput({LButton})", "*")','  FileAppend("Click()", "*") ; Send "{a}{b}"','}'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'real-keyboard.ahk'),@('F8:: {','  Loop 3 {','    SendInput("{F1}{F2}")','  }','}'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'real-clicks.ahk'),@('F9::Send "{LButton 2}"'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'legacy-send.ahk'),@('F10::','Loop, 3','  Send, {F1}'))
     $first = Join-Path $mods 'session-tool.exe'
     $copy = Join-Path $mods 'session-copy.exe'
     [IO.File]::WriteAllText($first,'Harmless executable-name fixture')
@@ -84,9 +90,15 @@ try {
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
     if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
         }
+    foreach ($name in 'real-keyboard.ahk','real-clicks.ahk','legacy-send.ahk') {
+        if (-not $report.Contains($name)) { throw "Expected AutoHotkey evidence for $name." }
+    }
+    foreach ($name in 'http-client.ahk','printed-examples.ahk') {
+        if ($report.Contains($name)) { throw "False AutoHotkey evidence for $name." }
+    }
     $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
-    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, and UUID evidence.'
+    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, UUID evidence, and AutoHotkey input parsing.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

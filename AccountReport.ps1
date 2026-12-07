@@ -3526,6 +3526,9 @@ namespace RainsAltChecker {
             } catch { $issues.Add("Macro scripts could not be listed: $folder") }
         }
     )
+    # Mask strings and inline comments without changing positions used to recognize command arguments.
+    $ahkIgnoredText = [regex]::new('"(?:\x60.|""|[^"\x60])*"|''(?:\x60.|''''|[^''\x60])*''|(?<!\S);.*$')
+    $ahkInputPattern = [regex]::new('(?i)(?<![\w.$])(?<cmd>ControlClick|ControlSendText|ControlSend|MouseClick|Click|SendInput|SendEvent|SendPlay|SendText|Send)\b')
     foreach ($scriptPath in ($macroCandidates | Sort-Object -Unique)) {
         try {
             $script = Get-Item -LiteralPath $scriptPath
@@ -3586,9 +3589,29 @@ namespace RainsAltChecker {
                 if ($statement.StartsWith('/*')) { $inComment = $statement -notmatch '\*/'; continue }
                 if ($statement -match '^(?:;|/\*|\*)') { continue }
                 if ($statement -match '^[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::' -and -not $hotkey) { $hotkey = $line + 1 }
-                if ($statement -match '(?i)\b(?:SetTimer|Loop|While)\b' -and -not $repeat) { $repeat = $line + 1 }
-                $clickCommand = $statement -match '(?i)\b(?:Click|MouseClick|ControlClick)(?:\s*[,(]|\s*$)|\{[LRM]Button\b'
-                $sendCommand = $statement -match '(?i)\b(?:Send|SendInput|SendEvent|ControlSend)(?:\s*[,(]|\s+["'']|\s*$)'
+                $code = $ahkIgnoredText.Replace($statement, { param($span) ' ' * $span.Length })
+                $actionCode = $code -replace '^[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::\s*',''
+                if ($actionCode -match '(?i)^\s*(?:SetTimer\s*[,(\s]|Loop\b|While\b)' -and -not $repeat) { $repeat = $line + 1 }
+                $clickCommand = $false
+                $sendCommand = $false
+                foreach ($inputCall in $ahkInputPattern.Matches($code)) {
+                    $before = $code.Substring(0,$inputCall.Index).TrimEnd()
+                    if ($before.EndsWith('.')) { continue }
+                    $after = $statement.Substring($inputCall.Index + $inputCall.Length)
+                    $command = $inputCall.Groups['cmd'].Value
+                    $isClick = $command -in 'Click','MouseClick','ControlClick'
+                    # An invocation is followed by a call, a legacy comma, or a command-style argument.
+                    $atStatementStart = $before -match '^(?:(?:[~*$<>!^+#A-Za-z0-9 &_-]{1,80}::\s*)?(?:(?:try|else)\s*)?)$'
+                    $commandArgument = $atStatementStart -and $after -match '^\s+[\w"'']'
+                    if ($after -notmatch '^\s*[(,]|^\s+["'']' -and -not $commandArgument -and
+                        -not ($isClick -and $atStatementStart -and $after -match '^\s*(?:;.*)?$')) { continue }
+                    if (-not $before -and $after -match '^\s*\([^()]*\)\s*\{') { continue }
+                    if ($isClick) { $clickCommand = $true }
+                    else {
+                        $sendCommand = $true
+                        if ($after -match '(?i)\{[LRM]Button\b') { $clickCommand = $true }
+                    }
+                }
                 if ($clickCommand -and -not $click) { $click = $line + 1 }
                 if ($sendCommand -and -not $keyboard) { $keyboard = $line + 1 }
                 if ($clickCommand -or $sendCommand) { $actionLines.Add($line + 1) }
