@@ -126,6 +126,9 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
 $different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
 [void](New-FixtureArchive 'legacy.jar' 'LegacyAttack' '')
+[void](New-FixtureArchive 'disabled-mod.jar.disabled' 'LegacyAttack' 'meteordevelopment')
+[void](New-FixtureArchive 'loader-listed.jar' 'LegacyAttack' 'meteor-client')
+[void](New-FixtureArchive 'unusual-mod.tmp' 'ReadOnlyHook' '')
 [void](New-FixtureArchive 'send-hook.jar' 'SendHook' '')
 [void](New-FixtureArchive 'ordinary-observer.jar' 'ReadOnlyHook' '')
 
@@ -140,7 +143,11 @@ $differentUri = ([uri]$different).AbsoluteUri
     "[$($beforeStart.ToString('o'))][info][class,load] DifferentEntity source: $differentUri"
     "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
 ))
-'[00:00:00] [main/INFO]: Loading 1 mods:' | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
+@(
+    "[$($when.ToString('yyyy-MM-dd HH:mm:ss'))] [main/INFO]: Loading 2 mods:"
+    ' - wurst 1.0'
+    ' - meteor-client 1.0'
+) | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
 
 function Get-CimInstance {
     [CmdletBinding()]param($ClassName,$Filter)
@@ -171,6 +178,18 @@ foreach ($expected in @(
 }
 if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
+}
+
+$currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt)').Value
+if ($currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
+    $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
+    $currentSection -match 'disabled-mod|duplicate-id|legacy\.jar') {
+    throw "Incorrect current instance summary. Report: $reportPath"
+}
+$archiveSection = [regex]::Match($report,'(?ms)^Archives with unexpected extensions\r?\n.*?(?=^Windows history|^Process overlap)').Value
+if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.disabled' -or
+    $report -notmatch 'disabled-mod\.jar\.disabled \(disabled on disk\)') {
+    throw "Disabled archive was mislabeled. Report: $reportPath"
 }
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'

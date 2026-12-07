@@ -3268,6 +3268,7 @@ namespace RainsAltChecker {
                                 finally { $probe.Dispose() }
                             } catch { $issues.Add("File header could not be read: $($child.FullName)") }
                             if (-not $disguised) { continue }
+                            if ($child.Name -like '*.disabled') { $disguised = $false }
                         }
                         $inspectKnownArchive = $child.Name -match $knownArchiveNames
                         $probeClasses = $ProbeLooseJars -and $child.Extension -ieq '.jar'
@@ -4340,6 +4341,7 @@ namespace RainsAltChecker {
         foreach ($id in $mod.Ids) { $modIdCounts["$($mod.Root)|$id"]++ }
     }
     function Get-LatestModLogStatus($Mod) {
+        if ($Mod -and $Mod.File -like '*.disabled') { return 'Disabled on disk. See launch evidence for any earlier records.' }
         if (-not $Mod -or -not $Mod.Ids.Count) { return 'Unknown. No mod ID linked to this file.' }
         $matchesInLog = @($Mod.Ids | ForEach-Object { $latestLogRecords["$($Mod.Root)|$_"] } | Where-Object { $_ } | Sort-Object Id)
         if ($matchesInLog.Count) {
@@ -4354,54 +4356,57 @@ namespace RainsAltChecker {
         if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
-    function Get-CurrentInstanceStatus([string]$Path, $Mod) {
-        $active = @(
-            foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
-                $game = $liveInstances[$gamePid]
-                if ($game.Invalid) { continue }
-                if ($liveModules.ContainsKey($Path) -and $liveModules[$Path].ContainsKey($gamePid)) {
-                    "Loaded DLL in PID $gamePid | Observed $(Format-LocalTimestamp $liveModules[$Path][$gamePid])"
-                }
-                if ($liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)) {
-                    "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
-                }
-                $loadedClass = $jvmLiveLoads["$gamePid|$Path"]
-                $sameRoot = $Mod -and $Mod.Root -and $game.Root -and $Mod.Root.TrimEnd('\') -eq $game.Root.TrimEnd('\')
-                $sameReference = $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)
-                if ($loadedClass -and $loadedClass.Pid -eq $gamePid -and $loadedClass.At -and $game.Start -and
-                    ($loadedClass.DeclaredByPid -or $sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
-                    "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
-                }
+    function Get-CurrentInstanceEvidence([string]$Path, $Mod, [switch]$ModEvidenceOnly) {
+        if ($Path -like '*.disabled') { return }
+        foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+            $game = $liveInstances[$gamePid]
+            if ($game.Invalid) { continue }
+            if (-not $ModEvidenceOnly -and $liveModules.ContainsKey($Path) -and $liveModules[$Path].ContainsKey($gamePid)) {
+                "Loaded DLL in PID $gamePid | Observed $(Format-LocalTimestamp $liveModules[$Path][$gamePid])"
             }
-            if ($Mod -and $Mod.Root -and $Path -notlike '*.disabled') {
-                foreach ($id in $Mod.Ids) {
-                    $key = "$($Mod.Root)|$id"
-                    $origin = $latestModOrigins["$key|$Path"]
-                    if ($origin) {
-                        $originPids = @(foreach ($candidatePid in $liveInstances.Keys) {
-                            $candidate = $liveInstances[$candidatePid]
-                            if (-not $candidate.Invalid -and $candidate.Root -and $candidate.Start -and
-                                $candidate.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and $origin.At -ge $candidate.Start.AddSeconds(-1) -and
-                                $origin.At -le $candidate.Observed.AddSeconds(1)) { $candidatePid }
-                        })
-                        if ($originPids.Count -eq 1) {
-                            "Loader discovered this archive for mod ID $id | PID $($originPids[0]) | $(Format-LocalTimestamp $origin.At) ($($origin.DateSource))"
-                        }
-                    }
-                    $record = $latestLogRecords[$key]
-                    if (-not $record) { continue }
-                    $candidates = @(foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
-                        $game = $liveInstances[$gamePid]
-                        if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
-                            $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
+            if (-not $ModEvidenceOnly -and $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)) {
+                "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
+            }
+            $loadedClass = $jvmLiveLoads["$gamePid|$Path"]
+            $sameRoot = $Mod -and $Mod.Root -and $game.Root -and $Mod.Root.TrimEnd('\') -eq $game.Root.TrimEnd('\')
+            $sameReference = $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)
+            if ($loadedClass -and $loadedClass.Pid -eq $gamePid -and $loadedClass.At -and $game.Start -and
+                ($loadedClass.DeclaredByPid -or $sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
+                "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
+            }
+        }
+        if ($Mod -and $Mod.Root) {
+            foreach ($id in $Mod.Ids) {
+                $key = "$($Mod.Root)|$id"
+                $origin = $latestModOrigins["$key|$Path"]
+                if ($origin) {
+                    $originPids = @(foreach ($candidatePid in $liveInstances.Keys) {
+                        $candidate = $liveInstances[$candidatePid]
+                        if (-not $candidate.Invalid -and $candidate.Root -and $candidate.Start -and
+                            $candidate.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and $origin.At -ge $candidate.Start.AddSeconds(-1) -and
+                            $origin.At -le $candidate.Observed.AddSeconds(1)) { $candidatePid }
                     })
-                    if (-not $candidates.Count) { continue }
-                    $pidText = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "Shared game directory, possible PIDs $($candidates -join ', ')" }
-                    $shared = if ($modIdCounts[$key] -gt 1) { " | ID shared by $($modIdCounts[$key]) archives" } else { '' }
-                    "$($record.Kind) listed mod ID $id | $pidText | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource))$shared"
+                    if ($originPids.Count -eq 1) {
+                        "Loader discovered this archive for mod ID $id | PID $($originPids[0]) | $(Format-LocalTimestamp $origin.At) ($($origin.DateSource))"
+                    }
                 }
+                $record = $latestLogRecords[$key]
+                if (-not $record) { continue }
+                $candidates = @(foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+                    $game = $liveInstances[$gamePid]
+                    if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
+                        $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
+                })
+                if (-not $candidates.Count -or ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $modIdCounts[$key] -ne 1))) { continue }
+                $pidText = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "Shared game directory, possible PIDs $($candidates -join ', ')" }
+                $shared = if ($modIdCounts[$key] -gt 1) { " | ID shared by $($modIdCounts[$key]) archives" } else { '' }
+                "$($record.Kind) listed mod ID $id | $pidText | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource))$shared"
             }
-        )
+        }
+    }
+    function Get-CurrentInstanceStatus([string]$Path, $Mod) {
+        if ($Path -like '*.disabled') { return 'Disabled on disk.' }
+        $active = @(Get-CurrentInstanceEvidence $Path $Mod)
         if ($active) { return ($active -join ' / ') }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No live Minecraft process identified at scan time.' }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
@@ -5558,6 +5563,7 @@ try {
             $file = $block.Paths[0]
             $name = [IO.Path]::GetFileName($file) -replace '[\x00-\x1f|]', ' '
             $loadedCandidates = @(foreach ($path in $block.Paths) {
+                if ($path -like '*.disabled') { continue }
                 if ($recordedGameLoads[$path]) { $recordedGameLoads[$path] }
                 foreach ($gamePid in $liveInstances.Keys) {
                     $game = $liveInstances[$gamePid]
@@ -5586,7 +5592,8 @@ try {
                 elseif (@($block.Paths | Where-Object { $suspects[$_] -match '\((?:exact hash|class fingerprint|selected class match)\)$' }).Count) { 'Found on disk | catalog file or class comparison' }
                 else { 'Needs review | local scan evidence' }
             $findingEvidenceLabels[$block.Id] = $label
-            if ($findingEvidenceLabels.Count -le 12) { "$($block.Id) | $name | $label" }
+            $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
+            if ($findingEvidenceLabels.Count -le 12) { "$($block.Id) | $name$disabled | $label" }
         }
         if ($findingBlocks.Count -gt 12) { "Additional findings in details: $($findingBlocks.Count - 12)" }
         if (-not $findingBlocks.Count) { 'No file findings in the inspected sources.' }
@@ -5598,6 +5605,27 @@ try {
             }
         }
         "Coverage | Live modules: $liveStatus | Sysmon: $sysmonStatus | Flight Recorder: $jfrStatus"
+    )
+    $currentModSummary = @(
+        'Suspicious mods in current instance'
+        '-----------------------------------'
+        $currentMods = @(foreach ($block in $findingBlocks) {
+            foreach ($path in $block.Paths) {
+                if ($path -like '*.disabled' -or (-not $inventoryByFile.ContainsKey($path) -and $path -notmatch '\.(?:jar|zip)$')) { continue }
+                $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly)
+                if ($links.Count) {
+                    "$($block.Id) | $([IO.Path]::GetFileName($path))"
+                    foreach ($link in $links) { "  $link" }
+                }
+            }
+        })
+        if ($currentMods.Count) { $currentMods }
+        elseif (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) {
+            'No live Minecraft Java process identified.'
+        } else {
+            'No flagged archive tied to the running game by the available loader or JVM records.'
+        }
+        ''
     )
     $modReport = @(
         if ($Combined) {
@@ -5632,7 +5660,7 @@ try {
             foreach ($copy in ($block.Paths | Select-Object -Skip 1)) {
                 "  Identical copy: $copy"
                 foreach ($running in $runningTools[$copy]) { "    Running executable: $running" }
-                "    Last launch: $(Get-LatestModLogStatus $inventoryByFile[$copy])"
+                "    Latest log: $(Get-LatestModLogStatus $inventoryByFile[$copy])"
                 "    Current instance: $(Get-CurrentInstanceStatus $copy $inventoryByFile[$copy])"
                 foreach ($reason in ($suspects[$copy] | Where-Object { -not $suspects[$file].Contains($_) } | Sort-Object)) { "    Additional finding: $reason" }
                 foreach ($origin in (Get-ArchiveOriginSummary $copy $inventoryByFile[$copy])) { "    $origin" }
@@ -5653,7 +5681,8 @@ try {
                     Sort-Object SeenAt -Descending | Select-Object -First 1
             }
             if ($latest) {
-                "  Last launch seen: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource))"
+                $launchLabel = if ($file -like '*.disabled') { 'Last listing for this mod ID' } else { 'Last launch seen' }
+                "  ${launchLabel}: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource))"
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
             "  Latest log: $(Get-LatestModLogStatus $mod)"
@@ -5754,7 +5783,10 @@ try {
                     if ($mod -and $mod.Ids.Count) {
                         $latest = $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
                             Sort-Object SeenAt -Descending | Select-Object -First 1
-                        if ($latest) { "      Last launch seen: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource)) | $($latest.Source)" }
+                        if ($latest) {
+                            $launchLabel = if ($path -like '*.disabled') { 'Last listing for this mod ID' } else { 'Last launch seen' }
+                            "      ${launchLabel}: $(Format-LocalTimestamp $latest.SeenAt) ($($latest.DateSource)) | $($latest.Source)"
+                        }
                         "      Latest log: $(Get-LatestModLogStatus $mod)"
                     }
                     foreach ($origin in (Get-ArchiveOriginSummary $path $mod)) { "      $origin" }
@@ -6005,7 +6037,7 @@ try {
         "History    $($consoleHistory -join ' | ')"
     )
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances
         return
     }
@@ -6333,7 +6365,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $ticketExcerpt + @('') + $accountReport + @('') + $modReport + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport
