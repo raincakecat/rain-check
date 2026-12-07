@@ -561,14 +561,6 @@ $shippedSignatures = @{
     '027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11' = @{ Name = 'ThunderHack 1.7 for 1.21'; Kind = 'Jar'; Bytes = 6377588; Source = 'Pan4ur GitHub releases' }
     '0bdc2e7f1e1798d8b1dc1bd7ee96204f1fef8ce080a21544282c2c810f2d01fa' = @{ Name = 'Impact Java installer 0.9.5'; Kind = 'Jar'; Bytes = 2219638; Source = 'ImpactDevelopment Installer releases' }
     'e60e46352c711d876d38e5f413c7fc1037517bc03659a9aa86809fbe5882c9dd' = @{ Name = 'Impact Windows installer 0.9.5'; Kind = 'Standalone'; Bytes = 2505846; Source = 'ImpactDevelopment Installer releases' }
-    'a9ab7f084babf3a63cd778609d454654a364f6c1331085b1481aae81a4f162d4' = @{ Name = 'Horion 3.3.0'; Kind = 'Standalone'; Bytes = 1064448; Source = 'Horionclient GitHub releases' }
-    '904168e6601dd2151bea096d67bfe563afb1c5d4bdbcf1963e10dd4d917264ca' = @{ Name = 'Horion 3.2.5'; Kind = 'Standalone'; Bytes = 1024512; Source = 'Horionclient GitHub releases' }
-    'f2ed5fcc3bee0f56bc8b6fb80a7b7ef4159895020f64ca84577addad5ff0c359' = @{ Name = 'Horion 3.2.4'; Kind = 'Standalone'; Bytes = 1025024; Source = 'Horionclient GitHub releases' }
-    '4f61137445f8b50dc3dae876abfa7c18ea06a5560dd84807d7c1680fcaa1f0c2' = @{ Name = 'Borion v26.5X-beta1'; Kind = 'Standalone'; Bytes = 4022784; Source = 'Borion Updated GitHub releases' }
-    '972ab8cad9731b37b4f6f9af931a44ec2ac4dfedc4b943d75f163d4527984bce' = @{ Name = 'Borion v26.1X-beta4'; Kind = 'Standalone'; Bytes = 7104512; Source = 'Borion Updated GitHub releases' }
-    'f817a885da4dccbf2fca45dbce77e035a232956a8c31faeb3dad303ee0f84c4b' = @{ Name = 'Borion v26.X-release2'; Kind = 'Standalone'; Bytes = 7101952; Source = 'Borion Updated GitHub releases' }
-    'cec35a32a316ae68b97876de52223194af863526ee9102d841a84d6a5f74a35f' = @{ Name = 'Prax 1.2.7'; Kind = 'Standalone'; Bytes = 7588864; Source = 'Prax Client GitHub releases' }
-    '26ae9069f2c8ef56394dbd4bbd53763fe93936487a90e923618de65b67b6ff50' = @{ Name = 'Prax 1.2.6'; Kind = 'Standalone'; Bytes = 7500288; Source = 'Prax Client GitHub releases' }
 }
 $driveReadFailures = @{}
 function Get-DriveReadLimits {
@@ -969,8 +961,6 @@ namespace RainsAltChecker {
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
     $liveEvidence = [Collections.Generic.List[string]]::new()
-    $bedrockEvidence = [Collections.Generic.List[string]]::new()
-    $bedrockStatus = 'No running Windows Bedrock process found'
     $moduleChecks = @{}
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
@@ -1225,53 +1215,6 @@ namespace RainsAltChecker {
     } catch { $liveEvidence.Add('Live process information could not be read.') }
     $liveEvidence.Add('Loaded DLLs, agents, and process events are review evidence. Legitimate software can produce them.')
 
-    $nativeSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($signatures.Values |
-        Where-Object { $_.Kind -eq 'Standalone' -and $_.Bytes } | ForEach-Object Bytes))
-    $checkAllNativeSizes = @($signatures.Values | Where-Object { $_.Kind -eq 'Standalone' -and -not $_.Bytes }).Count -gt 0
-    $bedrockProcesses = @()
-    try { $bedrockProcesses = @(Get-Process -Name 'Minecraft.Windows' -ErrorAction SilentlyContinue) }
-    catch { $bedrockStatus = 'Process list unavailable' }
-    foreach ($process in $bedrockProcesses) {
-        if (-not $process) { continue }
-        $verifiedProcess = $null
-        try {
-            $started = $process.StartTime
-            $modules = @($process.Modules | Where-Object { $_.FileName -like '*.dll' } | Select-Object -First 1025)
-            if (-not $started -or -not $modules.Count) { throw 'Module enumeration was unavailable.' }
-            $heldMatches = [Collections.Generic.List[object]]::new()
-            $unreadable = 0
-            foreach ($module in ($modules | Select-Object -First 1024)) {
-                try {
-                    $file = Get-Item -LiteralPath $module.FileName -ErrorAction Stop
-                    if ($file.PSIsContainer -or (-not $checkAllNativeSizes -and -not $nativeSizes.Contains($file.Length))) { continue }
-                    $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
-                    $known = $signatures[$digest]
-                    if ($known.Kind -eq 'Standalone') {
-                        $heldMatches.Add([pscustomobject]@{ Name=$known.Name; Digest=$digest; Path=$file.FullName })
-                    }
-                } catch { $unreadable++ }
-            }
-            $verifiedProcess = Get-Process -Id $process.Id -ErrorAction Stop
-            if ($verifiedProcess.StartTime -ne $started) { throw 'Process ID changed.' }
-            $observed = Get-Date
-            $result = if ($unreadable -or $modules.Count -gt 1024) { 'Partial' } else { 'Checked' }
-            $bedrockEvidence.Add("Bedrock PID $($process.Id) | $result | observed $(Format-LocalTimestamp $observed) | DLL paths checked: $([Math]::Min($modules.Count,1024)) | unreadable paths: $unreadable")
-            if ($modules.Count -gt 1024) { $bedrockEvidence.Add('  Module limit reached (1,024 DLL paths).') }
-            if (-not $heldMatches.Count) { $bedrockEvidence.Add('  No catalog matches among the readable DLL files backing this process.') }
-            foreach ($match in $heldMatches) {
-                $bedrockEvidence.Add("  Loaded DLL path with exact on-disk SHA-256: $($match.Name) | $($match.Digest) | $($match.Path)")
-                Add-Timeline $observed 'Bedrock loaded DLL path with exact file hash' "$($match.Name) | $($match.Path)" "Live Bedrock PID $($process.Id)"
-            }
-        } catch {
-            $bedrockEvidence.Add("Bedrock PID $($process.Id) | Unavailable. DLL paths could not be read or the process changed.")
-        } finally {
-            if ($verifiedProcess -and $verifiedProcess -ne $process) { $verifiedProcess.Dispose() }
-            $process.Dispose()
-        }
-    }
-    if ($bedrockEvidence.Count) {
-        $bedrockStatus = if ($bedrockEvidence -match '\| (?:Unavailable|Partial)') { 'Some or all DLL path checks unavailable' } else { 'Loaded DLL paths checked' }
-    }
     Add-Type -AssemblyName System.IO.Compression
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
         $archiveIndicatorSource = @'
@@ -4091,7 +4034,7 @@ try {
 
     $sysmonStatus = 'Checked'
     $sysmonAccessStatus = 'No identified game starts with process GUIDs'
-    $gameGuids = @{}
+    $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $toolGuids = @{}
     $userBinEntryPattern = if ($userSid) { '^(?<drive>[A-Z]:\\)\$Recycle\.Bin\\' + [regex]::Escape($userSid) + '\\\$[IR][^\\\r\n|]+$' }
     try {
@@ -4104,9 +4047,7 @@ try {
                 $image = [string]$data['Image']
                 $guid = $data['ProcessGuid']
                 if ($image -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b') {
-                    $gameGuids[$guid] = 'Java'
-                } elseif ($image -match '\\Minecraft\.Windows\.exe$') {
-                    $gameGuids[$guid] = 'Bedrock'
+                    [void]$gameGuids.Add($guid)
                 }
                 $digest = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
                 $tool = if ($digest.Success) { $signatures[$digest.Groups[1].Value] }
@@ -4131,9 +4072,8 @@ try {
             $hashNote = if ($catalogMatch) { " | Exact historical hash: $($catalogMatch.Name)" } else { '' }
             if ($event.Id -eq 1 -and ((Test-TrackedPath $data['Image']) -or $catalogMatch.Kind -eq 'Standalone')) {
                 Add-History $event.Time $data['Image'] "Recorded process start$hashNote" 'Sysmon event 1'
-            } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.ContainsKey($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch.Kind -eq 'Standalone')) {
-                $edition = $gameGuids[$data['ProcessGuid']]
-                Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft process ($edition)$hashNote" 'Sysmon events 1 and 7'
+            } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.Contains($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch.Kind -eq 'Standalone')) {
+                Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft Java process$hashNote" 'Sysmon events 1 and 7'
             } elseif (($event.Id -eq 11 -and (Test-TrackedPath $data['TargetFilename'])) -or
                 ($event.Id -in 23,26 -and ((Test-TrackedPath $target -IncludeGameFiles) -or ($catalogMatch -and $target -match '^[A-Z]:\\[^\r\n|]+$')))) {
                 $action = if ($event.Id -eq 11) { 'File creation or overwrite recorded' } else { 'File deletion recorded' }
@@ -4159,12 +4099,11 @@ try {
                 $targetGuid = $fields['TargetProcessGuid']
                 $sourceGuid = $fields['SourceProcessGuid']
                 $sourcePath = [string]$fields['SourceImage']
-                if (-not $targetGuid -or -not $gameGuids.ContainsKey($targetGuid) -or $sourcePath -notmatch '^[A-Z]:\\[^|\r\n]+\.exe$') { continue }
+                if (-not $targetGuid -or -not $gameGuids.Contains($targetGuid) -or $sourcePath -notmatch '^[A-Z]:\\[^|\r\n]+\.exe$') { continue }
                 $tool = if ($sourceGuid) { $toolGuids[$sourceGuid] }
                 $identity = if ($tool) { "source matched $tool by recorded SHA-256" } elseif ([IO.Path]::GetFileNameWithoutExtension($sourcePath) -match $standaloneNames) { 'source filename lead' } else { continue }
-                $edition = $gameGuids[$targetGuid]
                 $action = if ($event.Id -eq 8) { 'Remote thread recorded' } else { 'Process access recorded' }
-                Add-History $event.TimeCreated $sourcePath "$action in Minecraft $edition ($identity; review evidence)" "Sysmon events 1 and $($event.Id)"
+                Add-History $event.TimeCreated $sourcePath "$action in Minecraft Java ($identity; review evidence)" "Sysmon events 1 and $($event.Id)"
             }
         } catch {
             $sysmonAccessStatus = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'No retained process access or remote-thread events' } else { 'Process access history unavailable' }
@@ -4465,8 +4404,6 @@ try {
         'Live process evidence'
         '---------------------'
         $liveEvidence.ToArray()
-        "Windows Bedrock DLL paths: $bedrockStatus"
-        $bedrockEvidence.ToArray()
         if ($jvmLogStatus) { "JVM class-load log: $jvmLogStatus" }
         if ($javaArchivePaths.Count) {
             "Local files referenced by Java arguments: $($javaArchivePaths.Count)"
