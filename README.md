@@ -6,7 +6,7 @@ Scans a Windows PC for local Minecraft Java account records, mods, and related t
 curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.cmd && call "%TEMP%\raincakes-checker.cmd"
 ```
 
-The scan saves a read-only `Raincake's Checker.log` in Downloads, prints its SHA-256, and selects the file in Explorer. Later runs get numbered filenames. Keep Minecraft open for live process checks. `run-cheats.cmd` starts the same scan.
+`run.cmd` is the launcher for the combined accounts and mods scan. It uses the Windows PowerShell included with Windows. The scan saves a read-only `Raincake's Checker.log` in Downloads, prints its SHA-256, and selects the file in Explorer. Later runs get numbered filenames. Keep Minecraft open for live process checks.
 
 The CMD launcher verifies the downloaded scanner against the published SHA-256 before it runs. The report lists drive read failures by drive. The report hash lets you compare the bytes of a shared copy with the original output. A report generated on a player's PC still depends on the files, processes, and Windows records visible there.
 
