@@ -60,7 +60,8 @@ function Get-TestTimeline {
     if ($timeline.Count -gt 60) { "Showing 60 of $($timeline.Count) entries." }
 }
 
-function Get-LiveEndStatus($Instances) {
+function Get-LiveEndStatus($Instances, [ref]$StillRunning) {
+    $StillRunning.Value = 0
     $checkedAt = Format-LocalTimestamp (Get-Date)
     ''
     'Live process recheck'
@@ -77,7 +78,7 @@ function Get-LiveEndStatus($Instances) {
                 if (-not $actualStart) { 'Incomplete. Final process start time unavailable.' }
                 elseif ([Math]::Abs(($actualStart.ToFileTimeUtc() - $instance.Start.ToFileTimeUtc())) -gt $instance.StartTolerance) {
                     'Incomplete. PID now belongs to a different process.'
-                } else { 'Same Minecraft process still running.' }
+                } else { $StillRunning.Value++; 'Same Minecraft process still running.' }
             } catch {
                 if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'Incomplete. Minecraft exited before the report was saved.' }
                 else { 'Incomplete. Could not verify the process at the end of the scan.' }
@@ -220,11 +221,14 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     $now = [DateTime]::UtcNow
     if (-not $Stage -and ($now - $script:lastStatusAt).TotalMilliseconds -lt 180) { return }
     $script:lastStatusAt = $now
-    $filled = [int][Math]::Floor($Percent / 5)
-    $status = '  {0,3}%  [{1}{2}]  {3}  {4}' -f $Percent, ('=' * $filled), ('.' * (20 - $filled)), $elapsed.Elapsed.ToString('hh\:mm\:ss'), $Message
+    $width = if ($interactive) {
+        try { [Math]::Max(1,[Console]::WindowWidth - 1) } catch { 79 }
+    } else { 79 }
+    $barLength = if ($width -lt 65) { 10 } else { 16 }
+    $filled = [int][Math]::Floor($Percent * $barLength / 100)
+    $status = '  {0,3}% [{1}{2}] {3}  {4}' -f $Percent, ('=' * $filled), ('.' * ($barLength - $filled)), $elapsed.Elapsed.ToString('hh\:mm\:ss'), $Message
     $color = if ($Percent -eq 100) { 'Green' } else { 'Cyan' }
     if ($interactive) {
-        $width = [Math]::Max(24, [Console]::WindowWidth - 1)
         if ($status.Length -gt $width) { $status = $status.Substring(0, $width) }
         Write-Host ("`r" + $status.PadRight([Math]::Min($width, [Math]::Max($script:lastStatusWidth, $status.Length)))) -NoNewline -ForegroundColor $color
         $script:lastStatusWidth = $status.Length
@@ -259,8 +263,26 @@ function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
     $currentPath
 }
 
-function Save-ScanReport([string]$ReportName, [string[]]$Report, [string]$ResultSummary) {
+function Wait-ScanProcess($Process,[int]$Timeout,[int]$Percent,[string]$Activity) {
+    if (-not $interactive) { return $Process.WaitForExit($Timeout) }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $remaining = [Math]::Max(0,$Timeout - [int]$clock.ElapsedMilliseconds)
+        if ($Process.WaitForExit([Math]::Min(500,$remaining))) { return $true }
+        if (-not $remaining) { return $false }
+        Show-ScanStatus $Percent "$Activity | $([int]$clock.Elapsed.TotalSeconds)s"
+    }
+}
+
+function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$ConsoleDetails, [hashtable]$LiveInstances) {
     Show-ScanStatus 99 'Saving report' -Stage
+    if ($null -ne $LiveInstances) {
+        $stillRunning = 0
+        $Report += @(Get-LiveEndStatus $LiveInstances ([ref]$stillRunning))
+        if ($LiveInstances.Count) {
+            $ConsoleDetails += "Recheck    $stillRunning/$($LiveInstances.Count) original Minecraft processes still verified"
+        }
+    }
     $encoding = [Text.UTF8Encoding]::new($false)
     $newline = [Environment]::NewLine
     $body = $encoding.GetBytes(($Report -join $newline) + $newline)
@@ -291,9 +313,11 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string]$Result
         $output.Dispose()
     }
     (Get-Item -LiteralPath $path).IsReadOnly = $true
-    Show-ScanStatus 100 'Done' -Stage
+    Show-ScanStatus 100 'Scan complete' -Stage
     if ($interactive) { Write-Host '' }
-    Write-Host ('  {0}  |  {1:0.0}s' -f $resultSummary, $elapsed.Elapsed.TotalSeconds) -ForegroundColor Green
+    Write-Host ''
+    foreach ($detail in $ConsoleDetails) { Write-Host "  $detail" }
+    Write-Host ''
     Write-Output "Saved read-only report to $path"
     Write-Output "SHA-256 (report content): $bodyFingerprint"
     Write-Output "SHA-256: $fingerprint"
@@ -751,7 +775,9 @@ namespace RainsAltChecker {
     while (-not $search.IsCompleted) {
         $percent = 2 + [int][Math]::Floor(62 * $scanner.Completed / [Math]::Max(1, $drives.Count))
         $activeDrives = @($scanner.Active.Keys | Sort-Object) -join ' '
-        Show-ScanStatus $percent "Scanning $activeDrives | $($scanner.Visited) folders"
+        $completion = "$($scanner.Completed)/$($drives.Count) drives"
+        $location = if ($activeDrives) { " | $activeDrives" } else { '' }
+        Show-ScanStatus $percent "Finding files | $completion | $($scanner.Visited) folders$location"
         Start-Sleep -Milliseconds 250
     }
     $null = $search.GetAwaiter().GetResult()
@@ -1007,7 +1033,8 @@ namespace RainsAltChecker {
         }
     }
     $moduleChecks = @{}
-    Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
+    $liveAgentOptions = 0
+    Show-ScanStatus 64 'Looking for running Minecraft' -Stage
     try {
         try {
             $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
@@ -1060,7 +1087,10 @@ namespace RainsAltChecker {
                 $liveEvidence.Add('Clean-launch baseline could not be read.')
             }
         }
+        $liveIndex = 0
         foreach ($game in $games) {
+            $liveIndex++
+            Show-ScanStatus 64 "Checking live game $liveIndex/$($games.Count)"
             $gamePid = [int]$game.ProcessId
             $observedAt = Get-Date
             $processStart = if ($game.CreationDate) { [datetime]$game.CreationDate }
@@ -1175,6 +1205,7 @@ namespace RainsAltChecker {
                 }
                 if ($option -eq '-jar') { break }
             }
+            $liveAgentOptions += $agentCount
             if (-not $agentCount) { $liveEvidence.Add('  No explicit Java agents in launch options.') }
             $gameStart = $null
             $process = $null
@@ -1205,7 +1236,11 @@ namespace RainsAltChecker {
                     $liveEvidence.Add("  DLL paths absent from clean-launch baseline: $($newPaths.Count)")
                     foreach ($path in ($newPaths | Select-Object -First 25)) { $liveEvidence.Add("    New path: $path") }
                 }
-                $moduleRecords = @(foreach ($path in ($modules.FileName | Sort-Object -Unique)) {
+                $moduleIndex = 0
+                $modulePaths = @($modules.FileName | Sort-Object -Unique)
+                $moduleRecords = @(foreach ($path in $modulePaths) {
+                    $moduleIndex++
+                    Show-ScanStatus 64 "Live game $liveIndex/$($games.Count) | DLLs $moduleIndex/$($modulePaths.Count)"
                     if (-not $liveModules.ContainsKey($path)) { $liveModules[$path] = @{} }
                     $liveModules[$path][$gamePid] = $moduleObserved
                     if (-not $moduleChecks.ContainsKey($path)) {
@@ -3463,7 +3498,7 @@ namespace RainsAltChecker {
             $files[$path] = [pscustomobject]@{ File = $reference.File; Inspect = $inspect; ModRoot = $modRoot; UnexpectedExtension = $false }
         }
     }
-    Show-ScanStatus 64 'Checking macro scripts' -Stage
+    Show-ScanStatus 65 'Looking for macro scripts and profiles' -Stage
     $logitechStatus = 'Settings database absent'
     if ($env:LOCALAPPDATA) {
         $logitechDirectory = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'LGHUB') -Force -ErrorAction SilentlyContinue
@@ -3529,7 +3564,11 @@ namespace RainsAltChecker {
     # Mask strings and inline comments without changing positions used to recognize command arguments.
     $ahkIgnoredText = [regex]::new('"(?:\x60.|""|[^"\x60])*"|''(?:\x60.|''''|[^''\x60])*''|(?<!\S);.*$')
     $ahkInputPattern = [regex]::new('(?i)(?<![\w.$])(?<cmd>ControlClick|ControlSendText|ControlSend|MouseClick|Click|SendInput|SendEvent|SendPlay|SendText|Send)\b')
-    foreach ($scriptPath in ($macroCandidates | Sort-Object -Unique)) {
+    $macroCandidates = @($macroCandidates | Sort-Object -Unique)
+    $macroIndex = 0
+    foreach ($scriptPath in $macroCandidates) {
+        $macroIndex++
+        Show-ScanStatus 65 "Checking macros | $macroIndex/$($macroCandidates.Count) files"
         try {
             $script = Get-Item -LiteralPath $scriptPath
             if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
@@ -3635,13 +3674,13 @@ namespace RainsAltChecker {
         } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
 
-    Show-ScanStatus 65 'Inspecting files' -Stage
+    Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
     $index = 0
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
         foreach ($candidate in ($files.Values | Sort-Object { $_.File.FullName })) {
             $index++
-            Show-ScanStatus (65 + [int][Math]::Floor(27 * $index / $files.Count)) "Inspecting files | $index/$($files.Count)"
+            Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
             $file = $candidate.File
             $path = $file.FullName
             $inventoryItem = $null
@@ -4046,7 +4085,7 @@ namespace RainsAltChecker {
                 foreach ($variable in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH') { $start.EnvironmentVariables.Remove($variable) }
                 $process = [Diagnostics.Process]::Start($start)
                 try {
-                    if (-not $process.WaitForExit(45000)) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
+                    if (-not (Wait-ScanProcess $process 45000 93 "Decompiling $($sourceReviews.Count) classes")) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
                     if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($outputZip)) { throw 'Decompiler could not create source output.' }
                 } finally { $process.Dispose() }
                 $sourceFile = [IO.File]::OpenRead($outputZip)
@@ -4095,10 +4134,13 @@ namespace RainsAltChecker {
         }
     }
 
-    Show-ScanStatus 94 'Checking launch history' -Stage
+    Show-ScanStatus 94 'Matching files to Minecraft launch logs' -Stage
+    $launchLogFolders = 0
     $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
     $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
     foreach ($folder in $logDirectories) {
+        $launchLogFolders++
+        Show-ScanStatus 94 "Matching launch logs | $launchLogFolders/$($logDirectories.Count) folders"
         if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
         $root = Split-Path -Parent $folder
         $wanted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -5007,7 +5049,7 @@ try {
             $arguments = '-d "{0}" -q --csv "{1}" --csvf prefetch.csv --co false --dt "yyyy-MM-ddTHH:mm:ss.fffffffK"' -f $inputDir,$scratch
             $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
             try {
-                if (-not $process.WaitForExit(25000)) { $process.Kill(); $process.WaitForExit(2000) | Out-Null; return 'Unavailable (PECmd timed out)' }
+                if (-not (Wait-ScanProcess $process 25000 96 'Reading Windows Prefetch')) { $process.Kill(); $process.WaitForExit(2000) | Out-Null; return 'Unavailable (PECmd timed out)' }
                 if ($process.ExitCode -ne 0) { return 'Unavailable (PECmd did not complete successfully)' }
             } finally { $process.Dispose() }
             $csv = Join-Path $scratch 'prefetch.csv'
@@ -5048,6 +5090,7 @@ try {
             }
         }
     }
+    Show-ScanStatus 96 'Reading Windows Prefetch' -Stage:$interactive
     $prefetchStatus = Read-PrefetchLaunches
     $pca = Join-Path $env:WINDIR 'appcompat\pca\PcaAppLaunchDic.txt'
     try {
@@ -5147,6 +5190,7 @@ try {
             $pipe.Dispose()
         }
     }
+    Show-ScanStatus 96 'Reading Windows BAM and Recycle Bin history' -Stage:$interactive
     $userSid = $null
     $bamStatus = 'Unavailable'
     try {
@@ -5235,6 +5279,7 @@ try {
         }
     } else { $binStates.Add('Current Windows user SID unavailable.') }
 
+    Show-ScanStatus 96 'Matching Windows process and file events' -Stage:$interactive
     $sysmonStatus = 'Checked'
     $sysmonAccessStatus = 'No identified game starts with process GUIDs'
     $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -5505,6 +5550,7 @@ try {
         else { 'Session overlap unknown (missing process endpoint)' }
     }
     $findingEvidenceLabels = @{}
+    $observedFlaggedArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $ticketExcerpt = @(
         'Ticket excerpt'
         '--------------'
@@ -5523,6 +5569,7 @@ try {
                     $modInfo = $inventoryByFile[$path]
                     if ($class -and ($class.DeclaredByPid -or ($modInfo.Root -and $modInfo.Root -eq $game.Root) -or
                         ($liveReferences.ContainsKey($path) -and $liveReferences[$path].ContainsKey($gamePid)))) {
+                        [void]$observedFlaggedArchives.Add($path)
                         [pscustomobject]@{ At=$class.At; Pid=$gamePid; Source='JVM class-load log' }
                     }
                 }
@@ -5908,10 +5955,58 @@ try {
             'Use -DetailedReport for class names and file evidence.'
         }
     )
-    $modSummary = "$($findingBlocks.Count) findings, $($reviewGroups.Count) generic review groups"
-    if ($javaAssetFindingCount) { $modSummary += ", $javaAssetFindingCount Java script or pack findings" }
+    $foundMacroFiles = @($macroEvidence | ForEach-Object Path | Sort-Object -Unique).Count
+    $consoleFindings = "Review     $($findingBlocks.Count) file groups | $javaAssetFindingCount packs or scripts | $foundMacroFiles macro files"
+    $liveGameCount = @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count
+    $observedGamePids = [Collections.Generic.HashSet[int]]::new()
+    $catalogDllCount = 0
+    $catalogDllNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in $liveModules.Keys) {
+        $observed = $false
+        foreach ($processId in $liveModules[$path].Keys) {
+            if ($liveInstances.ContainsKey($processId) -and -not $liveInstances[$processId].Invalid) {
+                [void]$observedGamePids.Add($processId)
+                $observed = $true
+            }
+        }
+        $module = $moduleChecks[$path]
+        if ($observed -and $module.Hash -and $signatures[$module.Hash].Kind -eq 'Standalone') {
+            $catalogDllCount++
+            [void]$catalogDllNames.Add(([IO.Path]::GetFileName($path) -replace '[\p{C}|]', ' '))
+        }
+    }
+    $consoleLive = if (-not $liveGameCount) { 'Live       No Minecraft Java process identified' }
+        elseif (-not $observedGamePids.Count) { "Live       Minecraft found ($liveGameCount) | DLL lists unavailable" }
+        else { "Live       DLL lists read for $($observedGamePids.Count)/$liveGameCount games" }
+    $consoleLoads = @(
+        if ($observedGamePids.Count) {
+            $names = @($catalogDllNames | Sort-Object | Select-Object -First 2)
+            $examples = if ($names.Count) { " ($($names -join ', '))" } else { '' }
+            "Catalog DLL matches: $catalogDllCount$examples"
+        }
+        if ($observedFlaggedArchives.Count) { "$($observedFlaggedArchives.Count) flagged Java archives loaded" }
+        if ($liveAgentOptions) { "$liveAgentOptions startup agent arguments" })
+    $consoleHistory = @(
+        if ($bamStatus -eq 'Read successfully') { 'BAM read' } else { 'BAM unavailable' }
+        if ($prefetchStatus -match '^(?:Parsed|No matching Prefetch files found)') { 'Prefetch checked' }
+        elseif ($Offline) { 'Prefetch skipped offline' }
+        else { 'Prefetch limited' }
+        switch ($sysmonStatus) {
+            'Checked' { 'Sysmon read' }
+            'No matching Windows events' { 'Sysmon no matching events' }
+            'Event log missing' { 'Sysmon log missing' }
+            default { 'Sysmon limited' }
+        }
+    )
+    $consoleDetails = @(
+        $consoleFindings
+        $consoleLive
+        if ($consoleLoads.Count) { "Observed   $($consoleLoads -join ' | ')" }
+        "History    $($consoleHistory -join ' | ')"
+    )
     if (-not $Combined) {
-        Save-ScanReport $title (@($modReport[0..3]) + @($ticketExcerpt) + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline) + @(Get-LiveEndStatus $liveInstances)) $modSummary
+        $completeReport = @($modReport[0..3]) + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        Save-ScanReport $title $completeReport $consoleDetails $liveInstances
         return
     }
     $issues = $accountIssues
@@ -5932,7 +6027,7 @@ foreach ($logs in $logDirectories) {
             foreach ($log in $gameLogs) {
                 $logIndex++
                 $fraction = ($folderIndex - 1 + $logIndex / $gameLogs.Count) / $logDirectories.Count
-                Show-ScanStatus (65 + [int][Math]::Floor(24 * $fraction)) "Reading logs | $folderIndex/$($logDirectories.Count) folders"
+                Show-ScanStatus (65 + [int][Math]::Floor(24 * $fraction)) "Reading account logs | folder $folderIndex/$($logDirectories.Count) | log $logIndex/$($gameLogs.Count)"
                 $file = $null
                 $stream = $null
                 $reader = $null
@@ -6238,8 +6333,12 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $ticketExcerpt + @('') + $accountReport + @('') + $modReport + @(Get-TestTimeline) + @(Get-LiveEndStatus $liveInstances)
-    $resultSummary += "  |  $modSummary"
-} else { $report = $accountReport }
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $ticketExcerpt + @('') + $accountReport + @('') + $modReport + @(Get-TestTimeline)
+    $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
+} else {
+    $report = $accountReport
+    $consoleDetails = @("Accounts   $resultSummary")
+}
 $progressSection = ''
-Save-ScanReport $title $report $resultSummary
+if ($Combined) { Save-ScanReport $title $report $consoleDetails $liveInstances }
+else { Save-ScanReport $title $report $consoleDetails }
