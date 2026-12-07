@@ -538,6 +538,10 @@ $shippedSignatures = @{
     'b3c89266882e1e7ff1eda4a23f710efd1db07a0722d9b6dcb51fed49b5d856f4' = @{ Name = 'Trouser Streak 1.7.0 for 26.2'; Kind = 'Jar'; Bytes = 951281; Source = 'etianl GitHub releases' }
     'b2d8a077d579dcb6e7eac99c8569491e127b7fd57d6463be27d63cf054b88ef4' = @{ Name = 'Meteor Rejects 0.3'; Kind = 'Jar'; Bytes = 3163659; Source = 'AntiCope GitHub releases' }
     '7aa5e6c22664eeea6f2927727c82c67206c29495eebbb2e3c29e8c134278d94f' = @{ Name = 'Meteor Rejects 0.3'; Kind = 'Jar'; Bytes = 3177032; Source = 'AntiCope GitHub releases' }
+    '0e07b9f2025755bf0819ac209d4c60f48b6d356e3a3418a269623f7d2b83ae59' = @{ Name = 'Raven XD 3.2'; Kind = 'Jar'; Bytes = 3850742; Source = 'Open-Raven GitHub releases' }
+    '13f5706b5c641a20d38ae1492b00b50bef79bcb171da2fad49506b4d47d6ddfd' = @{ Name = 'Raven XD 3.1'; Kind = 'Jar'; Bytes = 2225202; Source = 'Open-Raven GitHub releases' }
+    '3615d6316d47f27026d81e686ecd38bd6b7a375bd41fd65bb06769e3801a8aa3' = @{ Name = 'TrollHack 1.3.1'; Kind = 'Jar'; Bytes = 3970886; Source = 'Luna5ama GitHub releases' }
+    'b3643c9aff096fea917fa23f5600116b0d691a1dadb6f271faa2bb0322e3b47b' = @{ Name = 'CrossSine B47'; Kind = 'Jar'; Bytes = 18221191; Source = 'shxp3 GitHub releases' }
     '07f85d34845ca97ac56f4d11f79ecd33ed8bd21872df5903a856f7d74ec08122' = @{ Name = 'Seppuku 3.3.0'; Kind = 'Jar'; Bytes = 1637426; Source = 'SeppukuDevelopment GitHub releases' }
 }
 $driveReadFailures = @{}
@@ -1294,16 +1298,16 @@ namespace RainsAltChecker {
                 return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(summary.ToString())));
             }
         }
-        public static string ClassContentDigest(ZipArchive archive, int expectedCount) {
+        public static string ClassContentDigest(ZipArchive archive, HashSet<int> expectedCounts, int maxCount) {
             var classes = new List<ZipArchiveEntry>();
             long totalBytes = 0;
             foreach (var entry in archive.Entries) {
                 if (!entry.FullName.EndsWith(".class", StringComparison.Ordinal)) continue;
-                if (classes.Count == expectedCount || entry.Length < 4 || entry.Length > 512 * 1024 ||
+                if (classes.Count == maxCount || entry.Length < 4 || entry.Length > 1024 * 1024 ||
                     (totalBytes += entry.Length) > 64 * 1024 * 1024) return null;
                 classes.Add(entry);
             }
-            if (classes.Count != expectedCount) return null;
+            if (!expectedCounts.Contains(classes.Count)) return null;
             var hashes = new List<string>(classes.Count);
             using (var sha = SHA256.Create()) {
                 foreach (var entry in classes) {
@@ -1877,14 +1881,19 @@ namespace RainsAltChecker {
             else ReportMethodBehaviors(methods, tickTargets, hits);
             return hits.ToArray();
         }
-        public static bool[] FindPackages(ZipArchive archive, string[] prefixes) {
-            var found = new bool[prefixes.Length];
+        public static bool[] FindClassPaths(ZipArchive archive, string[] selectors) {
+            var found = new bool[selectors.Length];
             int remaining = found.Length;
             foreach (var entry in archive.Entries) {
                 string name = entry.FullName;
                 if (!name.EndsWith(".class", StringComparison.Ordinal)) continue;
-                for (int i = 0; i < prefixes.Length; i++) {
-                    if (found[i] || String.IsNullOrEmpty(prefixes[i]) || !name.StartsWith(prefixes[i], StringComparison.Ordinal)) continue;
+                for (int i = 0; i < selectors.Length; i++) {
+                    string selector = selectors[i];
+                    if (found[i] || String.IsNullOrEmpty(selector)) continue;
+                    bool matches = selector.EndsWith("/", StringComparison.Ordinal)
+                        ? name.StartsWith(selector, StringComparison.Ordinal)
+                        : name.Equals(selector, StringComparison.Ordinal);
+                    if (!matches) continue;
                     found[i] = true;
                     if (--remaining == 0) return found;
                 }
@@ -1946,12 +1955,24 @@ namespace RainsAltChecker {
         @{ Name = 'KAMI Blue'; Id = 'kamiblue'; Package = '' }
         @{ Name = 'GameSense'; Id = 'gamesense'; Package = 'com/gamesense/client/' }
         @{ Name = 'Seppuku'; Id = 'seppukumod'; Package = 'me/rigamortis/seppuku/' }
+        @{ Name = 'Raven XD'; Id = 'ravenxd' }
+        @{ Name = 'TrollHack'; Id = 'trollhack'; Entry = 'dev.luna5ama.TrollHackInit'; Package = 'dev/luna5ama/trollhack/' }
+        @{ Name = 'CrossSine'; Id = 'crosssine'; Class = 'net/ccbluex/liquidbounce/CrossSine.class' }
+        @{ Name = 'Wurst+2'; Id = 'wurstplus'; Package = 'me/travis/wurstplus/' }
+        @{ Name = 'OyVey'; Id = 'oyvey'; Entry = 'me.alpha432.oyvey.OyVey'; Class = 'me/alpha432/oyvey/OyVey.class' }
+        @{ Name = 'Phobos'; Id = ''; Class = 'me/earth/phobos/Phobos.class' }
     )
-    $prefixes = [string[]]@($catalog | ForEach-Object Package)
+    $classSelectors = [string[]]@($catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } })
+    $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $compiledReferences = @{
-        '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = 'Dqrkis official build (2026-12-06)'
+        '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = @{ Name = 'Dqrkis official build (2026-12-06)'; Classes = 2139 }
+        '1fc627cbc176f84544b9c5770181770b2d73a792ffa4779f74ea9a31b217c2b1' = @{ Name = 'Raven XD 3.2'; Classes = 945 }
+        '59b6fcb7b7efd580d1c8ba33e1ba9e91017a0a89469c865c395249e5e3e2cae8' = @{ Name = 'Raven XD 3.1'; Classes = 879 }
+        '4a88be05d3ab3d4d9860c9b77d2742f7e5f6a60d1f515cef3c9c23951c88b24f' = @{ Name = 'TrollHack 1.3.1'; Classes = 64 }
+        '5fb03154d606be00d695dfce0469c5ddb59edb092fa206ce05d8ba6d2747c75d' = @{ Name = 'CrossSine B47'; Classes = 7938 }
     }
-    $compiledReferenceClassCount = 2139
+    $compiledClassCounts = [Collections.Generic.HashSet[int]]::new([int[]]@($compiledReferences.Values.Classes))
+    $maxFingerprintClasses = ($compiledClassCounts | Measure-Object -Maximum).Maximum
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
@@ -2055,8 +2076,8 @@ namespace RainsAltChecker {
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
     $catalogRows = [string[]]@(
         @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
-        foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferenceClassCount,$digest,$compiledReferences[$digest]) -join '|' }
-        foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package) -join '|' }
+        foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferences[$digest].Classes,$digest,$compiledReferences[$digest].Name) -join '|' }
+        foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package,$rule.Class) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
         foreach ($rule in $standaloneRuleset) { @('Standalone',$rule.Name,$rule.Publisher,$rule.Product,$rule.Marker) -join '|' }
@@ -2353,9 +2374,9 @@ namespace RainsAltChecker {
                 if ($signatures.ContainsKey($nestedHash)) {
                     $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
                 } else {
-                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($nested,$compiledReferenceClassCount)
+                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($nested,$compiledClassCounts,$maxFingerprintClasses)
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
-                        $review.Add("Bundled class fingerprint match | $($compiledReferences[$digest]) in $location ($digest) | $OuterPath")
+                        $review.Add("Bundled class fingerprint match | $($compiledReferences[$digest].Name) in $location ($digest) | $OuterPath")
                     }
                 }
                 $publisherRelease = $publisherReleases[$nestedHash]
@@ -2379,9 +2400,13 @@ namespace RainsAltChecker {
                         if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
                     }
-                    $packages = [RainsAltChecker.ArchiveIndicators]::FindPackages($nested, $prefixes)
-                    for ($i = 0; $i -lt $packages.Length; $i++) {
-                        if ($packages[$i]) { $review.Add("Bundled client package indicator | $($catalog[$i].Name) in $location | $OuterPath") }
+                    $classMatches = [RainsAltChecker.ArchiveIndicators]::FindClassPaths($nested, $classSelectors)
+                    for ($i = 0; $i -lt $classMatches.Length; $i++) {
+                        if (-not $classMatches[$i]) { continue }
+                        $rule = $catalog[$i]
+                        if ($rule.Id -eq 'liquidbounce' -and $classMatches[$crossSineIndex]) { continue }
+                        if ($rule.Class) { $review.Add("Bundled client class indicator | $($rule.Name) in $location ($($rule.Class)) | $OuterPath") }
+                        else { $review.Add("Bundled client package indicator | $($rule.Name) in $location | $OuterPath") }
                     }
                 }
                 Inspect-NestedArchives $nested $OuterPath "$location > " ($Depth + 1) $Budget $nestedDeclared `
@@ -2611,9 +2636,9 @@ namespace RainsAltChecker {
                 }
                 $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
                 if (-not $exactMatch) {
-                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledReferenceClassCount)
+                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledClassCounts,$maxFingerprintClasses)
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
-                        $review.Add("Known compiled classes | $($compiledReferences[$digest]) | Classes SHA-256 $digest | $path")
+                        $review.Add("Known compiled classes | $($compiledReferences[$digest].Name) | Classes SHA-256 $digest | $path")
                     }
                 }
                 if (-not $candidate.Inspect) { continue }
@@ -2754,14 +2779,19 @@ namespace RainsAltChecker {
                 if ($described -match '\bremoves?\s+(?:the\s+)?(?:hidden\s+)?shield(?:\s+blocking)?\s+delay\b') {
                     $review.Add("Shield timing change | Declared mod behavior | $path")
                 }
-                $packageMatches = [RainsAltChecker.ArchiveIndicators]::FindPackages($archive, $prefixes)
+                $classMatches = [RainsAltChecker.ArchiveIndicators]::FindClassPaths($archive, $classSelectors)
                 $identified = $false
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
                     $signals = @()
                     if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
                     if ($rule.Entry -and $rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
-                    if ($packageMatches[$ruleIndex]) { $signals += "class package $($rule.Package)" }
+                    if ($classMatches[$ruleIndex]) {
+                        if ($rule.Class) { $signals += "class path $($rule.Class)" }
+                        elseif ($rule.Id -ne 'liquidbounce' -or (-not $classMatches[$crossSineIndex] -and 'crosssine' -cnotin $modIds)) {
+                            $signals += "class package $($rule.Package)"
+                        }
+                    }
                     if ($rule.Id -cin $modIds) { $identified = $true; $identifiers.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                     elseif ($signals.Count) { $identified = $true; $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                 }
@@ -3131,7 +3161,7 @@ namespace RainsAltChecker {
             '^Module names' { 'Class names resemble modules from multiple categories. The names do not establish what the code does.'; break }
             '\(exact hash\)$' { 'The file bytes match a SHA-256 in the catalog.'; break }
             '\(mod ID\)$' { 'The archive declares a cataloged mod ID. A manifest can copy that ID.'; break }
-            default { 'A class package or entrypoint matches a catalog rule and needs review.' }
+            default { 'A class path, package, or entrypoint matches a catalog rule and needs review.' }
         }
     }
     $suspects = @{}
