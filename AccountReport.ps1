@@ -1361,13 +1361,18 @@ namespace RainsAltChecker {
         }
 
         [Flags]
-        internal enum GameAction {
+        internal enum GameAction : long {
             None = 0, Tick = 1, Target = 2, Attack = 4, Use = 8, Slot = 16, Inventory = 32,
             Input = 64, Totem = 128, Reach = 256, AttributeWrite = 512, Movement = 1024, Aim = 2048,
             GamePacket = 4096, Send = 8192, TickRegister = 16384, TickHandler = 32768, CombatKey = 65536,
             PacketTypeCheck = 131072, Cancel = 262144, Crystal = 524288, Anchor = 1048576, Glowstone = 2097152,
             Offhand = 4194304, StackItem = 8388608, OffhandSwap = 16777216, PacketWrite = 33554432,
-            QueueAdd = 67108864, QueueTake = 134217728, TargetedAttack = 268435456, CallbackReturn = 536870912
+            QueueAdd = 67108864, QueueTake = 134217728, TargetedAttack = 268435456, CallbackReturn = 536870912,
+            RotationPacket = 1L << 30, VelocityPacket = 1L << 31, KeyRelease = 1L << 32,
+            BlockUse = 1L << 33, Below = 1L << 34, BlockState = 1L << 35, QuickMove = 1L << 36,
+            Container = 1L << 37, SlotRead = 1L << 38, Armor = 1L << 39,
+            DepthOff = 1L << 40, EntityList = 1L << 41, WorldOutline = 1L << 42,
+            CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49
         }
 
         internal sealed class MethodActions {
@@ -1506,7 +1511,18 @@ namespace RainsAltChecker {
                 type == "java/util/concurrent/ConcurrentLinkedDeque";
         }
 
-        private static GameAction IdentifyAction(string owner, string name, int opcode) {
+        private static bool IsVelocityPacket(string type) {
+            return type == "net/minecraft/class_2743" || type == "net/minecraft/network/packet/s2c/play/EntityVelocityUpdateS2CPacket" ||
+                type == "net/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket" ||
+                type == "net/minecraft/network/play/server/S12PacketEntityVelocity";
+        }
+
+        private static bool IsContainer(string type) {
+            return type == "net/minecraft/class_1707" || type == "net/minecraft/screen/GenericContainerScreenHandler" ||
+                type == "net/minecraft/world/inventory/ChestMenu" || type == "net/minecraft/inventory/ContainerChest";
+        }
+
+        private static GameAction IdentifyAction(string owner, string name, int opcode, int previousOpcode, int previousConstant) {
             if (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
                 owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable") {
                 if (name == "cancel") return GameAction.Cancel;
@@ -1519,7 +1535,47 @@ namespace RainsAltChecker {
                 if (name == "add" || name == "offer" || name == "addLast" || name == "offerLast") return GameAction.QueueAdd;
                 if (name == "poll" || name == "remove" || name == "pollFirst" || name == "removeFirst") return GameAction.QueueTake;
             }
+            if (opcode >= 182 && ((owner == "com/mojang/blaze3d/systems/RenderSystem" && name == "disableDepthTest") ||
+                (owner == "org/lwjgl/opengl/GL11" && name == "glDisable" && previousConstant == 2929))) return GameAction.DepthOff;
+            if (opcode >= 182 && ((owner == "com/mojang/blaze3d/systems/RenderSystem" && name == "enableDepthTest") ||
+                (owner == "org/lwjgl/opengl/GL11" && name == "glEnable" && previousConstant == 2929))) return GameAction.DepthOn;
             if (!owner.StartsWith("net/minecraft/", StringComparison.Ordinal)) return GameAction.None;
+            if (name == "<init>" && (owner.EndsWith("/PlayerMoveC2SPacket$LookAndOnGround", StringComparison.Ordinal) ||
+                owner.EndsWith("/PlayerMoveC2SPacket$Full", StringComparison.Ordinal) ||
+                owner.EndsWith("/ServerboundMovePlayerPacket$Rot", StringComparison.Ordinal) ||
+                owner.EndsWith("/ServerboundMovePlayerPacket$PosRot", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_2828$class_2831" || owner == "net/minecraft/class_2828$class_2830")) return GameAction.RotationPacket;
+            if (IsVelocityPacket(owner)) {
+                if (opcode == 181) return GameAction.PacketWrite | GameAction.VelocityPacket;
+                if (opcode >= 182 && (name == "getEntityId" || name == "getId" || name == "method_11818")) return GameAction.VelocityPacket | GameAction.EntityId;
+            }
+            if (opcode == 178 && (owner == "net/minecraft/class_1713" || owner.EndsWith("/SlotActionType", StringComparison.Ordinal) ||
+                owner.EndsWith("/ClickType", StringComparison.Ordinal)) && (name == "QUICK_MOVE" || name == "field_7794")) return GameAction.QuickMove;
+            if (opcode == 178 && (owner == "net/minecraft/class_1304" || owner.EndsWith("/EquipmentSlot", StringComparison.Ordinal)) &&
+                (name == "HEAD" || name == "CHEST" || name == "LEGS" || name == "FEET")) return GameAction.Armor;
+            if (opcode >= 182 && (owner == "net/minecraft/class_238" || owner.EndsWith("/Box", StringComparison.Ordinal) ||
+                owner.EndsWith("/AABB", StringComparison.Ordinal)) &&
+                (name == "expand" || name == "inflate" || name == "method_1014")) return GameAction.ExpandHitbox;
+            if (opcode >= 182 && (name == "getBoundingBox" || name == "method_5829") &&
+                (owner == "net/minecraft/class_1297" || owner.EndsWith("/Entity", StringComparison.Ordinal) ||
+                 owner.EndsWith("/PlayerEntity", StringComparison.Ordinal))) return GameAction.ReadHitbox;
+            if (opcode >= 182 && (owner == "net/minecraft/class_2338" || owner.EndsWith("/BlockPos", StringComparison.Ordinal)) &&
+                (name == "down" || name == "below" || name == "method_10074")) return GameAction.Below;
+            if (opcode >= 182 && (name == "getBlockState" || name == "method_8320") &&
+                (owner.StartsWith("net/minecraft/world/", StringComparison.Ordinal) || owner == "net/minecraft/class_638" ||
+                    owner == "net/minecraft/class_1922" || owner == "net/minecraft/class_1937" || owner.EndsWith("/ClientWorld", StringComparison.Ordinal))) return GameAction.BlockState;
+            if (opcode >= 182 && (owner == "net/minecraft/class_1703" || IsContainer(owner) ||
+                owner.EndsWith("/ScreenHandler", StringComparison.Ordinal) || owner.EndsWith("/AbstractContainerMenu", StringComparison.Ordinal)) &&
+                (name == "getSlot" || name == "method_7611")) return GameAction.SlotRead;
+            if (opcode >= 182 && (owner == "net/minecraft/class_638" || owner == "net/minecraft/class_1937" || owner == "net/minecraft/class_1924" ||
+                owner.EndsWith("/ClientWorld", StringComparison.Ordinal) || owner.EndsWith("/ClientLevel", StringComparison.Ordinal) ||
+                owner.EndsWith("/World", StringComparison.Ordinal) || owner.EndsWith("/Level", StringComparison.Ordinal)) &&
+                (name == "getPlayers" || name == "method_18456" || name == "players" || name == "getOtherEntities" || name == "getEntities")) return GameAction.EntityList;
+            if (opcode >= 182 && (owner == "net/minecraft/class_761" || owner == "net/minecraft/class_9974" ||
+                owner.EndsWith("/WorldRenderer", StringComparison.Ordinal) ||
+                owner.EndsWith("/LevelRenderer", StringComparison.Ordinal) || owner.EndsWith("/ShapeRenderer", StringComparison.Ordinal) ||
+                owner.EndsWith("/VertexRendering", StringComparison.Ordinal)) &&
+                (name == "drawBox" || name == "method_22981" || name == "method_62296" || name == "renderLineBox" || name == "drawOutline")) return GameAction.WorldOutline;
             if (opcode == 181 && IsGameplayPacket(owner)) return GameAction.PacketWrite;
             if ((owner == "net/minecraft/class_1304" || owner.EndsWith("/EquipmentSlot", StringComparison.Ordinal)) &&
                 opcode == 178 && (name == "OFFHAND" || name == "field_6171")) return GameAction.Offhand;
@@ -1542,6 +1598,8 @@ namespace RainsAltChecker {
                  owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
                 (name == "field_47759" || name == "ENTITY_INTERACTION_RANGE" || name == "PLAYER_ENTITY_INTERACTION_RANGE")) return GameAction.Reach;
             if (owner == "net/minecraft/class_310" || owner == "net/minecraft/client/MinecraftClient" || owner == "net/minecraft/client/Minecraft") {
+                if (opcode == 180 && (name == "player" || name == "field_1724")) return GameAction.LocalPlayer;
+                if (opcode == 181 && previousOpcode == 3 && (name == "itemUseCooldown" || name == "field_1752" || name == "rightClickDelay")) return GameAction.CooldownReset;
                 if (name == "field_1765" || name == "field_1692" || name == "crosshairTarget" || name == "targetedEntity" ||
                     name == "hitResult" || name == "crosshairPickEntity") return GameAction.Target;
                 if (name == "method_1536" || name == "doAttack" || name == "startAttack") return GameAction.Attack;
@@ -1550,8 +1608,8 @@ namespace RainsAltChecker {
             if (owner == "net/minecraft/class_636" || owner.EndsWith("/ClientPlayerInteractionManager", StringComparison.Ordinal) ||
                 owner.EndsWith("/MultiPlayerGameMode", StringComparison.Ordinal)) {
                 if (name == "method_2918" || name == "method_75407" || name == "attackEntity" || name == "attackWithPiercingWeapon" || name == "attack") return GameAction.Attack;
-                if (name == "method_2919" || name == "method_2896" || name == "interactItem" || name == "interactBlock" ||
-                    name == "useItem" || name == "useItemOn") return GameAction.Use;
+                if (name == "method_2896" || name == "interactBlock" || name == "useItemOn") return GameAction.Use | GameAction.BlockUse;
+                if (name == "method_2919" || name == "interactItem" || name == "useItem") return GameAction.Use;
                 if (name == "method_2906" || name == "clickSlot" || name == "handleInventoryMouseClick") return GameAction.Inventory;
             }
             if (owner == "net/minecraft/class_1661" || owner.EndsWith("/PlayerInventory", StringComparison.Ordinal) ||
@@ -1561,7 +1619,8 @@ namespace RainsAltChecker {
             }
             if ((owner == "net/minecraft/class_304" || owner.EndsWith("/KeyBinding", StringComparison.Ordinal) ||
                  owner.EndsWith("/KeyMapping", StringComparison.Ordinal)) &&
-                (name == "method_23481" || name == "setPressed" || name == "setDown" || name == "onKeyPressed")) return GameAction.Input;
+                (name == "method_23481" || name == "setPressed" || name == "setDown" || name == "onKeyPressed"))
+                return previousOpcode == 3 && name != "onKeyPressed" ? GameAction.Input | GameAction.KeyRelease : GameAction.Input;
             if ((owner == "net/minecraft/class_315" || owner.EndsWith("/GameOptions", StringComparison.Ordinal) ||
                  owner == "net/minecraft/client/Options") &&
                 (name == "field_1886" || name == "field_1904" || name == "attackKey" || name == "useKey" || name == "keyAttack" || name == "keyUse")) return GameAction.CombatKey;
@@ -1570,6 +1629,7 @@ namespace RainsAltChecker {
             if (owner == "net/minecraft/class_1297" || owner == "net/minecraft/class_746" || owner == "net/minecraft/class_1657" ||
                 owner.EndsWith("/Entity", StringComparison.Ordinal) || owner.EndsWith("/LocalPlayer", StringComparison.Ordinal) ||
                 owner.EndsWith("/ClientPlayerEntity", StringComparison.Ordinal) || owner.EndsWith("/PlayerEntity", StringComparison.Ordinal)) {
+                if (name == "getId" || name == "method_5628") return GameAction.EntityId;
                 if (name == "method_36456" || name == "method_36457" || name == "setYaw" || name == "setPitch" || name == "setYRot" || name == "setXRot") return GameAction.Aim;
                 if (name == "method_18799" || name == "method_18800" || name == "setVelocity" || name == "setDeltaMovement") return GameAction.Movement;
             }
@@ -1593,6 +1653,8 @@ namespace RainsAltChecker {
             if (length <= 0 || length > 65535 || length > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException("Invalid code length.");
             byte[] code = reader.ReadBytes(length);
             var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path, Owner = owner };
+            int previousOpcode = -1, previousConstant = -1;
+            bool depthDisabled = false;
             for (int i = 0; i < code.Length;) {
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
@@ -1604,12 +1666,15 @@ namespace RainsAltChecker {
                     string target = symbols.Text[symbols.A[signature]];
                     string type = symbols.Text[symbols.B[signature]];
                     if (targetOwner == null || target == null || type == null) throw new InvalidDataException("Invalid bytecode reference.");
-                    GameAction action = IdentifyAction(targetOwner, target, op);
+                    GameAction action = IdentifyAction(targetOwner, target, op, previousOpcode, previousConstant);
                     if (action == GameAction.Inventory &&
                         Has(method.Actions, GameAction.Totem | GameAction.Offhand | GameAction.StackItem))
                         method.Actions |= GameAction.OffhandSwap;
                     if (action == GameAction.Attack && Has(method.Actions, GameAction.Target)) method.Actions |= GameAction.TargetedAttack;
-                    if (action == GameAction.PacketWrite && name == "<init>") action = GameAction.None;
+                    if (action == GameAction.DepthOff) depthDisabled = true;
+                    if (action == GameAction.DepthOn) depthDisabled = false;
+                    if (action == GameAction.WorldOutline && depthDisabled) action |= GameAction.DepthOutline;
+                    if (Has(action, GameAction.PacketWrite) && name == "<init>") action = GameAction.None;
                     method.Actions |= action;
                     if ((op == 178 || op == 180) && type.Length > 2 && type[0] == 'L' && type[type.Length - 1] == ';' &&
                         IsQueue(type.Substring(1, type.Length - 2))) {
@@ -1632,7 +1697,11 @@ namespace RainsAltChecker {
                 } else if (op == 192 || op == 193) {
                     string type = symbols.Name((code[i + 1] << 8) | code[i + 2]);
                     if (IsGameplayPacket(type)) method.Actions |= GameAction.PacketTypeCheck;
+                    if (IsVelocityPacket(type)) method.Actions |= GameAction.VelocityPacket | GameAction.PacketTypeCheck;
+                    if (IsContainer(type)) method.Actions |= GameAction.Container;
                 }
+                previousOpcode = op;
+                previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
                 i = next;
             }
             return method;
@@ -1677,6 +1746,12 @@ namespace RainsAltChecker {
                             descriptor == "(Lnet/minecraftforge/event/TickEvent$ClientTickEvent;)V" ||
                             descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Pre;)V" ||
                             descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Post;)V") method.Actions |= GameAction.TickHandler;
+                        if (descriptor.IndexOf("Lnet/minecraft/network/packet/s2c/play/EntityVelocityUpdateS2CPacket;", StringComparison.Ordinal) >= 0 ||
+                            descriptor.IndexOf("Lnet/minecraft/network/protocol/game/ClientboundSetEntityMotionPacket;", StringComparison.Ordinal) >= 0 ||
+                            descriptor.IndexOf("Lnet/minecraft/class_2743;", StringComparison.Ordinal) >= 0) method.Actions |= GameAction.VelocityPacket | GameAction.PacketTypeCheck;
+                        if (descriptor.IndexOf("Lnet/minecraft/screen/GenericContainerScreenHandler;", StringComparison.Ordinal) >= 0 ||
+                            descriptor.IndexOf("Lnet/minecraft/world/inventory/ChestMenu;", StringComparison.Ordinal) >= 0 ||
+                            descriptor.IndexOf("Lnet/minecraft/class_1707;", StringComparison.Ordinal) >= 0) method.Actions |= GameAction.Container;
                         if (method.TickCallbacks != null && Has(method.Actions, GameAction.Tick | GameAction.TickRegister)) callbacks.UnionWith(method.TickCallbacks);
                         parsed.Add(method);
                     }
@@ -1727,6 +1802,27 @@ namespace RainsAltChecker {
             }
         }
 
+        private static void AddSpecificActions(MethodActions method, GameAction connected, List<string> signals, bool tick, bool packetFilter) {
+            GameAction direct = method.Actions;
+            if (tick && Has(direct, GameAction.Target | GameAction.RotationPacket | GameAction.Send) &&
+                (connected & (GameAction.Attack | GameAction.BlockUse)) != 0) signals.Add("SILENTROTATION");
+            if (Has(direct, GameAction.VelocityPacket) &&
+                (packetFilter || Has(direct, GameAction.PacketWrite) ||
+                 Has(direct, GameAction.LocalPlayer | GameAction.EntityId | GameAction.Movement))) signals.Add("VELOCITY");
+            if (tick && Has(direct, GameAction.CombatKey | GameAction.KeyRelease) &&
+                (direct & (GameAction.Attack | GameAction.Use)) != 0) signals.Add("INPUTREPLACE");
+            if (tick && Has(direct, GameAction.BlockState | GameAction.Below | GameAction.BlockUse) &&
+                (connected & (GameAction.Slot | GameAction.Aim)) != 0) signals.Add("SCAFFOLD");
+            if (tick && Has(direct, GameAction.Container | GameAction.SlotRead | GameAction.QuickMove | GameAction.Inventory))
+                signals.Add("CONTAINERTRANSFER");
+            if (tick && Has(direct, GameAction.Armor | GameAction.StackItem | GameAction.Inventory))
+                signals.Add("ARMOREEQUIP");
+            if (Has(direct, GameAction.DepthOutline | GameAction.EntityList)) signals.Add("ENTITYOVERLAY");
+            if (tick && Has(direct, GameAction.CooldownReset | GameAction.Use)) signals.Add("FASTUSE");
+            if (Has(direct, GameAction.ReadHitbox | GameAction.ExpandHitbox) &&
+                (Has(direct, GameAction.CallbackReturn) || (tick && Has(direct, GameAction.TargetedAttack)))) signals.Add("HITBOXCHANGE");
+        }
+
         private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
             var queueDrains = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             foreach (var method in methods.Values) {
@@ -1742,7 +1838,9 @@ namespace RainsAltChecker {
             if (tickTargets.Count == 0 && !Has(observed, GameAction.TickHandler) &&
                 !Has(observed, GameAction.Reach | GameAction.AttributeWrite) &&
                 !(Has(observed, GameAction.PacketTypeCheck) && (observed & (GameAction.Cancel | GameAction.CallbackReturn)) != 0) &&
-                !Has(observed, GameAction.PacketWrite)) return;
+                !Has(observed, GameAction.PacketWrite) && !Has(observed, GameAction.DepthOutline | GameAction.EntityList) &&
+                !Has(observed, GameAction.VelocityPacket | GameAction.Movement) &&
+                !Has(observed, GameAction.ReadHitbox | GameAction.ExpandHitbox | GameAction.CallbackReturn)) return;
             // Three synchronous passes keep cycles bounded and allow helpers in other classes of the same archive.
             for (int depth = 0; depth < 3; depth++) {
                 var next = new Dictionary<string, GameAction>(methods.Count, StringComparer.Ordinal);
@@ -1765,9 +1863,11 @@ namespace RainsAltChecker {
                 bool packetFilter = packetCallback && Has(method.Actions, GameAction.Cancel);
                 bool packetReturn = packetCallback && Has(method.Actions, GameAction.CallbackReturn);
                 bool packetWrite = Has(method.Actions, GameAction.PacketWrite);
-                if (!tick && !packetFilter && !packetReturn && !packetWrite && !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
-                string evidence = method.Path + "|" + method.Name;
                 var signals = new List<string>();
+                AddSpecificActions(method, flags, signals, tick, packetFilter);
+                if (!tick && !packetFilter && !packetReturn && !packetWrite && signals.Count == 0 &&
+                    !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
+                string evidence = method.Path + "|" + method.Name;
                 if (tick && Has(flags, GameAction.TargetedAttack)) signals.Add("TARGETEDATTACK");
                 else if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
                 if (tick && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
@@ -2212,6 +2312,15 @@ namespace RainsAltChecker {
         PACKETRETURN = 'Bytecode behavior: gameplay packet type check and changed callback return in one method'
         PACKETREPLAY = 'Bytecode behavior: gameplay packet cancellation with a shared queue and a separate send method'
         PACKETWRITE = 'Bytecode behavior: write to a gameplay packet field outside its constructor'
+        SILENTROTATION = 'Bytecode behavior: target-linked rotation packet send with connected combat or placement'
+        VELOCITY = 'Bytecode behavior: handling that can change or suppress an entity velocity update'
+        INPUTREPLACE = 'Bytecode behavior: combat key release and direct attack or use from a tick'
+        SCAFFOLD = 'Bytecode behavior: below-position and block-state checks with placement and aim or slot control'
+        CONTAINERTRANSFER = 'Bytecode behavior: container slot read and quick transfer from a tick'
+        ARMOREEQUIP = 'Bytecode behavior: armor and item checks with an inventory action from a tick'
+        ENTITYOVERLAY = 'Bytecode behavior: entity overlay drawn with depth testing disabled'
+        FASTUSE = 'Bytecode behavior: item-use cooldown cleared alongside automatic use'
+        HITBOXCHANGE = 'Bytecode behavior: entity hitbox expansion with a callback replacement or targeted attack'
         MACE = 'Mace references with combat control and automated slot or input signals in the same class'
         SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
         TOTEM = 'Totem reference and inventory action in the same class'
@@ -2250,6 +2359,11 @@ namespace RainsAltChecker {
             } | Select-Object -First 128)
         }
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
+    $packReferences = @{
+        '5a7bf90fef1f1c10935cc80db6331db9daae40bb35a2d5b47749a5c56d6cf201' = @{ Name='Pure Xray 3 for 26.3'; Bytes=1621153; Source='CurseForge file 10025165' }
+        'd6c325f080da68131508896558d5ea909b4ac4550bb963eabf411200c7f83e43' = @{ Name='Spectator Xray 1.2.1'; Bytes=43044; Source='Modrinth version uLQMkfCi' }
+    }
+    $packReferenceSizes = @($packReferences.Values.Bytes)
     $catalogRows = [string[]]@(
         @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
         foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferences[$digest].Classes,$digest,$compiledReferences[$digest].Name) -join '|' }
@@ -2258,6 +2372,7 @@ namespace RainsAltChecker {
         }
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package,$rule.Class) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|' }
+        foreach ($digest in $packReferences.Keys) { @('Resource pack',$digest,$packReferences[$digest].Name,$packReferences[$digest].Bytes,$packReferences[$digest].Source) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
         foreach ($rule in $standaloneRuleset) { @('Standalone',$rule.Name,$rule.Publisher,$rule.Product,$rule.Marker) -join '|' }
     )
@@ -2267,6 +2382,276 @@ namespace RainsAltChecker {
         $catalogFingerprint = [BitConverter]::ToString($catalogHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($catalogRows -join "`n"))).Replace('-', '')
     } finally { $catalogHasher.Dispose() }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+
+    function Read-GameAssetText([string]$Directory,[string]$Relative,$Zip,[int]$Limit = 65536) {
+        if ($Zip) {
+            $entry = $Zip.GetEntry($Relative)
+            if (-not $entry -or $entry.FullName -cne $Relative) { return }
+            if ($entry.Length -gt $Limit) { throw 'Asset exceeds the inspection limit.' }
+            $stream = $entry.Open()
+        } else {
+            $path = $Directory
+            foreach ($component in ($Relative -split '/')) {
+                if (-not $component -or $component -in '.','..' -or $component.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0) { return }
+                $path = Join-Path $path $component
+                $item = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+                if (-not $item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+            }
+            if ($item.PSIsContainer) { return }
+            if ($item.Length -gt $Limit) { throw 'Asset exceeds the inspection limit.' }
+            $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+        }
+        $reader = [IO.StreamReader]::new($stream)
+        try {
+            $buffer = [char[]]::new($Limit + 1)
+            $count = $reader.ReadBlock($buffer,0,$buffer.Length)
+            if ($count -gt $Limit) { throw 'Asset exceeds the inspection limit.' }
+            [string]::new($buffer,0,$count)
+        } finally { $reader.Dispose() }
+    }
+
+    function Test-SparsePackGeometry($Elements) {
+        if ($Elements -isnot [array] -or $Elements.Count -gt 64) { return $false }
+        if (-not $Elements.Count) { return $true }
+        # Sum projected face areas. Overlapping faces count twice, making the result conservative.
+        $axes = @{ north=@(0,1); south=@(0,1); east=@(1,2); west=@(1,2); up=@(0,2); down=@(0,2) }
+        $areas = @{}
+        foreach ($element in $Elements) {
+            if ($element.rotation -or @($element.from).Count -ne 3 -or @($element.to).Count -ne 3 -or -not $element.faces) { return $false }
+            $extent = @(for ($axis = 0; $axis -lt 3; $axis++) {
+                $from = [double]$element.from[$axis]
+                $to = [double]$element.to[$axis]
+                if ([double]::IsNaN($from) -or [double]::IsNaN($to) -or $from -lt 0 -or $to -gt 16 -or $to -lt $from) { return $false }
+                $to - $from
+            })
+            foreach ($face in $element.faces.PSObject.Properties) {
+                if (-not $axes.ContainsKey($face.Name)) { return $false }
+                $indices = $axes[$face.Name]
+                $areas[$face.Name] += $extent[$indices[0]] * $extent[$indices[1]]
+                if ($areas[$face.Name] -gt 64) { return $false }
+            }
+        }
+        $areas.Count -gt 0
+    }
+
+    function Find-HiddenPackModel([string]$Model,[string]$Directory,$Zip,[int]$Depth = 0) {
+        if ($Depth -ge 6 -or $Model -cnotmatch '^(?:(?<ns>[a-z0-9_.-]+):)?(?<rel>[a-z0-9_-]+(?:/[a-z0-9_.-]+)*)$') { return }
+        $namespace = if ($Matches.ns) { $Matches.ns } else { 'minecraft' }
+        $relative = $Matches.rel
+        $path = "assets/$namespace/models/$relative.json"
+        $raw = Read-GameAssetText $Directory $path $Zip
+        if (-not $raw) { return }
+        $data = $raw | ConvertFrom-Json
+        if ($data.PSObject.Properties['elements']) {
+            if (Test-SparsePackGeometry $data.elements) { $path }
+        } elseif ($data.parent -is [string]) {
+            Find-HiddenPackModel $data.parent $Directory $Zip ($Depth + 1)
+        }
+    }
+
+    function Get-CachedPackModel([string]$Model,[string]$Directory,$Zip,$ModelCache) {
+        if (-not $ModelCache.ContainsKey($Model)) { $ModelCache[$Model] = Find-HiddenPackModel $Model $Directory $Zip }
+        if ($ModelCache[$Model]) { $ModelCache[$Model] }
+    }
+
+    function Get-HiddenPackBlock([string]$Block,[string]$Directory,$Zip,$ModelCache) {
+        $state = Read-GameAssetText $Directory "assets/minecraft/blockstates/$Block.json" $Zip
+        if (-not $state) { return Get-CachedPackModel "minecraft:block/$Block" $Directory $Zip $ModelCache }
+        # PowerShell 5.1 cannot represent an empty JSON property name, which vanilla blockstates use.
+        $definition = ($state -replace '(?<=[{,])\s*""\s*:', '"__default_variant__":') | ConvertFrom-Json
+        if (-not $definition.variants -or $definition.multipart) { return }
+        $models = @(foreach ($variant in $definition.variants.PSObject.Properties) {
+            foreach ($item in @($variant.Value)) { $item.model }
+        })
+        if (-not $models.Count -or $models.Count -gt 24) { return }
+        $paths = @(foreach ($model in $models) {
+            $result = Get-CachedPackModel $model $Directory $Zip $ModelCache
+            if (-not $result) { return }
+            $result
+        })
+        if ($paths.Count) { $paths | Sort-Object -Unique }
+    }
+
+    $scriptEvents = 'tick|update|playerTick|attack|packet|clickBlock|move|movementInput|key'
+    $scriptMask = [regex]::new('/\*[\s\S]*?\*/|//[^\r\n]*|"(?:\\[\s\S]|[^"\\])*"|''(?:\\[\s\S]|[^''\\])*''|\x60(?:\\[\s\S]|[^\x60\\])*\x60',
+        [Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromSeconds(1))
+    $scriptHandler = [regex]::new(('\.\s*on\s*\(\s*["''](?<event>{0})["'']\s*,\s*(?:function(?:\s+[A-Za-z_$][\w$]*)?\s*\([^)]{{0,160}}\)|(?:\([^)]{{0,160}}\)|[A-Za-z_$][\w$]*)\s*=>)\s*\{{' -f $scriptEvents),
+        [Text.RegularExpressions.RegexOptions]::None,[TimeSpan]::FromSeconds(1))
+    $scriptRules = [ordered]@{
+        'direct attack' = '\b(?:attackEntity|doAttack|startAttack)\s*\('
+        'direct placement or item use' = '\b(?:interactBlock|useItemOn|doItemUse|startUseItem)\s*\('
+        'inventory interaction' = '\b(?:clickSlot|handleInventoryMouseClick)\s*\('
+        'game input change' = '\b(?:attackKey|useKey|keyAttack|keyUse)\s*\.\s*(?:setPressed|setDown)\s*\('
+        'rotation targeting' = '\b(?:RotationManager\s*\.\s*setRotationTarget)\s*\('
+        'packet send or suppression' = '\b(?:sendPacket|sendPacketSilently|cancelEvent|cancel)\s*\('
+    }
+    function Find-JavaScriptActions([string]$Source) {
+        $masked = $scriptMask.Replace($Source,[Text.RegularExpressions.MatchEvaluator]{
+            param($token)
+            $value = $token.Value
+            if ($value -cmatch ('^["''](?:{0})["'']$' -f $scriptEvents)) { return $value }
+            [regex]::Replace($value,'[^\r\n]',' ')
+        })
+        if ($masked -notmatch '\b(?:registerScript|registerModule)\s*\(') { return }
+        $reported = 0
+        foreach ($handler in $scriptHandler.Matches($masked)) {
+            if ($reported -ge 12) { break }
+            $start = $handler.Index + $handler.Length
+            $end = $start
+            $depth = 1
+            $limit = [Math]::Min($masked.Length,$start + 32768)
+            while ($depth -and $end -lt $limit) {
+                if ($masked[$end] -eq '{') { $depth++ }
+                elseif ($masked[$end] -eq '}') { $depth-- }
+                $end++
+            }
+            if ($depth) { continue }
+            $body = $masked.Substring($start,$end - $start - 1)
+            $event = $handler.Groups['event'].Value
+            foreach ($rule in $scriptRules.GetEnumerator()) {
+                $signal = [regex]::Match($body,$rule.Value)
+                if (-not $signal.Success) { continue }
+                if ($rule.Key -eq 'packet send or suppression' -and $event -ne 'packet' -and $signal.Value -match '^cancel') { continue }
+                $line = 1 + [regex]::Matches($masked.Substring(0,$start + $signal.Index),'\n').Count
+                [pscustomobject]@{ Event=$event; Line=$line; Action=$rule.Key }
+                if (++$reported -ge 12) { break }
+            }
+        }
+    }
+
+    $javaAssetEvidence = [Collections.Generic.List[string]]::new()
+    $javaAssetFindingCount = 0
+    $terrainBlocks = @('stone','deepslate','dirt','grass_block','cobblestone','netherrack','gravel','sand','granite','diorite','andesite','tuff','blackstone','basalt')
+    $oreBlocks = @('diamond_ore','deepslate_diamond_ore','iron_ore','deepslate_iron_ore','ancient_debris')
+    foreach ($root in $roots) {
+        $scriptHits = @{}
+        $scriptNamesSeen = @{}
+        foreach ($relative in 'LiquidBounce/scripts','config/LiquidBounce/scripts') {
+            $parent = Join-Path $root ($relative -split '/')[0]
+            $directory = Join-Path $root $relative
+            $parentItem = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+            $folder = Get-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+            if (-not $folder -or -not $folder.PSIsContainer -or $folder.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+                $parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            try {
+                $scripts = @(Get-ChildItem -LiteralPath $directory -File -Force -ErrorAction Stop |
+                    Where-Object { $_.Extension -in '.js','.mjs' } | Select-Object -First 129)
+                if ($scripts.Count -gt 128) { $issues.Add("Java script folder reached the 128-file inspection limit: $directory") }
+                foreach ($script in ($scripts | Select-Object -First 128)) {
+                    if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    $scriptNamesSeen[$script.Name] = 1 + [int]$scriptNamesSeen[$script.Name]
+                    try {
+                        $source = Read-GameAssetText $folder.FullName $script.Name $null 262144
+                        $actions = @(Find-JavaScriptActions $source)
+                        if ($actions.Count) {
+                            $scriptHits[$script.FullName] = $script.Name
+                            $javaAssetFindingCount++
+                            $javaAssetEvidence.Add("Java client script | $($script.FullName) | modified $(Format-LocalTimestamp $script.LastWriteTimeUtc)")
+                            foreach ($action in $actions) { $javaAssetEvidence.Add("  Line $($action.Line) | $($action.Event) handler | $($action.Action)") }
+                        }
+                    } catch { $issues.Add("Java client script could not be checked within scan limits: $($script.FullName)") }
+                }
+            } catch { $issues.Add("Java client script folder unreadable: $directory") }
+        }
+        $packFolder = Get-Item -LiteralPath (Join-Path $root 'resourcepacks') -Force -ErrorAction SilentlyContinue
+        $packHits = @{}
+        if ($packFolder -and $packFolder.PSIsContainer -and -not ($packFolder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            try {
+                $options = Read-GameAssetText $root 'options.txt' $null 1048576
+                $selected = [regex]::Match([string]$options,'(?m)^resourcePacks:(?<values>\[[^\r\n]*\])')
+                $selectedPacks = if ($selected.Success) { $selected.Groups['values'].Value | ConvertFrom-Json }
+            } catch { $selected = $null; $selectedPacks = $null; $issues.Add("Resource pack selection could not be read: $root") }
+            try {
+                $packs = @(Get-ChildItem -LiteralPath $packFolder.FullName -Force -ErrorAction Stop |
+                    Where-Object { $_.PSIsContainer -or $_.Extension -in '.zip','.jar' } | Select-Object -First 129)
+                if ($packs.Count -gt 128) { $issues.Add("Resource pack folder reached the 128-pack inspection limit: $root") }
+                foreach ($pack in ($packs | Select-Object -First 128)) {
+                    if ($pack.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    $zip = $null; $stream = $null
+                    try {
+                        if (-not $pack.PSIsContainer) {
+                            if ($pack.Length -gt 256MB) { throw 'Resource pack exceeds file size limit.' }
+                            $stream = [IO.File]::OpenRead($pack.FullName)
+                            $zip = [IO.Compression.ZipArchive]::new($stream,'Read',$true)
+                            if ($zip.Entries.Count -gt 50000) { throw 'Resource pack exceeds entry limit.' }
+                        }
+                        if (-not (Read-GameAssetText $pack.FullName 'pack.mcmeta' $zip)) { continue }
+                        $knownPack = $null
+                        $packDigest = $null
+                        if ($stream -and $pack.Length -in $packReferenceSizes) {
+                            $stream.Position = 0
+                            $packDigest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
+                            $knownPack = $packReferences[$packDigest]
+                        }
+                        $modelCache = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+                        $terrain = @(foreach ($block in $terrainBlocks) {
+                            $models = @(Get-HiddenPackBlock $block $pack.FullName $zip $modelCache)
+                            if ($models.Count) { "$block -> $($models -join ', ')" }
+                        })
+                        if ($terrain.Count -lt 4 -and -not $knownPack) { continue }
+                        $hiddenOres = @(foreach ($ore in $oreBlocks) {
+                            if (Get-HiddenPackBlock $ore $pack.FullName $zip $modelCache) { $ore }
+                        })
+                        if ($hiddenOres.Count -gt 1 -and -not $knownPack) { continue }
+                        $packHits[$pack.FullName] = "file/$($pack.Name)"
+                        $javaAssetFindingCount++
+                        $label = if ($knownPack) { "Known X-ray resource pack ($($knownPack.Name))" } else { 'Possible X-ray resource pack' }
+                        $javaAssetEvidence.Add("$label | $($pack.FullName) | modified $(Format-LocalTimestamp $pack.LastWriteTimeUtc)")
+                        if ($knownPack) { $javaAssetEvidence.Add("  Exact SHA-256 | $packDigest | $($knownPack.Source)") }
+                        $activation = 'Resource pack selection unavailable'
+                        if ($selected -and $selected.Success) {
+                            $activation = if ($packHits[$pack.FullName] -cin @($selectedPacks) -or $pack.Name -cin @($selectedPacks)) {
+                                'Listed in options.txt'
+                            } else { 'No matching selection in options.txt' }
+                        }
+                        $javaAssetEvidence.Add("  Selection | $activation")
+                        if ($terrain.Count -ge 4 -and $hiddenOres.Count -le 1) {
+                            $javaAssetEvidence.Add("  Empty or sparse geometry matched on $($terrain.Count) common terrain blocks and $($hiddenOres.Count) sampled ore blocks.")
+                            foreach ($evidence in ($terrain | Select-Object -First 8)) { $javaAssetEvidence.Add("  $evidence") }
+                        }
+                    } catch {
+                        $issues.Add("Resource pack could not be checked within scan limits: $($pack.FullName)")
+                    } finally {
+                        if ($zip) { $zip.Dispose() }
+                        if ($stream) { $stream.Dispose() }
+                    }
+                }
+            } catch { $issues.Add("Resource pack folder unreadable: $root") }
+        }
+        if ($scriptHits.Count -or $packHits.Count) {
+            try {
+                $log = Read-GameAssetText $root 'logs/latest.log' $null 4194304
+                if (-not $log) { continue }
+                $latestPacks = @()
+                $scriptLoads = @{}
+                $lineNumber = 0
+                foreach ($line in ($log -split '\r?\n')) {
+                    $lineNumber++
+                    $clock = [regex]::Match($line,'^\[(\d{2}:\d{2}:\d{2})\]')
+                    $logClock = if ($clock.Success) { " | log time $($clock.Groups[1].Value)" } else { '' }
+                    if ($line -match '\bReloading ResourceManager:\s*(?<packs>.+)$') {
+                        $latestPacks = @($Matches.packs -split ',\s*')
+                        $packLine = $lineNumber
+                        $packClock = $logClock
+                    }
+                    if ($line -match '\b(?:Loaded script|Successfully loaded script)\s*:?\s*["'']?(?<name>[^"''\r\n|\\/]+\.(?:js|mjs))["'']?\s*$') {
+                        $scriptLoads[$Matches.name.Trim()] = [pscustomobject]@{ Line=$lineNumber; Clock=$logClock }
+                    }
+                }
+                foreach ($path in $packHits.Keys) {
+                    if ($packHits[$path] -cin $latestPacks) { $javaAssetEvidence.Add("Pack listed in latest resource reload | $path | latest.log line $packLine$packClock") }
+                }
+                foreach ($path in $scriptHits.Keys) {
+                    $name = $scriptHits[$path]
+                    if ($scriptLoads.ContainsKey($name) -and $scriptNamesSeen[$name] -eq 1) {
+                        $record = $scriptLoads[$name]
+                        $javaAssetEvidence.Add("Script load line in latest log | $path | latest.log line $($record.Line)$($record.Clock)")
+                    }
+                }
+            } catch { $issues.Add("Java asset load records could not be checked within scan limits: $root") }
+        }
+    }
+
     $weaponConfigEvidence = @(foreach ($root in $roots) {
         foreach ($relative in 'config\macecore.json','config\spearcore\spear_config.toml','spearcore\spear_config.toml') {
             $path = Join-Path $root $relative
@@ -4213,6 +4598,7 @@ try {
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives." }
         ''
+        if ($javaAssetFindingCount) { "Java script or resource pack findings: $javaAssetFindingCount. See Java scripts and resource packs." }
         "Findings that need review ($($findingPaths.Count))"
         '-----------------------------'
         if (-not $findingPaths.Count) { 'No catalog matches or specific behavior indicators in inspected files.' }
@@ -4380,6 +4766,13 @@ try {
             $streamEvidence.ToArray()
         }
         ''
+        if ($javaAssetEvidence.Count) {
+            'Java scripts and resource packs'
+            '-------------------------------'
+            $javaAssetEvidence.ToArray()
+            'A file match, options entry, or load line does not establish that a feature was used in a match.'
+            ''
+        }
         'Macro evidence'
         '--------------'
         if ($FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
@@ -4472,6 +4865,7 @@ try {
         }
     )
     $modSummary = "$($findingPaths.Count) findings, $($reviewGroups.Count) generic review groups"
+    if ($javaAssetFindingCount) { $modSummary += ", $javaAssetFindingCount Java script or pack findings" }
     if (-not $Combined) {
         Save-ScanReport $title ($modReport + @(Get-TestTimeline) + @(Get-LiveEndStatus $liveInstances)) $modSummary
         return
