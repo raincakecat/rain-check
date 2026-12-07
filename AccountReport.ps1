@@ -966,7 +966,11 @@ namespace RainsAltChecker {
             [void]$javaPathNotes.Add("Referenced Java path unavailable: $local")
         }
     }
+    $signatures = $shippedSignatures.Clone()
+    foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
     $liveEvidence = [Collections.Generic.List[string]]::new()
+    $bedrockEvidence = [Collections.Generic.List[string]]::new()
+    $bedrockStatus = 'No running Windows Bedrock process found'
     $moduleChecks = @{}
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
@@ -1179,7 +1183,7 @@ namespace RainsAltChecker {
                 foreach ($module in $moduleRecords) {
                     $notes = @(if ($module.Signature -ne 'Valid') { "Review: signature $($module.Signature)" } else { 'Valid signature' })
                     $expected = if ($baselinePaths) { $baselinePaths[$module.Path] }
-                    $known = if ($module.Hash) { $configuredSignatures[$module.Hash] }
+                    $known = if ($module.Hash) { $signatures[$module.Hash] }
                     if ($known.Kind -eq 'Standalone') { $notes += "Exact catalog hash: $($known.Name)" }
                     if (-not $module.Hash) { $notes += 'File hash unavailable' }
                     elseif ($expected -and $module.Hash -ne $expected) { $notes += 'Review: SHA-256 differs from clean baseline' }
@@ -1221,6 +1225,53 @@ namespace RainsAltChecker {
     } catch { $liveEvidence.Add('Live process information could not be read.') }
     $liveEvidence.Add('Loaded DLLs, agents, and process events are review evidence. Legitimate software can produce them.')
 
+    $nativeSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($signatures.Values |
+        Where-Object { $_.Kind -eq 'Standalone' -and $_.Bytes } | ForEach-Object Bytes))
+    $checkAllNativeSizes = @($signatures.Values | Where-Object { $_.Kind -eq 'Standalone' -and -not $_.Bytes }).Count -gt 0
+    $bedrockProcesses = @()
+    try { $bedrockProcesses = @(Get-Process -Name 'Minecraft.Windows' -ErrorAction SilentlyContinue) }
+    catch { $bedrockStatus = 'Process list unavailable' }
+    foreach ($process in $bedrockProcesses) {
+        if (-not $process) { continue }
+        $verifiedProcess = $null
+        try {
+            $started = $process.StartTime
+            $modules = @($process.Modules | Where-Object { $_.FileName -like '*.dll' } | Select-Object -First 1025)
+            if (-not $started -or -not $modules.Count) { throw 'Module enumeration was unavailable.' }
+            $heldMatches = [Collections.Generic.List[object]]::new()
+            $unreadable = 0
+            foreach ($module in ($modules | Select-Object -First 1024)) {
+                try {
+                    $file = Get-Item -LiteralPath $module.FileName -ErrorAction Stop
+                    if ($file.PSIsContainer -or (-not $checkAllNativeSizes -and -not $nativeSizes.Contains($file.Length))) { continue }
+                    $digest = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+                    $known = $signatures[$digest]
+                    if ($known.Kind -eq 'Standalone') {
+                        $heldMatches.Add([pscustomobject]@{ Name=$known.Name; Digest=$digest; Path=$file.FullName })
+                    }
+                } catch { $unreadable++ }
+            }
+            $verifiedProcess = Get-Process -Id $process.Id -ErrorAction Stop
+            if ($verifiedProcess.StartTime -ne $started) { throw 'Process ID changed.' }
+            $observed = Get-Date
+            $result = if ($unreadable -or $modules.Count -gt 1024) { 'Partial' } else { 'Checked' }
+            $bedrockEvidence.Add("Bedrock PID $($process.Id) | $result | observed $(Format-LocalTimestamp $observed) | DLL paths checked: $([Math]::Min($modules.Count,1024)) | unreadable paths: $unreadable")
+            if ($modules.Count -gt 1024) { $bedrockEvidence.Add('  Module limit reached (1,024 DLL paths).') }
+            if (-not $heldMatches.Count) { $bedrockEvidence.Add('  No catalog matches among the readable DLL files backing this process.') }
+            foreach ($match in $heldMatches) {
+                $bedrockEvidence.Add("  Loaded DLL path with exact on-disk SHA-256: $($match.Name) | $($match.Digest) | $($match.Path)")
+                Add-Timeline $observed 'Bedrock loaded DLL path with exact file hash' "$($match.Name) | $($match.Path)" "Live Bedrock PID $($process.Id)"
+            }
+        } catch {
+            $bedrockEvidence.Add("Bedrock PID $($process.Id) | Unavailable. DLL paths could not be read or the process changed.")
+        } finally {
+            if ($verifiedProcess -and $verifiedProcess -ne $process) { $verifiedProcess.Dispose() }
+            $process.Dispose()
+        }
+    }
+    if ($bedrockEvidence.Count) {
+        $bedrockStatus = if ($bedrockEvidence -match '\| (?:Unavailable|Partial)') { 'Some or all DLL path checks unavailable' } else { 'Loaded DLL paths checked' }
+    }
     Add-Type -AssemblyName System.IO.Compression
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
         $archiveIndicatorSource = @'
@@ -1371,7 +1422,9 @@ namespace RainsAltChecker {
             None = 0, Tick = 1, Target = 2, Attack = 4, Use = 8, Slot = 16, Inventory = 32,
             Input = 64, Totem = 128, Reach = 256, AttributeWrite = 512, Movement = 1024, Aim = 2048,
             GamePacket = 4096, Send = 8192, TickRegister = 16384, TickHandler = 32768, CombatKey = 65536,
-            PacketTypeCheck = 131072, Cancel = 262144, Crystal = 524288, Anchor = 1048576, Glowstone = 2097152
+            PacketTypeCheck = 131072, Cancel = 262144, Crystal = 524288, Anchor = 1048576, Glowstone = 2097152,
+            Offhand = 4194304, StackItem = 8388608, OffhandSwap = 16777216, PacketWrite = 33554432,
+            QueueAdd = 67108864, QueueTake = 134217728, TargetedAttack = 268435456, CallbackReturn = 536870912
         }
 
         internal sealed class MethodActions {
@@ -1379,6 +1432,7 @@ namespace RainsAltChecker {
             public GameAction Actions;
             public List<string> Calls;
             public List<int> TickCallbacks;
+            public List<string> QueueFields;
         }
 
         public sealed class CombatGraph {
@@ -1412,7 +1466,7 @@ namespace RainsAltChecker {
                 GameAction flags = prior | current.Actions;
                 if (crossed) {
                     string kind = null;
-                    if (Has(flags, GameAction.Totem | GameAction.Inventory) && Has(current.Actions, GameAction.Inventory)) kind = "automatic totem equip";
+                    if (Has(current.Actions, GameAction.OffhandSwap)) kind = "totem inventory action with an offhand check";
                     else if (Has(flags, GameAction.Target | GameAction.Anchor | GameAction.Glowstone | GameAction.Slot | GameAction.Use) &&
                         Has(current.Actions, GameAction.Use)) kind = "targeted anchor and glowstone interaction";
                     else if (Has(flags, GameAction.Target) && (current.Actions & (GameAction.Attack | GameAction.Use)) != 0)
@@ -1494,14 +1548,43 @@ namespace RainsAltChecker {
             return i + 1;
         }
 
+        private static bool IsGameplayPacket(string type) {
+            return type != null && (type.StartsWith("net/minecraft/network/packet/c2s/play/", StringComparison.Ordinal) ||
+                type.StartsWith("net/minecraft/network/packet/s2c/play/", StringComparison.Ordinal) ||
+                type.StartsWith("net/minecraft/network/protocol/game/Serverbound", StringComparison.Ordinal) ||
+                type.StartsWith("net/minecraft/network/protocol/game/Clientbound", StringComparison.Ordinal) ||
+                type == "net/minecraft/class_2824" || type == "net/minecraft/class_2813" || type == "net/minecraft/class_2886" ||
+                type == "net/minecraft/class_2868" || type == "net/minecraft/class_2828");
+        }
+
+        private static bool IsQueue(string type) {
+            return type == "java/util/Queue" || type == "java/util/Deque" || type == "java/util/ArrayDeque" ||
+                type == "java/util/LinkedList" || type == "java/util/concurrent/ConcurrentLinkedQueue" ||
+                type == "java/util/concurrent/ConcurrentLinkedDeque";
+        }
+
         private static GameAction IdentifyAction(string owner, string name, int opcode) {
-            if ((owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
-                 owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable") &&
-                (name == "cancel" || name == "setReturnValue")) return GameAction.Cancel;
+            if (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
+                owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable") {
+                if (name == "cancel") return GameAction.Cancel;
+                if (name == "setReturnValue") return GameAction.CallbackReturn;
+            }
             if (owner == "net/fabricmc/fabric/api/event/Event" && name == "register") return GameAction.TickRegister;
             if (owner == "net/fabricmc/fabric/api/client/event/lifecycle/v1/ClientTickEvents" &&
                 (name == "START_CLIENT_TICK" || name == "END_CLIENT_TICK")) return GameAction.Tick;
+            if (opcode >= 182 && IsQueue(owner)) {
+                if (name == "add" || name == "offer" || name == "addLast" || name == "offerLast") return GameAction.QueueAdd;
+                if (name == "poll" || name == "remove" || name == "pollFirst" || name == "removeFirst") return GameAction.QueueTake;
+            }
             if (!owner.StartsWith("net/minecraft/", StringComparison.Ordinal)) return GameAction.None;
+            if (opcode == 181 && IsGameplayPacket(owner)) return GameAction.PacketWrite;
+            if ((owner == "net/minecraft/class_1304" || owner.EndsWith("/EquipmentSlot", StringComparison.Ordinal)) &&
+                opcode == 178 && (name == "OFFHAND" || name == "field_6171")) return GameAction.Offhand;
+            if (opcode >= 182 && (name == "getOffHandStack" || name == "getOffhandItem" || name == "method_6079"))
+                return GameAction.Offhand;
+            if ((owner == "net/minecraft/class_1799" || owner.EndsWith("/ItemStack", StringComparison.Ordinal)) &&
+                opcode >= 182 && (name == "getItem" || name == "isOf" || name == "is" || name == "method_7909" ||
+                                  name == "method_31574")) return GameAction.StackItem;
             bool write = opcode == 179 || opcode == 181;
             if ((owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") &&
                 (name == "field_8288" || name == "TOTEM_OF_UNDYING")) return GameAction.Totem;
@@ -1578,7 +1661,19 @@ namespace RainsAltChecker {
                     string target = symbols.Text[symbols.A[signature]];
                     string type = symbols.Text[symbols.B[signature]];
                     if (targetOwner == null || target == null || type == null) throw new InvalidDataException("Invalid bytecode reference.");
-                    method.Actions |= IdentifyAction(targetOwner, target, op);
+                    GameAction action = IdentifyAction(targetOwner, target, op);
+                    if (action == GameAction.Inventory &&
+                        Has(method.Actions, GameAction.Totem | GameAction.Offhand | GameAction.StackItem))
+                        method.Actions |= GameAction.OffhandSwap;
+                    if (action == GameAction.Attack && Has(method.Actions, GameAction.Target)) method.Actions |= GameAction.TargetedAttack;
+                    if (action == GameAction.PacketWrite && name == "<init>") action = GameAction.None;
+                    method.Actions |= action;
+                    if ((op == 178 || op == 180) && type.Length > 2 && type[0] == 'L' && type[type.Length - 1] == ';' &&
+                        IsQueue(type.Substring(1, type.Length - 2))) {
+                        if (method.QueueFields == null) method.QueueFields = new List<string>();
+                        string field = targetOwner + "." + target;
+                        if (method.QueueFields.Count < 8 && !method.QueueFields.Contains(field)) method.QueueFields.Add(field);
+                    }
                     if (op >= 182 && !targetOwner.StartsWith("java/", StringComparison.Ordinal) && !targetOwner.StartsWith("net/minecraft/", StringComparison.Ordinal)) {
                         if (method.Calls == null) method.Calls = new List<string>();
                         if (method.Calls.Count < 48) method.Calls.Add(targetOwner + "." + target + type);
@@ -1593,10 +1688,7 @@ namespace RainsAltChecker {
                     }
                 } else if (op == 192 || op == 193) {
                     string type = symbols.Name((code[i + 1] << 8) | code[i + 2]);
-                    if (type != null && (type.StartsWith("net/minecraft/network/packet/c2s/play/", StringComparison.Ordinal) ||
-                        type.StartsWith("net/minecraft/network/protocol/game/Serverbound", StringComparison.Ordinal) ||
-                        type == "net/minecraft/class_2824" || type == "net/minecraft/class_2813" || type == "net/minecraft/class_2886" ||
-                        type == "net/minecraft/class_2868" || type == "net/minecraft/class_2828")) method.Actions |= GameAction.PacketTypeCheck;
+                    if (IsGameplayPacket(type)) method.Actions |= GameAction.PacketTypeCheck;
                 }
                 i = next;
             }
@@ -1675,9 +1767,11 @@ namespace RainsAltChecker {
         private static GameAction BehaviorActions(string behavior) {
             switch (behavior) {
                 case "TICKATTACK": return GameAction.Target | GameAction.Attack;
+                case "TARGETEDATTACK": return GameAction.TargetedAttack;
                 case "CRYSTALCOMBAT": return GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack;
                 case "ANCHORCOMBAT": return GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use;
                 case "TICKTOTEM": return GameAction.Totem | GameAction.Inventory;
+                case "OFFHANDSWAP": return GameAction.OffhandSwap;
                 case "TICKSWAP": return GameAction.Slot | GameAction.Attack | GameAction.Use | GameAction.Input | GameAction.Target;
                 case "TICKINPUT": return GameAction.CombatKey | GameAction.Input | GameAction.Target;
                 case "AIMATTACK": return GameAction.Aim | GameAction.Target | GameAction.Attack;
@@ -1685,11 +1779,17 @@ namespace RainsAltChecker {
                 case "MOVECOMBAT": return GameAction.Movement | GameAction.Target | GameAction.Attack;
                 case "TICKPACKET": return GameAction.GamePacket | GameAction.Send;
                 case "PACKETFILTER": return GameAction.PacketTypeCheck | GameAction.Cancel;
+                case "PACKETRETURN": return GameAction.PacketTypeCheck | GameAction.CallbackReturn;
                 default: return GameAction.None;
             }
         }
 
         private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
+            var queueDrains = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
+            foreach (var method in methods.Values) {
+                if (method.QueueFields == null || !Has(method.Actions, GameAction.QueueTake | GameAction.Send)) continue;
+                foreach (string field in method.QueueFields) queueDrains[field] = method;
+            }
             var actions = new Dictionary<string, GameAction>(StringComparer.Ordinal);
             GameAction observed = GameAction.None;
             foreach (var method in methods.Values) {
@@ -1697,7 +1797,9 @@ namespace RainsAltChecker {
                 observed |= method.Actions;
             }
             if (tickTargets.Count == 0 && !Has(observed, GameAction.TickHandler) &&
-                !Has(observed, GameAction.Reach | GameAction.AttributeWrite) && !Has(observed, GameAction.PacketTypeCheck | GameAction.Cancel)) return;
+                !Has(observed, GameAction.Reach | GameAction.AttributeWrite) &&
+                !(Has(observed, GameAction.PacketTypeCheck) && (observed & (GameAction.Cancel | GameAction.CallbackReturn)) != 0) &&
+                !Has(observed, GameAction.PacketWrite)) return;
             // Three synchronous passes keep cycles bounded and allow helpers in other classes of the same archive.
             for (int depth = 0; depth < 3; depth++) {
                 var next = new Dictionary<string, GameAction>(methods.Count, StringComparer.Ordinal);
@@ -1715,22 +1817,40 @@ namespace RainsAltChecker {
             foreach (var method in methods.Values) {
                 GameAction flags = actions[method.Key];
                 bool tick = tickTargets.Contains(method.Key) || Has(method.Actions, GameAction.TickHandler);
-                bool packetFilter = Has(flags, GameAction.PacketTypeCheck | GameAction.Cancel) &&
+                bool packetCallback = Has(method.Actions, GameAction.PacketTypeCheck) &&
                     method.Key.IndexOf("Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo", StringComparison.Ordinal) >= 0;
-                if (!tick && !packetFilter && !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
+                bool packetFilter = packetCallback && Has(method.Actions, GameAction.Cancel);
+                bool packetReturn = packetCallback && Has(method.Actions, GameAction.CallbackReturn);
+                bool packetWrite = Has(method.Actions, GameAction.PacketWrite);
+                if (!tick && !packetFilter && !packetReturn && !packetWrite && !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
                 string evidence = method.Path + "|" + method.Name;
                 var signals = new List<string>();
-                if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
+                if (tick && Has(flags, GameAction.TargetedAttack)) signals.Add("TARGETEDATTACK");
+                else if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
                 if (tick && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
                 if (tick && Has(flags, GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use)) signals.Add("ANCHORCOMBAT");
-                if (tick && Has(flags, GameAction.Totem | GameAction.Inventory)) signals.Add("TICKTOTEM");
+                if (tick && Has(flags, GameAction.OffhandSwap)) signals.Add("OFFHANDSWAP");
+                else if (tick && Has(flags, GameAction.Totem | GameAction.Inventory)) signals.Add("TICKTOTEM");
                 if (tick && Has(flags, GameAction.Slot) && ((flags & (GameAction.Attack | GameAction.Use)) != 0) && ((flags & (GameAction.Target | GameAction.Input)) != 0)) signals.Add("TICKSWAP");
                 if (tick && Has(flags, GameAction.CombatKey | GameAction.Input | GameAction.Target)) signals.Add("TICKINPUT");
                 if (tick && Has(flags, GameAction.Aim | GameAction.Target | GameAction.Attack)) signals.Add("AIMATTACK");
                 if (Has(flags, GameAction.Reach | GameAction.AttributeWrite) && (tick || Has(flags, GameAction.Target | GameAction.Attack))) signals.Add("REACHWRITE");
                 if (tick && Has(flags, GameAction.Movement | GameAction.Target | GameAction.Attack)) signals.Add("MOVECOMBAT");
                 if (tick && Has(flags, GameAction.GamePacket | GameAction.Send) && (flags & (GameAction.Input | GameAction.Slot | GameAction.Target)) != 0) signals.Add("TICKPACKET");
-                if (packetFilter) signals.Add("PACKETFILTER");
+                if (packetFilter) {
+                    signals.Add("PACKETFILTER");
+                    if (method.QueueFields != null && Has(method.Actions, GameAction.QueueAdd)) {
+                        foreach (string field in method.QueueFields) {
+                            MethodActions drain;
+                            if (queueDrains.TryGetValue(field, out drain) && drain != method) {
+                                hits.Add("PACKETREPLAY|" + evidence + " -> " + drain.Path + " [" + drain.Name + "] via " + field);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (packetReturn) signals.Add("PACKETRETURN");
+                if (packetWrite) signals.Add("PACKETWRITE");
                 foreach (var kind in signals) {
                     if (reported.Count == 120) { hits.Add("METHODLIMIT"); return; }
                     if (!reported.Add(kind + "|" + evidence)) continue;
@@ -2084,9 +2204,6 @@ namespace RainsAltChecker {
             }
         }
     }
-    $signatures = $shippedSignatures.Clone()
-    foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
-
     $standaloneHashCount = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count
     $signatureSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($signatures.Values | Where-Object Bytes | ForEach-Object Bytes))
     $hasUnsizedJarHash = @($signatures.Values | Where-Object { $_.Kind -eq 'Jar' -and -not $_.Bytes }).Count -gt 0
@@ -2138,15 +2255,20 @@ namespace RainsAltChecker {
     $codeLabels = @{
         CRYSTALCOMBAT = 'Bytecode behavior: crystal targeting with automatic use and attack from a client tick'
         ANCHORCOMBAT = 'Bytecode behavior: targeted anchor and glowstone interaction with slot changes from a client tick'
-        TICKATTACK = 'Bytecode behavior: target access and attack from a client tick'
-        TICKTOTEM = 'Bytecode behavior: totem access and inventory action from a client tick'
+        TICKATTACK = 'Target access and attack references connected to a client tick'
+        TARGETEDATTACK = 'Bytecode behavior: target access before an attack in a method reachable from a client tick'
+        TICKTOTEM = 'Totem and inventory references connected to a client tick'
+        OFFHANDSWAP = 'Bytecode behavior: offhand and totem checks before an inventory action from a client tick'
         TICKSWAP = 'Bytecode behavior: slot switching with combat or use input from a client tick'
         TICKINPUT = 'Bytecode behavior: attack or use key changes with targeting from a client tick'
         AIMATTACK = 'Bytecode behavior: aim changes with target access and attacks from a client tick'
         REACHWRITE = 'Bytecode behavior: reach attribute and attribute write in connected game code'
         MOVECOMBAT = 'Bytecode behavior: movement changes with targeting and attacks from a client tick'
         TICKPACKET = 'Bytecode behavior: gameplay packet creation and send from a client tick'
-        PACKETFILTER = 'Bytecode behavior: gameplay packet type check and Mixin cancellation or return override'
+        PACKETFILTER = 'Bytecode behavior: gameplay packet type check and callback cancellation in one method'
+        PACKETRETURN = 'Bytecode behavior: gameplay packet type check and changed callback return in one method'
+        PACKETREPLAY = 'Bytecode behavior: gameplay packet cancellation with a shared queue and a separate send method'
+        PACKETWRITE = 'Bytecode behavior: write to a gameplay packet field outside its constructor'
         MACE = 'Mace references with combat control and automated slot or input signals in the same class'
         SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
         TOTEM = 'Totem reference and inventory action in the same class'
@@ -2981,7 +3103,7 @@ namespace RainsAltChecker {
             if ($depth) { continue }
             $body = $code.Substring($start, $end - $start)
             $inventory = $body -match '\b(?:clickSlot|handleInventoryMouseClick|method_2906)\s*\('
-            if ($inventory -and $code -match '\b(?:TOTEM_OF_UNDYING|field_8288)\b') {
+            if ($inventory -and ($guard + $body) -match '\b(?:TOTEM_OF_UNDYING|field_8288)\b') {
                 if ($guard -match '\b(?:getOffHandStack|getOffhandItem|method_6079)\s*\(') { 'Offhand check guards an inventory action in a class that references totems.' }
                 if ($guard -match '\b(?:getHealth|method_6032)\s*\(') { 'Health check guards an inventory action in a class that references totems.' }
             }
@@ -3263,6 +3385,8 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
+            '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
@@ -3395,7 +3519,9 @@ namespace RainsAltChecker {
             '^Spear references with combat control' { 'Spear combat automation indicators'; break }
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
             '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
-            '^Automatic totem equip$|^Totem reference' { 'AutoTotem indicator'; break }
+            '^Automatic totem equip$' { 'AutoTotem indicator'; break }
+            '^Totem reference' { 'Totem reference and inventory API in the same class'; break }
+            '^(?:Totem and inventory|Target access and attack) references connected to a client tick$' { $parts[0]; break }
             '^Shield timing' { 'Shield timing change'; break }
             '^Inventory interaction' { 'Inventory interaction'; break }
             '^Inventory packet' { 'Inventory packet calls'; break }
@@ -3422,7 +3548,7 @@ namespace RainsAltChecker {
         if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
-    $genericReasonPattern = '^(?:Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
+    $genericReasonPattern = '^(?:Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
     $jvmArchiveLoads = @{}
     $jvmLiveLoads = @{}
     $jvmLogStatus = $null
@@ -3964,16 +4090,27 @@ try {
     } else { $binStates.Add('Current Windows user SID unavailable.') }
 
     $sysmonStatus = 'Checked'
+    $sysmonAccessStatus = 'No identified game starts with process GUIDs'
+    $gameGuids = @{}
+    $toolGuids = @{}
     $userBinEntryPattern = if ($userSid) { '^(?<drive>[A-Z]:\\)\$Recycle\.Bin\\' + [regex]::Escape($userSid) + '\\\$[IR][^\\\r\n|]+$' }
     try {
         $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
         if ($events.Count -eq 3000) { $sysmonStatus = 'Read limit reached'; $issues.Add('Sysmon history reached the 3,000-event read limit.') }
-        $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $parsed = foreach ($ev in $events) {
             $data = @{}
             foreach ($field in ([xml]$ev.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
-            if ($ev.Id -eq 1 -and $data['Image'] -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b' -and $data['ProcessGuid']) {
-                [void]$gameGuids.Add($data['ProcessGuid'])
+            if ($ev.Id -eq 1 -and $data['ProcessGuid']) {
+                $image = [string]$data['Image']
+                $guid = $data['ProcessGuid']
+                if ($image -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b') {
+                    $gameGuids[$guid] = 'Java'
+                } elseif ($image -match '\\Minecraft\.Windows\.exe$') {
+                    $gameGuids[$guid] = 'Bedrock'
+                }
+                $digest = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
+                $tool = if ($digest.Success) { $signatures[$digest.Groups[1].Value] }
+                if ($tool.Kind -eq 'Standalone') { $toolGuids[$guid] = $tool.Name }
             }
             if ($ev.Id -eq 1 -and $ev.TimeCreated) { Add-MacroLaunch $data['Image'] $data['CommandLine'] $data['CurrentDirectory'] $ev.TimeCreated 'Sysmon event 1' }
             $data.Remove('CommandLine')
@@ -3994,8 +4131,9 @@ try {
             $hashNote = if ($catalogMatch) { " | Exact historical hash: $($catalogMatch.Name)" } else { '' }
             if ($event.Id -eq 1 -and ((Test-TrackedPath $data['Image']) -or $catalogMatch.Kind -eq 'Standalone')) {
                 Add-History $event.Time $data['Image'] "Recorded process start$hashNote" 'Sysmon event 1'
-            } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.Contains($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch)) {
-                Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft process$hashNote" 'Sysmon events 1 and 7'
+            } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.ContainsKey($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch.Kind -eq 'Standalone')) {
+                $edition = $gameGuids[$data['ProcessGuid']]
+                Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft process ($edition)$hashNote" 'Sysmon events 1 and 7'
             } elseif (($event.Id -eq 11 -and (Test-TrackedPath $data['TargetFilename'])) -or
                 ($event.Id -in 23,26 -and ((Test-TrackedPath $target -IncludeGameFiles) -or ($catalogMatch -and $target -match '^[A-Z]:\\[^\r\n|]+$')))) {
                 $action = if ($event.Id -eq 11) { 'File creation or overwrite recorded' } else { 'File deletion recorded' }
@@ -4008,6 +4146,29 @@ try {
             $issues.Add('Sysmon history unavailable because the event log is missing.')
         } elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $sysmonStatus = 'No matching Windows events' }
         else { $sysmonStatus = 'Could not be read'; $issues.Add('Sysmon history could not be read.') }
+    }
+
+    if ($gameGuids.Count) {
+        try {
+            $accessEvents = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=8,10;StartTime=$since} -MaxEvents 500 -ErrorAction Stop)
+            $sysmonAccessStatus = if ($accessEvents.Count -eq 500) { 'Checked up to the 500-event limit' } else { 'Checked available process events' }
+            foreach ($event in $accessEvents) {
+                if ($event.Id -notin 8,10 -or -not $event.TimeCreated) { continue }
+                $fields = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                $targetGuid = $fields['TargetProcessGuid']
+                $sourceGuid = $fields['SourceProcessGuid']
+                $sourcePath = [string]$fields['SourceImage']
+                if (-not $targetGuid -or -not $gameGuids.ContainsKey($targetGuid) -or $sourcePath -notmatch '^[A-Z]:\\[^|\r\n]+\.exe$') { continue }
+                $tool = if ($sourceGuid) { $toolGuids[$sourceGuid] }
+                $identity = if ($tool) { "source matched $tool by recorded SHA-256" } elseif ([IO.Path]::GetFileNameWithoutExtension($sourcePath) -match $standaloneNames) { 'source filename lead' } else { continue }
+                $edition = $gameGuids[$targetGuid]
+                $action = if ($event.Id -eq 8) { 'Remote thread recorded' } else { 'Process access recorded' }
+                Add-History $event.TimeCreated $sourcePath "$action in Minecraft $edition ($identity; review evidence)" "Sysmon events 1 and $($event.Id)"
+            }
+        } catch {
+            $sysmonAccessStatus = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'No retained process access or remote-thread events' } else { 'Process access history unavailable' }
+        }
     }
 
     $macroSecurityStatus = 'Unavailable'
@@ -4231,18 +4392,24 @@ try {
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
         "Windows BAM: $bamStatus"
         "Windows Prefetch: $prefetchStatus"
+        "Sysmon process access and remote threads: $sysmonAccessStatus"
         'BAM shows the last retained timestamp per matching executable path.'
         foreach ($record in ($bamHistory | Sort-Object At -Descending | Select-Object -First 150)) {
             "$(Format-History $record) | $($record.Path)"
         }
-        if (-not $bamHistory.Count) { 'No matching BAM timestamps in the lookback window.' }
+        if (-not $bamHistory.Count -and $bamStatus -eq 'Read successfully') { 'No matching BAM timestamps in the lookback window.' }
         if ($bamHistory.Count -gt 150) { "Showing 150 of $($bamHistory.Count) matching BAM records." }
         $otherHistory = @($history | Where-Object { $_.Source -ne 'Windows BAM' -and $_ -notin $deletionHistory -and -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
         foreach ($record in $otherHistory) {
             $presence = if (Test-Path -LiteralPath $record.Path -PathType Leaf) { '' } else { ' | File currently missing or inaccessible' }
             "$(Format-History $record) | $($record.Path)$presence"
         }
-        if (-not $history.Count) { 'No relevant events found in the available sources.' }
+        if (-not $history.Count) {
+            if ($sysmonStatus -in 'Event log missing','Could not be read' -and
+                $bamStatus -ne 'Read successfully' -and $prefetchStatus -notlike 'Parsed*') {
+                'Execution history unavailable from Sysmon, BAM, and Prefetch.'
+            } else { 'No relevant events found in the available sources.' }
+        }
         ''
         Get-ServiceHistory $since $testWindow
         ''
@@ -4298,6 +4465,8 @@ try {
         'Live process evidence'
         '---------------------'
         $liveEvidence.ToArray()
+        "Windows Bedrock DLL paths: $bedrockStatus"
+        $bedrockEvidence.ToArray()
         if ($jvmLogStatus) { "JVM class-load log: $jvmLogStatus" }
         if ($javaArchivePaths.Count) {
             "Local files referenced by Java arguments: $($javaArchivePaths.Count)"
