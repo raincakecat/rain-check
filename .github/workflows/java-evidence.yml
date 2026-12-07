@@ -1,6 +1,7 @@
 name: Java evidence regression
 
 on:
+  workflow_dispatch:
   push:
     paths: [AccountReport.ps1, 'tests/**', .github/workflows/java-evidence.yml]
   pull_request:
