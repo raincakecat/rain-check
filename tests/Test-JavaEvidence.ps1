@@ -126,7 +126,7 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
 $different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
 [void](New-FixtureArchive 'legacy.jar' 'LegacyAttack' '')
-[void](New-FixtureArchive 'disabled-mod.jar.disabled' 'LegacyAttack' 'meteordevelopment')
+[void](New-FixtureArchive 'disabled-mod.jar.disabled' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'loader-listed.jar' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'unusual-mod.tmp' 'ReadOnlyHook' '')
 [void](New-FixtureArchive 'send-hook.jar' 'SendHook' '')
@@ -183,6 +183,7 @@ if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|send
 $currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt)').Value
 if ($currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
     $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
+    $currentSection -notmatch 'Only enabled match on disk' -or
     $currentSection -match 'disabled-mod|duplicate-id|legacy\.jar') {
     throw "Incorrect current instance summary. Report: $reportPath"
 }

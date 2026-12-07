@@ -4336,9 +4336,14 @@ namespace RainsAltChecker {
     $evidenceByFile = @{}
     $inventoryByFile = @{}
     $modIdCounts = @{}
+    $enabledModIdCounts = @{}
     foreach ($mod in $inventory) {
         $inventoryByFile[$mod.File] = $mod
-        foreach ($id in $mod.Ids) { $modIdCounts["$($mod.Root)|$id"]++ }
+        foreach ($id in $mod.Ids) {
+            $key = "$($mod.Root)|$id"
+            $modIdCounts[$key]++
+            if ($mod.File -notlike '*.disabled') { $enabledModIdCounts[$key]++ }
+        }
     }
     function Get-LatestModLogStatus($Mod) {
         if ($Mod -and $Mod.File -like '*.disabled') { return 'Disabled on disk. See launch evidence for any earlier records.' }
@@ -4397,9 +4402,11 @@ namespace RainsAltChecker {
                     if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
                         $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
                 })
-                if (-not $candidates.Count -or ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $modIdCounts[$key] -ne 1))) { continue }
+                if (-not $candidates.Count -or ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $enabledModIdCounts[$key] -ne 1))) { continue }
                 $pidText = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "Shared game directory, possible PIDs $($candidates -join ', ')" }
-                $shared = if ($modIdCounts[$key] -gt 1) { " | ID shared by $($modIdCounts[$key]) archives" } else { '' }
+                $shared = if ($enabledModIdCounts[$key] -eq 1 -and $modIdCounts[$key] -gt 1) {
+                    ' | Only enabled match on disk (log names the mod ID only)'
+                } elseif ($enabledModIdCounts[$key] -gt 1) { " | ID shared by $($enabledModIdCounts[$key]) enabled archives" } else { '' }
                 "$($record.Kind) listed mod ID $id | $pidText | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource))$shared"
             }
         }
