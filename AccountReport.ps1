@@ -532,6 +532,7 @@ $shippedSignatures = @{
     '1c367093f29078e62286f10fe9514479bdcc1594b95d35458c4d9a14faffcb3c' = @{ Name = 'Prestige Injector'; Kind = 'Jar'; Bytes = 11567 }
     '4cfe6e550f42de91e389eb36bb8f78aba4351f4b6570343fb292f466880539af' = @{ Name = 'Prestige psloader'; Kind = 'Standalone'; Bytes = 13312 }
     'B7FACE8F799B9B8C97A5A3367447FA8ECC9D6E36FDFB917826846D44BBC78B31' = @{ Name = 'Doomsday vendor loader (2026-12-06)'; Kind = 'Jar'; Bytes = 3061232; Source = 'Doomsday official download' }
+    '0BCE4E6832A3DDB729A69FF49EFAE8BE85C663BDFF6D4F0F8E2039882E14E8AD' = @{ Name = 'Aristois free v546'; Kind = 'Jar'; Bytes = 4681565; Source = 'Aristois publisher Maven' }
     '1FB93E0E7B2041079D060F4B149069C0DE261573D372C38A3624E3235D561153' = @{ Name = 'Flow 1.1 (archived build)'; Kind = 'Jar'; Bytes = 52237082; Source = 'Wonderland Library archive' }
     '747978D22B343DC999D3ECECD6D0183C8B52CBF27D8CC6BCCA772DA58AF0CC48' = @{ Name = 'Dqrkis official download (2026-12-06)'; Kind = 'Jar'; Bytes = 1563190; Source = 'Dqrkis official site' }
     '928a3ca933b66b967e1cbd051f6f240817338656619208dc3c94d885591604f8' = @{ Name = 'Aoba 26.3 (2026-11-28)'; Kind = 'Jar'; Bytes = 16448760; Source = 'Cocolots GitHub releases' }
@@ -2378,6 +2379,7 @@ namespace RainsAltChecker {
         @{ Name = 'Wurst+2'; Id = 'wurstplus'; Package = 'me/travis/wurstplus/' }
         @{ Name = 'OyVey'; Id = 'oyvey'; Entry = 'me.alpha432.oyvey.OyVey'; Class = 'me/alpha432/oyvey/OyVey.class' }
         @{ Name = 'Phobos'; Id = ''; Class = 'me/earth/phobos/Phobos.class' }
+        @{ Name = 'Shoreline Client'; Id = 'shoreline'; Entry = 'net.shoreline.client.ShorelineMod'; Class = 'net/shoreline/client/ShorelineMod.class' }
         @{ Name = 'Impact'; Id = ''; Package = 'net/impactclient/' }
         @{ Name = 'Impact Java installer'; Id = ''; Class = 'io/github/ImpactDevelopment/installer/Installer.class' }
         @{ Name = 'Combatant Client'; Id = 'combatant'; Entry = 'combatant.client.Combatant'; Class = 'combatant/client/Combatant.class' }
@@ -2390,6 +2392,7 @@ namespace RainsAltChecker {
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
     $compiledReferences = @{
+        'CBE324641F78A55FD293E903F8AD7E60B5075189181BD9A0067ECBAA77A6DC48' = @{ Name = 'Aristois free v546'; Classes = 161 }
         '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = @{ Name = 'Dqrkis official build (2026-12-06)'; Classes = 2139 }
         '1fc627cbc176f84544b9c5770181770b2d73a792ffa4779f74ea9a31b217c2b1' = @{ Name = 'Raven XD 3.2'; Classes = 945 }
         '59b6fcb7b7efd580d1c8ba33e1ba9e91017a0a89469c865c395249e5e3e2cae8' = @{ Name = 'Raven XD 3.1'; Classes = 879 }
@@ -2607,7 +2610,7 @@ namespace RainsAltChecker {
     } finally { $catalogHasher.Dispose() }
     $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
 
-    function Read-GameAssetText([string]$Directory,[string]$Relative,$Zip,[int]$Limit = 65536) {
+    function Open-GameAsset([string]$Directory,[string]$Relative,$Zip,[int]$Limit) {
         if ($Zip) {
             $entry = $Zip.GetEntry($Relative)
             if (-not $entry -or $entry.FullName -cne $Relative) { return }
@@ -2625,6 +2628,12 @@ namespace RainsAltChecker {
             if ($item.Length -gt $Limit) { throw 'Asset exceeds the inspection limit.' }
             $stream = [IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
         }
+        $stream
+    }
+
+    function Read-GameAssetText([string]$Directory,[string]$Relative,$Zip,[int]$Limit = 65536) {
+        $stream = Open-GameAsset $Directory $Relative $Zip $Limit
+        if (-not $stream) { return }
         $reader = [IO.StreamReader]::new($stream)
         try {
             $buffer = [char[]]::new($Limit + 1)
@@ -2632,6 +2641,36 @@ namespace RainsAltChecker {
             if ($count -gt $Limit) { throw 'Asset exceeds the inspection limit.' }
             [string]::new($buffer,0,$count)
         } finally { $reader.Dispose() }
+    }
+
+    function Get-PackTextureVisibility([string]$Directory,[string]$Relative,$Zip) {
+        $source = Open-GameAsset $Directory $Relative $Zip 262144
+        if (-not $source) { return 'Absent' }
+        $reader = [IO.BinaryReader]::new($source)
+        try { $header = $reader.ReadBytes(262145) }
+        finally { $reader.Dispose() }
+        if ($header.Length -gt 262144) { return 'Unsupported' }
+        $copy = [IO.MemoryStream]::new($header,$false)
+        $bitmap = $null
+        try {
+            if ($header.Length -lt 33 -or [BitConverter]::ToString($header,0,16) -ne '89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52') { return 'Unsupported' }
+            # Limit dimensions before calling the Windows PNG decoder.
+            if ($header[16] -or $header[17] -or $header[20] -or $header[21]) { return 'Unsupported' }
+            $width = 256 * [int]$header[18] + $header[19]
+            $height = 256 * [int]$header[22] + $header[23]
+            if ($width -lt 1 -or $height -lt 1 -or ($width * $height) -gt 65536) { return 'Unsupported' }
+            $bitmap = [Drawing.Bitmap]::new($copy)
+            if ($bitmap.Width -ne $width -or $bitmap.Height -ne $height) { return 'Unsupported' }
+            for ($y = 0; $y -lt $height; $y++) {
+                for ($x = 0; $x -lt $width; $x++) {
+                    if ($bitmap.GetPixel($x,$y).A) { return 'Visible' }
+                }
+            }
+            'Transparent'
+        } finally {
+            if ($bitmap) { $bitmap.Dispose() }
+            $copy.Dispose()
+        }
     }
 
     function Test-SparsePackGeometry($Elements) {
@@ -2747,6 +2786,12 @@ namespace RainsAltChecker {
     $javaAssetFindingCount = 0
     $terrainBlocks = @('stone','deepslate','dirt','grass_block','cobblestone','netherrack','gravel','sand','granite','diorite','andesite','tuff','blackstone','basalt')
     $oreBlocks = @('diamond_ore','deepslate_diamond_ore','iron_ore','deepslate_iron_ore','ancient_debris')
+    $textureChecksAvailable = $true
+    try { Add-Type -AssemblyName System.Drawing -ErrorAction Stop }
+    catch {
+        $textureChecksAvailable = $false
+        $issues.Add('Resource pack texture inspection unavailable because System.Drawing could not load.')
+    }
     foreach ($root in $roots) {
         $scriptHits = @{}
         $scriptNamesSeen = @{}
@@ -2812,11 +2857,25 @@ namespace RainsAltChecker {
                             $models = @(Get-HiddenPackBlock $block $pack.FullName $zip $modelCache)
                             if ($models.Count) { "$block -> $($models -join ', ')" }
                         })
-                        if ($terrain.Count -lt 4 -and -not $knownPack) { continue }
                         $hiddenOres = @(foreach ($ore in $oreBlocks) {
                             if (Get-HiddenPackBlock $ore $pack.FullName $zip $modelCache) { $ore }
                         })
-                        if ($hiddenOres.Count -gt 1 -and -not $knownPack) { continue }
+                        $geometryMatch = $terrain.Count -ge 4 -and $hiddenOres.Count -le 1
+                        $transparentTerrain = @()
+                        if ($textureChecksAvailable -and -not $knownPack -and -not $geometryMatch -and -not $hiddenOres.Count) {
+                            $transparentTerrain = @(foreach ($block in $terrainBlocks | Where-Object { $_ -ne 'grass_block' }) {
+                                $texture = "assets/minecraft/textures/block/$block.png"
+                                if ((Get-PackTextureVisibility $pack.FullName $texture $zip) -eq 'Transparent') { $texture }
+                            })
+                            if ($transparentTerrain.Count -ge 4) {
+                                foreach ($ore in $oreBlocks) {
+                                    $state = Get-PackTextureVisibility $pack.FullName "assets/minecraft/textures/block/$ore.png" $zip
+                                    if ($state -notin 'Absent','Visible') { $transparentTerrain = @(); break }
+                                }
+                            }
+                        }
+                        $textureMatch = $transparentTerrain.Count -ge 4
+                        if (-not ($knownPack -or $geometryMatch -or $textureMatch)) { continue }
                         $packHits[$pack.FullName] = "file/$($pack.Name)"
                         $javaAssetFindingCount++
                         $label = if ($knownPack) { "Known X-ray resource pack ($($knownPack.Name))" } else { 'Possible X-ray resource pack' }
@@ -2829,9 +2888,13 @@ namespace RainsAltChecker {
                             } else { 'No matching selection in options.txt' }
                         }
                         $javaAssetEvidence.Add("  Selection | $activation")
-                        if ($terrain.Count -ge 4 -and $hiddenOres.Count -le 1) {
+                        if ($geometryMatch) {
                             $javaAssetEvidence.Add("  Empty or sparse geometry matched on $($terrain.Count) common terrain blocks and $($hiddenOres.Count) sampled ore blocks.")
                             foreach ($evidence in ($terrain | Select-Object -First 8)) { $javaAssetEvidence.Add("  $evidence") }
+                        }
+                        if ($textureMatch) {
+                            $javaAssetEvidence.Add("  Fully transparent textures for $($transparentTerrain.Count) solid terrain blocks. Sampled ore textures were present with visible pixels or left at the default.")
+                            foreach ($texture in ($transparentTerrain | Select-Object -First 8)) { $javaAssetEvidence.Add("  $texture") }
                         }
                     } catch {
                         $issues.Add("Resource pack could not be checked within scan limits: $($pack.FullName)")
@@ -3219,6 +3282,7 @@ namespace RainsAltChecker {
         Add-ScanFiles $root @('.jar', '.zip') $false $true
         Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip') $true $true $false $root
         Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip') $true $true
+        Add-ScanFiles (Join-Path $root 'libraries/EMC') @('.jar', '.zip') $true $false -ProbeLooseJars
         Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
@@ -3279,6 +3343,12 @@ namespace RainsAltChecker {
                         $document = [Xml.XmlDocument]::new()
                         $document.XmlResolver = $null
                         $document.Load($xml)
+                        $razerEvents = $document.SelectNodes('/Macro[Name]/MacroEvents/MacroEvent')
+                        $razerInputs = @($razerEvents | Where-Object { $_.SelectSingleNode('KeyEvent[Makecode and State] | MouseEvent[MouseButton or Button]') })
+                        $razerDelay = $razerEvents | Where-Object { $_.SelectSingleNode('Delay[number(.) > 0]') } | Select-Object -First 1
+                        if ($razerInputs.Count -ge 4 -and $razerDelay) {
+                            Add-MacroEvidence $script "Razer Synapse XML contains $($razerInputs.Count) recorded keyboard or mouse events and a delay."
+                        }
                         foreach ($profile in $document.SelectNodes("//*[local-name()='profile' and namespace-uri()='http://www.logitech.com/Cassandra/2010.1/Profile']")) {
                             foreach ($macro in $profile.SelectNodes(".//*[local-name()='macro']")) {
                                 $steps = $macro.SelectNodes(".//*[local-name()='event' or local-name()='step' or local-name()='key' or local-name()='mousebutton']")
@@ -4685,9 +4755,10 @@ try {
     $sysmonAccessStatus = 'No identified game starts with process GUIDs'
     $gameGuids = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $toolGuids = @{}
+    $gameStarts = @{}
     $userBinEntryPattern = if ($userSid) { '^(?<drive>[A-Z]:\\)\$Recycle\.Bin\\' + [regex]::Escape($userSid) + '\\\$[IR][^\\\r\n|]+$' }
     try {
-        $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,7,11,23,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=1,2,7,11,23,25,26;StartTime=$since} -MaxEvents 3000 -ErrorAction Stop)
         if ($events.Count -eq 3000) { $sysmonStatus = 'Read limit reached'; $issues.Add('Sysmon history reached the 3,000-event read limit.') }
         $parsed = foreach ($ev in $events) {
             $data = @{}
@@ -4697,6 +4768,7 @@ try {
                 $guid = $data['ProcessGuid']
                 if ($image -match '\\javaw?\.exe$' -and $data['CommandLine'] -match 'net\.minecraft\.client\.main\.Main|KnotClient|--launchTarget\s+"?(?:forgeclient|neoforgeclient|fmlclient)\b') {
                     [void]$gameGuids.Add($guid)
+                    $gameStarts[$guid] = [pscustomobject]@{ Time=$ev.TimeCreated; Image=$image }
                 }
                 $digest = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
                 $tool = if ($digest.Success) { $signatures[$digest.Groups[1].Value] }
@@ -4719,7 +4791,17 @@ try {
             $eventHash = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
             $catalogMatch = if ($eventHash.Success) { $signatures[$eventHash.Groups[1].Value] }
             $hashNote = if ($catalogMatch) { " | Exact historical hash: $($catalogMatch.Name)" } else { '' }
-            if ($event.Id -eq 1 -and ((Test-TrackedPath $data['Image']) -or $catalogMatch.Kind -eq 'Standalone')) {
+            if ($event.Id -eq 25 -and $data['ProcessGuid']) {
+                $start = $gameStarts[$data['ProcessGuid']]
+                if ($start -and $start.Time -and $event.Time -ge $start.Time -and $data['Image'] -eq $start.Image -and $start.Image -match '^[A-Z]:\\[^|\r\n]+$') {
+                    $kind = ([string]$data['Type'] -replace '[\x00-\x1f|]', ' ').Trim()
+                    if ($kind.Length -gt 100) { $kind = $kind.Substring(0,100) }
+                    $detail = if ($kind) { " ($kind)" } else { '' }
+                    Add-History $event.Time $start.Image "Process image change recorded for Minecraft Java$detail (review evidence)" 'Sysmon events 1 and 25'
+                }
+            } elseif ($event.Id -eq 2 -and (Test-TrackedPath $target)) {
+                Add-History $event.Time $target 'File creation timestamp change recorded; review evidence' 'Sysmon event 2'
+            } elseif ($event.Id -eq 1 -and ((Test-TrackedPath $data['Image']) -or $catalogMatch.Kind -eq 'Standalone')) {
                 Add-History $event.Time $data['Image'] "Recorded process start$hashNote" 'Sysmon event 1'
             } elseif ($event.Id -eq 7 -and $data['ProcessGuid'] -and $gameGuids.Contains($data['ProcessGuid']) -and ((Test-TrackedPath $data['ImageLoaded']) -or $catalogMatch.Kind -eq 'Standalone')) {
                 Add-History $event.Time $data['ImageLoaded'] "DLL recorded in an identified Minecraft Java process$hashNote" 'Sysmon events 1 and 7'
