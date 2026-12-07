@@ -1,0 +1,176 @@
+# Windows PowerShell or PowerShell 7, plus a JDK with javac.
+$ErrorActionPreference = 'Stop'
+$scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'AccountReport.ps1'
+$javac = (Get-Command javac.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$workspace = Join-Path ([IO.Path]::GetTempPath()) ('Raincake Java Evidence ' + [guid]::NewGuid().ToString('N'))
+$game = Join-Path $workspace 'Moved Instance'
+$mods = Join-Path $game 'mods'
+$logs = Join-Path $game 'logs'
+$downloads = Join-Path $workspace 'Downloads'
+$classes = Join-Path $workspace 'classes'
+foreach ($directory in @($mods,$logs,$downloads,$classes)) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+
+$java = [ordered]@{
+    'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity {}'
+    'net/minecraft/util/hit/EntityHitResult.java' = 'package net.minecraft.util.hit; public class EntityHitResult { public net.minecraft.entity.Entity getEntity() { return null; } }'
+    'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} }'
+    'net/minecraftforge/event/TickEvent.java' = 'package net.minecraftforge.event; public class TickEvent { public static class ClientTickEvent {} }'
+    'net/minecraftforge/fml/common/gameevent/TickEvent.java' = 'package net.minecraftforge.fml.common.gameevent; public class TickEvent { public static class ClientTickEvent {} }'
+    'net/minecraft/client/Minecraft.java' = 'package net.minecraft.client; public class Minecraft {public Object field_71476_x; public void func_147116_af() {} }'
+    'net/minecraft/network/ClientConnection.java' = 'package net.minecraft.network; public class ClientConnection {public void send(Object packet) {} }'
+    'org/spongepowered/asm/mixin/Mixin.java' = 'package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) public @interface Mixin { Class<?>[] value(); }'
+    'org/spongepowered/asm/mixin/injection/At.java' = 'package org.spongepowered.asm.mixin.injection; public @interface At { String value(); String target() default ""; }'
+    'org/spongepowered/asm/mixin/injection/Inject.java' = 'package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method(); At at(); boolean cancellable() default false; }'
+    'org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java' = 'package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo { public void cancel() {} }'
+    'TracedAttack.java' = @'
+import net.minecraft.entity.Entity;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class TracedAttack {
+    Entity player;
+    EntityHitResult hit;
+    ClientPlayerInteractionManager controller;
+    void tick(ClientTickEvent event) {
+        Entity clicked = hit.getEntity();
+        controller.attackEntity(player, clicked);
+    }
+}
+'@
+    'DifferentEntity.java' = @'
+import net.minecraft.entity.Entity;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class DifferentEntity {
+    Entity player, unrelated;
+    EntityHitResult hit;
+    ClientPlayerInteractionManager controller;
+    void tick(ClientTickEvent event) {
+        Entity clicked = hit.getEntity();
+        clicked = unrelated;
+        controller.attackEntity(player, clicked);
+    }
+}
+'@
+    'LegacyAttack.java' = @'
+import net.minecraft.client.Minecraft;
+import net.minecraftforge.fml.common.gameevent.TickEvent.ClientTickEvent;
+public class LegacyAttack {
+    Minecraft game;
+    void tick(ClientTickEvent event) {
+        if (game.field_71476_x != null) game.func_147116_af();
+    }
+}
+'@
+    'SendHook.java' = @'
+import net.minecraft.network.ClientConnection;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ClientConnection.class)
+public class SendHook {
+    @Inject(method={"send(Ljava/lang/Object;)V","send"}, at=@At(value="HEAD"), cancellable=true)
+    void quiet(Object packet, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'ReadOnlyHook.java' = @'
+import net.minecraft.network.ClientConnection;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ClientConnection.class)
+public class ReadOnlyHook {
+    @Inject(method="send", at=@At("HEAD"))
+    void quiet(Object packet, CallbackInfo callback) { System.out.println(packet); }
+}
+'@
+}
+
+$sources = foreach ($entry in $java.GetEnumerator()) {
+    $path = Join-Path $workspace $entry.Key
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    [IO.File]::WriteAllText($path,$entry.Value)
+    $path
+}
+& $javac --release 17 -d $classes @sources
+if ($LASTEXITCODE) { throw 'Could not compile the harmless fixture classes.' }
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
+    $path = Join-Path $mods $Name
+    $archive = [IO.Compression.ZipFile]::Open($path,'Create')
+    try {
+        $entry = $archive.CreateEntry("$Class.class")
+        $source = [IO.File]::OpenRead((Join-Path $classes "$Class.class"))
+        $target = $entry.Open()
+        try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+        if ($Class -eq 'TracedAttack') {
+            $manifest = [IO.StreamWriter]::new($archive.CreateEntry('META-INF/MANIFEST.MF').Open())
+            try {
+                $manifest.WriteLine('Manifest-Version: 1.0')
+                $manifest.WriteLine('Fabric-Minecraft-Version: 1.21.11')
+                $manifest.WriteLine('Fabric-Mapping-Namespace: named')
+                $manifest.WriteLine()
+            } finally { $manifest.Dispose() }
+        }
+        if ($Id) {
+            $metadata = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
+            try { $metadata.Write(('{{"id":"{0}"}}' -f $Id)) } finally { $metadata.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+    $path
+}
+$actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
+$different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
+[void](New-FixtureArchive 'legacy.jar' 'LegacyAttack' '')
+[void](New-FixtureArchive 'send-hook.jar' 'SendHook' '')
+[void](New-FixtureArchive 'ordinary-observer.jar' 'ReadOnlyHook' '')
+
+$fixturePid = 42117
+$fixtureStarted = (Get-Date).AddMinutes(-3)
+$classLog = Join-Path $logs "class-$fixturePid.log"
+$when = [datetimeoffset](Get-Date).AddMinutes(-2)
+$beforeStart = $when.AddMinutes(-20)
+$actualUri = ([uri]$actual).AbsoluteUri
+$differentUri = ([uri]$different).AbsoluteUri
+[IO.File]::WriteAllLines($classLog,[string[]]@(
+    "[$($beforeStart.ToString('o'))][info][class,load] DifferentEntity source: $differentUri"
+    "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
+))
+'[00:00:00] [main/INFO]: Loading 1 mods:' | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
+
+function Get-CimInstance {
+    [CmdletBinding()]param($ClassName,$Filter)
+    if ($Filter -like "*javaw.exe*") {
+        [pscustomobject]@{
+            ProcessId=$fixturePid; CreationDate=$fixtureStarted; ExecutablePath=$null
+            CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
+                (Join-Path $logs 'class-%p.log'), $game)
+        }
+    }
+}
+function Get-Process {
+    [CmdletBinding()]param($Id,$Name)
+    if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
+}
+
+& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt | Out-Null
+$reportPath = Join-Path $downloads "Raincake's Checker.log"
+$report = Get-Content -LiteralPath $reportPath -Raw
+foreach ($expected in @(
+    'entity from a hit result flows into an attack', 'Declared Mixin hook with gameplay code',
+    '@Inject target send(Ljava/lang/Object;)V, send at HEAD in Lnet/minecraft/network/ClientConnection;',
+    'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
+    "JVM loaded class TracedAttack from this archive | PID $fixturePid",
+    "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
+    'Read 2 lines across 1 logs and linked 2 flagged archives', 'declared game version 1.21.11 | declared mapping namespace named'
+)) {
+    if (-not $report.Contains($expected)) { throw "Missing regression evidence: $expected. Report: $reportPath" }
+}
+if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
+    throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
+}
+'PASS: exact argument trace, legacy aliases, declared Mixin targets, ordinary Mixin control, and class-log attribution for duplicate IDs'

@@ -961,6 +961,31 @@ namespace RainsAltChecker {
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
     $liveEvidence = [Collections.Generic.List[string]]::new()
+    $declaredJvmLogs = @{}
+
+    function Add-DeclaredJvmLog([string[]]$Arguments,[int]$GamePid) {
+        foreach ($argument in $Arguments) {
+            if ($argument -cmatch '^-Xlog:(?<selectors>[^:]+):file=(?<path>[A-Za-z]:[\\/][^:]+)(?::(?<decorators>[^:]*)(?::[^:]*)?)?$') {
+                if (-not (($Matches.selectors -split ',') -cmatch '^class\+load\*?(?:=(?!off$)[a-z]+)?$')) { continue }
+                $logPath = $Matches.path.Replace('%p',[string]$GamePid)
+                if ($logPath.Contains('%')) { continue }
+                $path = Get-LocalJavaPath $logPath
+                if (-not $path) { continue }
+                if (-not $declaredJvmLogs.ContainsKey($path)) { $declaredJvmLogs[$path] = @{} }
+                $declaredJvmLogs[$path][$GamePid] = $true
+            }
+        }
+    }
+
+    function Get-JavaVersionArgument([string[]]$Arguments) {
+        $index = [Array]::IndexOf($Arguments,'--version')
+        if ($index -ge 0 -and $index + 1 -lt $Arguments.Length -and $Arguments[$index + 1] -match '^[0-9][a-z0-9._+\-]{1,79}$') {
+            return $Arguments[$index + 1]
+        }
+        foreach ($argument in $Arguments) {
+            if ($argument -match '^--version=(?<version>[0-9][a-z0-9._+\-]{1,79})$') { return $Matches.version }
+        }
+    }
     $moduleChecks = @{}
     Show-ScanStatus 64 'Checking live Minecraft processes' -Stage
     try {
@@ -1062,10 +1087,30 @@ namespace RainsAltChecker {
                     $instanceSource = 'latest.log held open by this process'
                 }
             }
-            $liveInstances[$gamePid] = [pscustomobject]@{ Root=$instance; Start=$processStart; StartTolerance=[TimeSpan]::TicksPerMillisecond; Observed=$observedAt; Invalid=$false }
+            $versionId = Get-JavaVersionArgument $launch.Args
+            $runtimeVersion = try {
+                if ($game.ExecutablePath) {
+                    $productVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($game.ExecutablePath).ProductVersion
+                    if ($productVersion -match '^[0-9][a-z0-9._+\- ]{1,58}$') { $productVersion }
+                }
+            } catch {}
+            $launcher = switch -Regex ($game.GameSignal) {
+                'Lunar|moonsworth' { 'Lunar'; break }
+                'KnotClient' { 'Fabric or Quilt'; break }
+                'Forge|ModLauncher' { 'Forge or NeoForge'; break }
+                '^net\.minecraft\.client\.main\.Main$' { 'Vanilla-style entrypoint'; break }
+                default { 'Launcher family unavailable' }
+            }
+            $liveInstances[$gamePid] = [pscustomobject]@{
+                Root=$instance; Start=$processStart; StartTolerance=[TimeSpan]::TicksPerMillisecond; Observed=$observedAt; Invalid=$false
+                Launcher=$launcher; Version=$versionId; Runtime=$runtimeVersion
+            }
+            Add-DeclaredJvmLog $launch.Args $gamePid
             $startText = if ($processStart) { Format-LocalTimestamp $processStart } else { 'unavailable' }
             $liveEvidence.Add("Minecraft Java process | PID $gamePid | Started: $startText | Observed: $(Format-LocalTimestamp $observedAt)")
             $liveEvidence.Add("  Identified from: $($game.GameSignal)")
+            if ($versionId) { $liveEvidence.Add("  Game version/profile: $versionId") }
+            if ($runtimeVersion) { $liveEvidence.Add("  Java runtime file version: $runtimeVersion") }
             if ($instance) { $liveEvidence.Add("  Instance: $instance | $instanceSource") }
             else { $liveEvidence.Add('  Instance directory could not be verified.') }
             foreach ($argFile in $launch.Files) { $liveEvidence.Add("  Java argument file read: $argFile") }
@@ -1372,7 +1417,7 @@ namespace RainsAltChecker {
             BlockUse = 1L << 33, Below = 1L << 34, BlockState = 1L << 35, QuickMove = 1L << 36,
             Container = 1L << 37, SlotRead = 1L << 38, Armor = 1L << 39,
             DepthOff = 1L << 40, EntityList = 1L << 41, WorldOutline = 1L << 42,
-            CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49
+            CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49, TracedEntityAttack = 1L << 50
         }
 
         internal sealed class MethodActions {
@@ -1381,6 +1426,7 @@ namespace RainsAltChecker {
             public List<string> Calls;
             public List<int> TickCallbacks;
             public List<string> QueueFields;
+            public List<string> Hooks, MixinTargets;
         }
 
         public sealed class CombatGraph {
@@ -1456,6 +1502,7 @@ namespace RainsAltChecker {
             public string[] Text;
             public byte[] Tag;
             public int[] A, B;
+            public bool TraceHitEntity;
             public string Name(int index) { return Text[A[index]]; }
             public string MethodKey(int index) {
                 return Name(A[index]) + "." + Text[A[B[index]]] + Text[B[B[index]]];
@@ -1522,6 +1569,32 @@ namespace RainsAltChecker {
                 type == "net/minecraft/world/inventory/ChestMenu" || type == "net/minecraft/inventory/ContainerChest";
         }
 
+        private static GameAction LegacyAction(string owner, string name) {
+            switch (owner) {
+                case "net/minecraft/client/Minecraft":
+                    if (name == "clickMouse" || name == "func_147116_af") return GameAction.Attack;
+                    if (name == "rightClickMouse" || name == "func_147121_ag") return GameAction.Use;
+                    if (name == "objectMouseOver" || name == "field_71476_x") return GameAction.Target;
+                    break;
+                case "net/minecraft/client/multiplayer/PlayerControllerMP":
+                    if (name == "attackEntity" || name == "func_78764_a") return GameAction.Attack;
+                    if (name == "windowClick" || name == "func_78753_a") return GameAction.Inventory;
+                    if (name == "onPlayerRightClick" || name == "func_178890_a") return GameAction.Use | GameAction.BlockUse;
+                    break;
+                case "net/minecraft/client/network/NetHandlerPlayClient":
+                    if (name == "addToSendQueue" || name == "func_147297_a") return GameAction.Send;
+                    break;
+                case "net/minecraft/network/NetworkManager":
+                    if (name == "sendPacket" || name == "func_179290_a") return GameAction.Send;
+                    break;
+                case "net/minecraft/network/play/client/C03PacketPlayer$C05PacketPlayerLook":
+                case "net/minecraft/network/play/client/C03PacketPlayer$C06PacketPlayerPosLook":
+                    if (name == "<init>") return GameAction.RotationPacket;
+                    break;
+            }
+            return GameAction.None;
+        }
+
         private static GameAction IdentifyAction(string owner, string name, int opcode, int previousOpcode, int previousConstant) {
             if (owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfo" ||
                 owner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable") {
@@ -1540,6 +1613,8 @@ namespace RainsAltChecker {
             if (opcode >= 182 && ((owner == "com/mojang/blaze3d/systems/RenderSystem" && name == "enableDepthTest") ||
                 (owner == "org/lwjgl/opengl/GL11" && name == "glEnable" && previousConstant == 2929))) return GameAction.DepthOn;
             if (!owner.StartsWith("net/minecraft/", StringComparison.Ordinal)) return GameAction.None;
+            GameAction legacy = LegacyAction(owner, name);
+            if (legacy != GameAction.None) return legacy;
             if (name == "<init>" && (owner.EndsWith("/PlayerMoveC2SPacket$LookAndOnGround", StringComparison.Ordinal) ||
                 owner.EndsWith("/PlayerMoveC2SPacket$Full", StringComparison.Ordinal) ||
                 owner.EndsWith("/ServerboundMovePlayerPacket$Rot", StringComparison.Ordinal) ||
@@ -1647,6 +1722,34 @@ namespace RainsAltChecker {
             return GameAction.None;
         }
 
+        private static HashSet<int> GetControlFlowBoundaries(byte[] code, BinaryReader reader) {
+            var joins = new HashSet<int>();
+            for (int i = 0; i < code.Length;) {
+                int op = code[i], next = OpcodeEnd(code, i);
+                if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
+                if ((op >= 153 && op <= 168) || op == 198 || op == 199) joins.Add(i + (short)((code[i + 1] << 8) | code[i + 2]));
+                if (op == 200 || op == 201) joins.Add(i + Int32BE(code, i + 1));
+                if (op == 170 || op == 171) {
+                    int data = (i + 4) & ~3;
+                    joins.Add(i + Int32BE(code, data));
+                    for (int j = data + 12; j < next; j += (op == 170 ? 4 : 8)) joins.Add(i + Int32BE(code, j));
+                }
+                i = next;
+            }
+            int handlers = Short(reader);
+            for (int h = 0; h < handlers; h++) {
+                Skip(reader, 4);
+                joins.Add(Short(reader));
+                Skip(reader, 2);
+            }
+            return joins;
+        }
+
+        private static bool IsHitEntityExtractor(string owner, string name) {
+            return (name == "getEntity" || name == "method_17782") &&
+                (owner == "net/minecraft/class_3966" || owner.EndsWith("/EntityHitResult", StringComparison.Ordinal));
+        }
+
         private static MethodActions ReadMethodCode(BinaryReader reader, ClassSymbols symbols, string owner, string name, string descriptor, string path) {
             Skip(reader, 4); // max_stack and max_locals
             int length = Int32BE(reader);
@@ -1654,11 +1757,26 @@ namespace RainsAltChecker {
             byte[] code = reader.ReadBytes(length);
             var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path, Owner = owner };
             int previousOpcode = -1, previousConstant = -1;
-            bool depthDisabled = false;
+            bool depthDisabled = false, entityValue = false;
+            var joins = symbols.TraceHitEntity ? GetControlFlowBoundaries(code, reader) : null;
+            var entityLocals = symbols.TraceHitEntity ? new HashSet<int>() : null;
             for (int i = 0; i < code.Length;) {
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
+                bool nextEntityValue = false;
+                if (entityLocals != null) {
+                    if (joins.Contains(i)) { entityValue = false; entityLocals.Clear(); }
+                    int loadSlot = op == 25 ? code[i + 1] : (op >= 42 && op <= 45 ? op - 42 : -1);
+                    int storeSlot = op >= 54 && op <= 58 ? code[i + 1] : (op >= 59 && op <= 78 ? (op - 59) % 4 : -1);
+                    if (loadSlot >= 0) nextEntityValue = entityLocals.Contains(loadSlot);
+                    if (storeSlot >= 0) {
+                        if (entityValue && (op == 58 || op >= 75)) entityLocals.Add(storeSlot);
+                        else entityLocals.Remove(storeSlot);
+                    }
+                    if (op == 192) nextEntityValue = entityValue;
+                    if ((op >= 153 && op <= 177) || op == 191 || op >= 196) entityLocals.Clear();
+                }
                 if (op >= 178 && op <= 185) {
                     int index = (code[i + 1] << 8) | code[i + 2];
                     string targetOwner = symbols.Name(symbols.A[index]);
@@ -1671,6 +1789,12 @@ namespace RainsAltChecker {
                         Has(method.Actions, GameAction.Totem | GameAction.Offhand | GameAction.StackItem))
                         method.Actions |= GameAction.OffhandSwap;
                     if (action == GameAction.Attack && Has(method.Actions, GameAction.Target)) method.Actions |= GameAction.TargetedAttack;
+                    if (action == GameAction.Attack && entityValue &&
+                        (type.EndsWith("Lnet/minecraft/entity/Entity;)V", StringComparison.Ordinal) ||
+                         type.EndsWith("Lnet/minecraft/world/entity/Entity;)V", StringComparison.Ordinal) ||
+                         type.EndsWith("Lnet/minecraft/class_1297;)V", StringComparison.Ordinal)))
+                        method.Actions |= GameAction.TracedEntityAttack;
+                    nextEntityValue = op >= 182 && entityLocals != null && IsHitEntityExtractor(targetOwner, target);
                     if (action == GameAction.DepthOff) depthDisabled = true;
                     if (action == GameAction.DepthOn) depthDisabled = false;
                     if (action == GameAction.WorldOutline && depthDisabled) action |= GameAction.DepthOutline;
@@ -1700,11 +1824,66 @@ namespace RainsAltChecker {
                     if (IsVelocityPacket(type)) method.Actions |= GameAction.VelocityPacket | GameAction.PacketTypeCheck;
                     if (IsContainer(type)) method.Actions |= GameAction.Container;
                 }
+                entityValue = nextEntityValue;
                 previousOpcode = op;
                 previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
                 i = next;
             }
             return method;
+        }
+
+        private static void ReadAnnotationValue(BinaryReader reader, ClassSymbols symbols, int depth, List<string> values) {
+            if (depth >= 12) throw new InvalidDataException("Annotation nesting limit.");
+            int tag = Byte(reader);
+            if (tag == 's' || tag == 'c') {
+                string value = symbols.Text[Short(reader)];
+                if (values != null && value != null && values.Count < 12 && value.Length <= 240)
+                    values.Add(value.Replace('|', '_').Replace('\r', '_').Replace('\n', '_'));
+            } else if (tag == 'e') {
+                Skip(reader, 4);
+            } else if (tag == '@') {
+                Short(reader);
+                int count = Short(reader);
+                for (int i = 0; i < count; i++) {
+                    Short(reader);
+                    ReadAnnotationValue(reader, symbols, depth + 1, values);
+                }
+            } else if (tag == '[') {
+                int count = Short(reader);
+                for (int i = 0; i < count; i++) ReadAnnotationValue(reader, symbols, depth + 1, values);
+            } else if ("BCDFIJSZ".IndexOf((char)tag) >= 0) {
+                Short(reader);
+            } else throw new InvalidDataException("Unsupported annotation value.");
+        }
+
+        private static List<string> ReadMixinAnnotations(BinaryReader reader, ClassSymbols symbols, bool classLevel) {
+            var results = new List<string>();
+            int annotations = Short(reader);
+            for (int i = 0; i < annotations; i++) {
+                string descriptor = symbols.Text[Short(reader)];
+                int fields = Short(reader);
+                bool isMixin = descriptor == "Lorg/spongepowered/asm/mixin/Mixin;";
+                bool isInjection = descriptor != null && (descriptor.StartsWith("Lorg/spongepowered/asm/mixin/injection/", StringComparison.Ordinal) ||
+                    descriptor.StartsWith("Lcom/llamalad7/mixinextras/injector/", StringComparison.Ordinal));
+                var selectors = new List<string>();
+                var points = new List<string>();
+                for (int j = 0; j < fields; j++) {
+                    string key = symbols.Text[Short(reader)];
+                    List<string> values = null;
+                    if (classLevel && isMixin && (key == "value" || key == "targets")) values = selectors;
+                    if (!classLevel && isInjection && key == "method") values = selectors;
+                    if (!classLevel && isInjection && key == "at") values = points;
+                    ReadAnnotationValue(reader, symbols, 0, values);
+                }
+                if (selectors.Count == 0 || results.Count >= 12) continue;
+                if (classLevel) results.AddRange(selectors);
+                else {
+                    string kind = descriptor.Substring(descriptor.LastIndexOf('/') + 1).TrimEnd(';');
+                    results.Add("@" + kind + " target " + String.Join(", ", selectors) +
+                        (points.Count > 0 ? " at " + String.Join(", ", points) : ""));
+                }
+            }
+            return results;
         }
 
         private static void ReadClassMethods(BinaryReader reader, ClassSymbols symbols, string path,
@@ -1735,15 +1914,20 @@ namespace RainsAltChecker {
             for (int i = 0; i < count; i++) {
                 Short(reader);
                 string name = symbols.Text[Short(reader)], descriptor = symbols.Text[Short(reader)];
+                MethodActions decoded = null;
+                var hooks = new List<string>();
                 int attributes = Short(reader);
                 for (int j = 0; j < attributes; j++) {
                     string attribute = symbols.Text[Short(reader)];
                     int end = EndOfAttribute(reader, Int32BE(reader));
                     if (attribute == "Code") {
                         var method = ReadMethodCode(reader, symbols, owner, name, descriptor, path);
+                        decoded = method;
                         if (reader.BaseStream.Position > end) throw new InvalidDataException("Code exceeded its attribute.");
                         if ((tickListener && (name == "onStartTick" || name == "onEndTick")) ||
                             descriptor == "(Lnet/minecraftforge/event/TickEvent$ClientTickEvent;)V" ||
+                            descriptor == "(Lnet/minecraftforge/fml/common/gameevent/TickEvent$ClientTickEvent;)V" ||
+                            descriptor == "(Lcpw/mods/fml/common/gameevent/TickEvent$ClientTickEvent;)V" ||
                             descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Pre;)V" ||
                             descriptor == "(Lnet/neoforged/neoforge/client/event/ClientTickEvent$Post;)V") method.Actions |= GameAction.TickHandler;
                         if (descriptor.IndexOf("Lnet/minecraft/network/packet/s2c/play/EntityVelocityUpdateS2CPacket;", StringComparison.Ordinal) >= 0 ||
@@ -1754,15 +1938,23 @@ namespace RainsAltChecker {
                             descriptor.IndexOf("Lnet/minecraft/class_1707;", StringComparison.Ordinal) >= 0) method.Actions |= GameAction.Container;
                         if (method.TickCallbacks != null && Has(method.Actions, GameAction.Tick | GameAction.TickRegister)) callbacks.UnionWith(method.TickCallbacks);
                         parsed.Add(method);
+                    } else if (attribute == "RuntimeVisibleAnnotations" || attribute == "RuntimeInvisibleAnnotations") {
+                        hooks.AddRange(ReadMixinAnnotations(reader, symbols, false));
+                        if (reader.BaseStream.Position > end) throw new InvalidDataException("Annotation exceeded its attribute.");
                     }
                     reader.BaseStream.Position = end;
                 }
+                if (decoded != null && hooks.Count > 0) decoded.Hooks = hooks;
             }
+            var mixinTargets = new List<string>();
             int classAttributes = Short(reader);
-            for (int i = 0; i < classAttributes && callbacks.Count > 0; i++) {
+            for (int i = 0; i < classAttributes; i++) {
                 string attribute = symbols.Text[Short(reader)];
                 int end = EndOfAttribute(reader, Int32BE(reader));
-                if (attribute == "BootstrapMethods") {
+                if (attribute == "RuntimeVisibleAnnotations" || attribute == "RuntimeInvisibleAnnotations") {
+                    mixinTargets.AddRange(ReadMixinAnnotations(reader, symbols, true));
+                    if (reader.BaseStream.Position > end) throw new InvalidDataException("Class annotation exceeded its attribute.");
+                } else if (attribute == "BootstrapMethods" && callbacks.Count > 0) {
                     int bootstrapCount = Short(reader);
                     for (int j = 0; j < bootstrapCount; j++) {
                         int bootstrap = symbols.A[Short(reader)];
@@ -1777,7 +1969,10 @@ namespace RainsAltChecker {
                 }
                 reader.BaseStream.Position = end;
             }
-            foreach (var method in parsed) if (!methods.ContainsKey(method.Key)) methods.Add(method.Key, method);
+            foreach (var method in parsed) {
+                if (method.Hooks != null && mixinTargets.Count > 0) method.MixinTargets = mixinTargets;
+                if (!methods.ContainsKey(method.Key)) methods.Add(method.Key, method);
+            }
         }
 
         private static bool Has(GameAction actions, GameAction required) { return (actions & required) == required; }
@@ -1786,6 +1981,7 @@ namespace RainsAltChecker {
             switch (behavior) {
                 case "TICKATTACK": return GameAction.Target | GameAction.Attack;
                 case "TARGETEDATTACK": return GameAction.TargetedAttack;
+                case "ENTITYVALUEATTACK": return GameAction.TracedEntityAttack;
                 case "CRYSTALCOMBAT": return GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack;
                 case "ANCHORCOMBAT": return GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use;
                 case "TICKTOTEM": return GameAction.Totem | GameAction.Inventory;
@@ -1823,6 +2019,11 @@ namespace RainsAltChecker {
                 (Has(direct, GameAction.CallbackReturn) || (tick && Has(direct, GameAction.TargetedAttack)))) signals.Add("HITBOXCHANGE");
         }
 
+        private static bool HasRelevantMixin(MethodActions method) {
+            return method.MixinTargets != null &&
+                (method.Actions & (GameAction.Cancel | GameAction.CallbackReturn | GameAction.PacketWrite | GameAction.Send)) != 0;
+        }
+
         private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
             var queueDrains = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             foreach (var method in methods.Values) {
@@ -1831,11 +2032,13 @@ namespace RainsAltChecker {
             }
             var actions = new Dictionary<string, GameAction>(StringComparer.Ordinal);
             GameAction observed = GameAction.None;
+            bool hasRelevantMixin = false;
             foreach (var method in methods.Values) {
                 actions[method.Key] = method.Actions;
+                if (HasRelevantMixin(method)) hasRelevantMixin = true;
                 observed |= method.Actions;
             }
-            if (tickTargets.Count == 0 && !Has(observed, GameAction.TickHandler) &&
+            if (tickTargets.Count == 0 && !hasRelevantMixin && !Has(observed, GameAction.TickHandler) &&
                 !Has(observed, GameAction.Reach | GameAction.AttributeWrite) &&
                 !(Has(observed, GameAction.PacketTypeCheck) && (observed & (GameAction.Cancel | GameAction.CallbackReturn)) != 0) &&
                 !Has(observed, GameAction.PacketWrite) && !Has(observed, GameAction.DepthOutline | GameAction.EntityList) &&
@@ -1865,10 +2068,12 @@ namespace RainsAltChecker {
                 bool packetWrite = Has(method.Actions, GameAction.PacketWrite);
                 var signals = new List<string>();
                 AddSpecificActions(method, flags, signals, tick, packetFilter);
+                if (HasRelevantMixin(method)) signals.Add("MIXINHOOK");
                 if (!tick && !packetFilter && !packetReturn && !packetWrite && signals.Count == 0 &&
                     !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
                 string evidence = method.Path + "|" + method.Name;
-                if (tick && Has(flags, GameAction.TargetedAttack)) signals.Add("TARGETEDATTACK");
+                if (tick && Has(flags, GameAction.TracedEntityAttack)) signals.Add("ENTITYVALUEATTACK");
+                else if (tick && Has(flags, GameAction.TargetedAttack)) signals.Add("TARGETEDATTACK");
                 else if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
                 if (tick && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
                 if (tick && Has(flags, GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use)) signals.Add("ANCHORCOMBAT");
@@ -1907,6 +2112,9 @@ namespace RainsAltChecker {
                                 break;
                             }
                         }
+                    }
+                    if (method.MixinTargets != null) {
+                        helper += " [" + String.Join("; ", method.Hooks) + " in " + String.Join(", ", method.MixinTargets) + "]";
                     }
                     hits.Add(kind + "|" + evidence + helper);
                 }
@@ -2071,7 +2279,12 @@ namespace RainsAltChecker {
                         if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
                         if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
                         if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
-                        if (methods.Count < 40000) ReadClassMethods(reader, new ClassSymbols { Text = text, Tag = tag, A = a, B = b }, path, methods, tickTargets, parsedOwners);
+                        if (methods.Count < 40000) {
+                            var symbols = new ClassSymbols { Text = text, Tag = tag, A = a, B = b };
+                            symbols.TraceHitEntity = Array.Exists(text, value => value != null &&
+                                (value == "net/minecraft/class_3966" || value.EndsWith("/EntityHitResult", StringComparison.Ordinal)));
+                            ReadClassMethods(reader, symbols, path, methods, tickTargets, parsedOwners);
+                        }
                         else methodLimit = true;
                     }
                 } catch (IOException) { hits.Add("SKIP|" + path); }
@@ -2300,6 +2513,8 @@ namespace RainsAltChecker {
         ANCHORCOMBAT = 'Bytecode behavior: targeted anchor and glowstone interaction with slot changes from a client tick'
         TICKATTACK = 'Target access and attack references connected to a client tick'
         TARGETEDATTACK = 'Bytecode behavior: target access before an attack in a method reachable from a client tick'
+        ENTITYVALUEATTACK = 'Bytecode behavior: entity from a hit result flows into an attack from a client tick'
+        MIXINHOOK = 'Declared Mixin hook with gameplay code'
         TICKTOTEM = 'Totem and inventory references connected to a client tick'
         OFFHANDSWAP = 'Bytecode behavior: offhand and totem checks before an inventory action from a client tick'
         TICKSWAP = 'Bytecode behavior: slot switching with combat or use input from a client tick'
@@ -2345,6 +2560,7 @@ namespace RainsAltChecker {
     $followedModLinks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $incompleteDeclaredBundles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $archiveFingerprints = @{}
+    $archiveCodeContexts = @{}
     $changedSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
     $standaloneRuleset = @()
@@ -3261,6 +3477,22 @@ namespace RainsAltChecker {
                 if ($knownLibrary) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $path")
                 } else {
+                    if ($bytecodeHits.Count) {
+                        try {
+                            $buildManifest = Read-GameAssetText '' 'META-INF/MANIFEST.MF' $archive 32768
+                            if ($buildManifest) {
+                                $context = @(
+                                    if ($buildManifest -cmatch '(?m)^Fabric-Minecraft-Version: (?<version>[0-9A-Za-z._+-]{1,80})\r?$') {
+                                        "declared game version $($Matches.version)"
+                                    }
+                                    if ($buildManifest -cmatch '(?m)^Fabric-Mapping-Namespace: (?<namespace>intermediary|official|named)\r?$') {
+                                        "declared mapping namespace $($Matches.namespace)"
+                                    }
+                                )
+                                if ($context.Count) { $archiveCodeContexts[$path] = $context -join ' | ' }
+                            }
+                        } catch { $issues.Add("Build metadata could not be read within scan limits: $path") }
+                    }
                     foreach ($hit in $bytecodeHits) {
                         $kind, $class, $method = $hit.Split('|', 3)
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
@@ -3713,6 +3945,7 @@ namespace RainsAltChecker {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
             '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
@@ -3778,7 +4011,7 @@ namespace RainsAltChecker {
                 $sameRoot = $Mod -and $Mod.Root -and $game.Root -and $Mod.Root.TrimEnd('\') -eq $game.Root.TrimEnd('\')
                 $sameReference = $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)
                 if ($loadedClass -and $loadedClass.Pid -eq $gamePid -and $loadedClass.At -and $game.Start -and
-                    ($sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
+                    ($loadedClass.DeclaredByPid -or $sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
                     "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
                 }
             }
@@ -3842,7 +4075,7 @@ namespace RainsAltChecker {
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
-            '^Bytecode behavior:' { $parts[0]; break }
+            '^(?:Bytecode behavior:|Declared Mixin hook with gameplay code$)' { $parts[0]; break }
             '^Mace references with combat control' { 'Mace combat automation indicators'; break }
             '^Spear references with combat control' { 'Spear combat automation indicators'; break }
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
@@ -3876,49 +4109,71 @@ namespace RainsAltChecker {
         if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
-    $genericReasonPattern = '^(?:Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
+    $genericReasonPattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
     $jvmArchiveLoads = @{}
     $jvmLiveLoads = @{}
     $jvmLogStatus = $null
-    if ($JvmClassLog) {
-        try {
-            $inputLog = Get-Item -LiteralPath $JvmClassLog -ErrorAction Stop
-            if ($inputLog.PSIsContainer -or ($inputLog.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $inputLog.Length -gt 64MB) {
-                throw 'JVM class log exceeds inspection limits.'
-            }
-            $inputStream = [IO.File]::Open($inputLog.FullName,'Open','Read','ReadWrite, Delete')
+    $jvmInputs = @(if ($JvmClassLog) { $JvmClassLog }; $declaredJvmLogs.Keys | Sort-Object)
+    $jvmInputs = @($jvmInputs | Sort-Object -Unique)
+    if ($jvmInputs.Count) {
+        $classLine = [regex]::new('^(?<decorators>(?:\[[^\]\r\n]{1,80}\]){1,10})\s+(?<class>[\w.$/]+)\s+source:\s+(?<source>(?:jar:)?file:/.*)$')
+        $readFiles = 0; $unavailable = 0; $readLines = 0; $limited = $false
+        foreach ($inputPath in ($jvmInputs | Select-Object -First 8)) {
             try {
-                $reader = [IO.StreamReader]::new($inputStream)
-                $number = 0
-                $classLine = [regex]::new('^(?<decorators>(?:\[[^\]\r\n]{1,80}\]){1,10})\s+(?<class>[\w.$/]+)\s+source:\s+(?<source>(?:jar:)?file:/.*)$')
-                while ($number -lt 300000 -and $null -ne ($line = $reader.ReadLine())) {
-                    $number++
-                    if ($line.Length -gt 4096) { continue }
-                    $entry = $classLine.Match($line)
-                    if (-not $entry.Success -or -not $entry.Groups['decorators'].Value.Contains('[class,load]')) { continue }
-                    $path = Get-ArchiveEvidencePath $entry.Groups['source'].Value
-                    if (-not $path -or -not $suspects.ContainsKey($path)) { continue }
-                    $at = $null
-                    $processId = 0
-                    $numericTags = 0
-                    foreach ($tag in [regex]::Matches($entry.Groups['decorators'].Value,'\[([^\]]+)\]')) {
-                        $value = $tag.Groups[1].Value
-                        $stamp = [datetimeoffset]::MinValue
-                        if ($value -match '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$' -and [datetimeoffset]::TryParse($value,$dateCulture,'None',[ref]$stamp)) { $at=$stamp.LocalDateTime }
-                        elseif ($value -match '^\d{1,10}$') { $numericTags++; [void][int]::TryParse($value,[ref]$processId) }
-                    }
-                    if ($numericTags -ne 1) { $processId = 0 }
-                    $row = [pscustomobject]@{ At=$at; Pid=$processId; Class=$entry.Groups['class'].Value; Source="$($inputLog.FullName):$number" }
-                    if (-not $jvmArchiveLoads.ContainsKey($path) -or ($at -and (-not $jvmArchiveLoads[$path].At -or $at -gt $jvmArchiveLoads[$path].At))) { $jvmArchiveLoads[$path] = $row }
-                    if ($at -and $processId -and $liveInstances.ContainsKey($processId)) {
-                        $key = "$processId|$path"
-                        if (-not $jvmLiveLoads[$key] -or $at -gt $jvmLiveLoads[$key].At) { $jvmLiveLoads[$key] = $row }
-                    }
+                $inputLog = Get-Item -LiteralPath $inputPath -ErrorAction Stop
+                if ($inputLog.PSIsContainer -or ($inputLog.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $inputLog.Length -gt 64MB) {
+                    throw 'JVM class log exceeds inspection limits.'
                 }
-                $jvmLogStatus = "Read $number lines and linked $($jvmArchiveLoads.Count) flagged archives."
-                if ($number -eq 300000 -and $reader.Peek() -ge 0) { $jvmLogStatus += ' Line limit reached.' }
-            } finally { $inputStream.Dispose() }
-        } catch { $jvmLogStatus = 'The supplied JVM class-load log could not be read within the scan limits.' }
+                $bindings = $declaredJvmLogs[$inputLog.FullName]
+                $inputStream = [IO.File]::Open($inputLog.FullName,'Open','Read','ReadWrite, Delete')
+                $reader = [IO.StreamReader]::new($inputStream)
+                try {
+                    $number = 0
+                    while ($number -lt 300000 -and $null -ne ($line = $reader.ReadLine())) {
+                        $number++
+                        if ($line.Length -gt 4096) { continue }
+                        $entry = $classLine.Match($line)
+                        if (-not $entry.Success -or -not $entry.Groups['decorators'].Value.Contains('[class,load]')) { continue }
+                        $path = Get-ArchiveEvidencePath $entry.Groups['source'].Value
+                        if (-not $path -or -not $suspects.ContainsKey($path)) { continue }
+                        $at = $null
+                        $processId = 0
+                        $numericTags = 0
+                        foreach ($tag in [regex]::Matches($entry.Groups['decorators'].Value,'\[([^\]]+)\]')) {
+                            $value = $tag.Groups[1].Value
+                            $stamp = [datetimeoffset]::MinValue
+                            if ($value -match '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$' -and [datetimeoffset]::TryParse($value,$dateCulture,'None',[ref]$stamp)) { $at=$stamp.LocalDateTime }
+                            elseif ($value -match '^\d{1,10}$') { $numericTags++; [void][int]::TryParse($value,[ref]$processId) }
+                        }
+                        $declared = $false
+                        if ($bindings) {
+                            if ($numericTags -eq 1 -and $bindings.ContainsKey($processId)) { $declared = $true }
+                            elseif (-not $numericTags -and $bindings.Count -eq 1) {
+                                $processId = [int]($bindings.Keys | Select-Object -First 1)
+                                $declared = $true
+                            } else { $processId = 0 }
+                        } elseif ($numericTags -ne 1) { $processId = 0 }
+                        $row = [pscustomobject]@{
+                            At=$at; Pid=$processId; Class=$entry.Groups['class'].Value
+                            Source="$($inputLog.FullName):$number"; DeclaredByPid=$declared
+                        }
+                        if (-not $jvmArchiveLoads.ContainsKey($path) -or ($at -and (-not $jvmArchiveLoads[$path].At -or $at -gt $jvmArchiveLoads[$path].At))) { $jvmArchiveLoads[$path] = $row }
+                        if ($at -and $processId -and $liveInstances.ContainsKey($processId)) {
+                            $game = $liveInstances[$processId]
+                            if ($game.Invalid -or -not $game.Start -or $at -lt $game.Start -or $at -gt $game.Observed.AddSeconds(1)) { continue }
+                            $key = "$processId|$path"
+                            if (-not $jvmLiveLoads[$key] -or $at -gt $jvmLiveLoads[$key].At) { $jvmLiveLoads[$key] = $row }
+                        }
+                    }
+                    $readFiles++
+                    $readLines += $number
+                    if ($number -eq 300000 -and $reader.Peek() -ge 0) { $limited = $true }
+                } finally { $reader.Dispose() }
+            } catch { $unavailable++ }
+        }
+        $jvmLogStatus = "Read $readLines lines across $readFiles logs and linked $($jvmArchiveLoads.Count) flagged archives."
+        if ($limited -or $jvmInputs.Count -gt 8) { $jvmLogStatus += ' Log inspection limit reached.' }
+        if ($unavailable) { $jvmLogStatus += " Unavailable or outside limits: $unavailable logs." }
     }
     foreach ($origin in $modOriginRecords.Values) {
         if ($origin.At -and $suspects.ContainsKey($origin.Path)) { Add-Timeline $origin.At 'Loader discovered archive' "$($origin.Id) | $($origin.Path)" $origin.Source }
@@ -4595,6 +4850,14 @@ try {
             $buildDescription
         }
         "Catalog SHA-256: $catalogFingerprint"
+        foreach ($instancePid in ($liveInstances.Keys | Sort-Object)) {
+            $game = $liveInstances[$instancePid]
+            $version = if ($game.Version) { $game.Version } else { 'unknown' }
+            $javaVersion = if ($game.Runtime) { $game.Runtime } else { 'unknown' }
+            $start = if ($game.Start) { Format-LocalTimestamp $game.Start } else { 'unknown' }
+            "Java session | PID $instancePid | $($game.Launcher) | game $version | Java $javaVersion | started $start"
+            if ($game.Root) { "  Instance: $($game.Root)" }
+        }
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives." }
         ''
@@ -4609,6 +4872,7 @@ try {
             foreach ($running in $runningTools[$file]) { "  Running executable: $running" }
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
+            if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $mod = $inventoryByFile[$file]
             $latest = if ($mod) {
