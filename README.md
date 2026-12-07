@@ -12,7 +12,7 @@ curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/rai
 
 ### What this does
 
-The command downloads `run.cmd` from this repository and runs it. The launcher downloads the scanner at a specific Git commit, checks its SHA-256, and starts it with Windows PowerShell. You can read both files before running the command. [CMD launcher](run.cmd) · [Scanner source at the pinned commit](https://github.com/raincakecat/raincakes-checker/blob/ed20a6e505add3fb372b79ab1faf84bff83c3ff0/AccountReport.ps1)
+The command downloads `run.cmd` from this repository and runs it. The launcher downloads the scanner at a specific Git commit, checks its SHA-256, and starts it with Windows PowerShell. You can read both files before running the command. [CMD launcher](run.cmd) · [Scanner source at the pinned commit](https://github.com/raincakecat/raincakes-checker/blob/bbfeabe2869381bcd61fd159165b0350ef8b671c/AccountReport.ps1)
 
 - **What it reads.** It searches connected local drives for Minecraft Java installs and related tools, including AutoHotkey scripts. It reads launcher profiles, game logs, and mod files. If Minecraft is open, it checks the running game. It also checks available Windows launch and file history, including BAM, Prefetch, and Recycle Bin records. It may ask for administrator permission to read BAM or Prefetch. You can decline and the report will show what was unavailable.
 - **What goes online.** The checker sends Minecraft usernames or UUIDs to Minecraft's public profile services to verify them. It can download reference files and tools for reading Java classes or Prefetch records. The report and scanned files stay on your PC unless you share them.
