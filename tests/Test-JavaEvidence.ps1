@@ -218,7 +218,7 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 }
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
-& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ShowGenericReviewDetails | Out-Null
+& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails | Out-Null
 $expandedPath = Join-Path $expandedDownloads "Raincake's Checker.log"
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
 foreach ($expected in @(

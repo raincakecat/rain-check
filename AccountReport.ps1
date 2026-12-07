@@ -7,6 +7,7 @@ param(
     [switch]$Combined,
     [switch]$CheatScan,
     [switch]$NoDecompile,
+    [ValidateRange(1,4)] [int]$ArchiveWorkers = $(if ([Environment]::ProcessorCount -ge 8) { 4 } elseif ([Environment]::ProcessorCount -ge 4) { 2 } else { 1 }),
     [switch]$KeepReviewZip,
     [switch]$DetailedReport = $true,
     [string]$LiveBaseline,
@@ -1052,6 +1053,58 @@ namespace RainsAltChecker {
         }
     }
     $moduleChecks = @{}
+    $moduleSections = [Collections.Generic.List[hashtable]]::new()
+    $verifyModules = {
+        param([string[]]$Paths)
+        $ErrorActionPreference = 'Stop'
+        foreach ($path in $Paths) {
+            $signature = 'Unavailable'
+            $digest = $null
+            $moduleStream = $null
+            if ($path -match '^[A-Za-z]:\\') {
+                try {
+                    $moduleStream = [IO.File]::OpenRead($path)
+                    try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop).Status } catch {}
+                    $digest = (Get-FileHash -InputStream $moduleStream -Algorithm SHA256 -ErrorAction Stop).Hash
+                } catch {} finally {
+                    if ($moduleStream) { $moduleStream.Dispose() }
+                }
+            }
+            [pscustomobject]@{ Path = $path; Signature = $signature; Hash = $digest }
+        }
+    }
+    function Format-ModuleEvidence($moduleRecords) {
+        $rows = [Collections.Generic.List[string]]::new()
+        if ($RecordLiveBaseline -and $games.Count -eq 1 -and $LiveBaseline) {
+            try {
+                $baselineOutput = [IO.File]::Open($LiveBaseline, 'CreateNew', 'Write', 'None')
+                $baselineWriter = [IO.StreamWriter]::new($baselineOutput)
+                try {
+                    foreach ($module in $moduleRecords) {
+                        if ($module.Hash) { $baselineWriter.WriteLine("$($module.Path)`t$($module.Hash)") }
+                        else { $baselineWriter.WriteLine($module.Path) }
+                    }
+                } finally { $baselineWriter.Dispose() }
+                $rows.Add("  Clean-launch baseline saved: $LiveBaseline")
+            } catch { $rows.Add('  Clean-launch baseline was not saved. Check the path and use a new filename.') }
+        }
+        if ($baselinePaths -and -not @($baselinePaths.Values | Where-Object { $_ }).Count) {
+            $rows.Add('  Existing baseline has paths only. Record a new baseline to compare file hashes.')
+        }
+        foreach ($module in $moduleRecords) {
+            $notes = @(if ($module.Signature -ne 'Valid') { "Review: signature $($module.Signature)" } else { 'Valid signature' })
+            $expected = if ($baselinePaths) { $baselinePaths[$module.Path] }
+            $known = if ($module.Hash) { $signatures[$module.Hash] }
+            if ($known.Kind -eq 'Standalone') { $notes += "Exact catalog hash: $($known.Name)" }
+            if (-not $module.Hash) { $notes += 'File hash unavailable' }
+            elseif ($expected -and $module.Hash -ne $expected) { $notes += 'Review: SHA-256 differs from clean baseline' }
+            elseif ($expected) { $notes += 'SHA-256 matches clean baseline' }
+            if ($ShowCoverageDetails -or $module.Signature -ne 'Valid' -or $notes -match 'Review|Exact catalog|unavailable') {
+                $rows.Add("    $($module.Path) | $($notes -join ' | ')")
+            }
+        }
+        return ,$rows
+    }
     $liveAgentOptions = 0
     Start-ScanPhase 'Live Minecraft and scan setup'
     Show-ScanStatus 64 'Looking for running Minecraft' -Stage
@@ -1256,58 +1309,12 @@ namespace RainsAltChecker {
                     $liveEvidence.Add("  DLL paths absent from clean-launch baseline: $($newPaths.Count)")
                     foreach ($path in ($newPaths | Select-Object -First 25)) { $liveEvidence.Add("    New path: $path") }
                 }
-                $moduleIndex = 0
-                $modulePaths = @($modules.FileName | Sort-Object -Unique)
-                $moduleRecords = @(foreach ($path in $modulePaths) {
-                    $moduleIndex++
-                    Show-ScanStatus 64 "Live game $liveIndex/$($games.Count) | DLLs $moduleIndex/$($modulePaths.Count)"
+                $modulePaths = [string[]]@($modules.FileName | Sort-Object -Unique)
+                foreach ($path in $modulePaths) {
                     if (-not $liveModules.ContainsKey($path)) { $liveModules[$path] = @{} }
                     $liveModules[$path][$gamePid] = $moduleObserved
-                    if (-not $moduleChecks.ContainsKey($path)) {
-                        $signature = 'Unavailable'
-                        $digest = $null
-                        $moduleStream = $null
-                        if ($path -match '^[A-Za-z]:\\') {
-                            try {
-                                $moduleStream = [IO.File]::OpenRead($path)
-                                try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop).Status } catch {}
-                                $digest = (Get-FileHash -InputStream $moduleStream -Algorithm SHA256 -ErrorAction Stop).Hash
-                            } catch {} finally {
-                                if ($moduleStream) { $moduleStream.Dispose() }
-                            }
-                        }
-                        $moduleChecks[$path] = [pscustomobject]@{ Path = $path; Signature = $signature; Hash = $digest }
-                    }
-                    $moduleChecks[$path]
-                })
-                if ($RecordLiveBaseline -and $games.Count -eq 1 -and $LiveBaseline) {
-                    try {
-                        $baselineOutput = [IO.File]::Open($LiveBaseline, 'CreateNew', 'Write', 'None')
-                        $baselineWriter = [IO.StreamWriter]::new($baselineOutput)
-                        try {
-                            foreach ($module in $moduleRecords) {
-                                if ($module.Hash) { $baselineWriter.WriteLine("$($module.Path)`t$($module.Hash)") }
-                                else { $baselineWriter.WriteLine($module.Path) }
-                            }
-                        } finally { $baselineWriter.Dispose() }
-                        $liveEvidence.Add("  Clean-launch baseline saved: $LiveBaseline")
-                    } catch { $liveEvidence.Add('  Clean-launch baseline was not saved. Check the path and use a new filename.') }
                 }
-                if ($baselinePaths -and -not @($baselinePaths.Values | Where-Object { $_ }).Count) {
-                    $liveEvidence.Add('  Existing baseline has paths only. Record a new baseline to compare file hashes.')
-                }
-                foreach ($module in $moduleRecords) {
-                    $notes = @(if ($module.Signature -ne 'Valid') { "Review: signature $($module.Signature)" } else { 'Valid signature' })
-                    $expected = if ($baselinePaths) { $baselinePaths[$module.Path] }
-                    $known = if ($module.Hash) { $signatures[$module.Hash] }
-                    if ($known.Kind -eq 'Standalone') { $notes += "Exact catalog hash: $($known.Name)" }
-                    if (-not $module.Hash) { $notes += 'File hash unavailable' }
-                    elseif ($expected -and $module.Hash -ne $expected) { $notes += 'Review: SHA-256 differs from clean baseline' }
-                    elseif ($expected) { $notes += 'SHA-256 matches clean baseline' }
-                    if ($ShowCoverageDetails -or $module.Signature -ne 'Valid' -or $notes -match 'Review|Exact catalog|unavailable') {
-                        $liveEvidence.Add("    $($module.Path) | $($notes -join ' | ')")
-                    }
-                }
+                $moduleSections.Add(@{ After = $liveEvidence.Count; Paths = $modulePaths })
             } catch { $liveEvidence.Add('  Loaded DLLs unavailable. The process may have closed or Windows denied access.') }
             finally { if ($process) { $process.Dispose() } }
 
@@ -1341,6 +1348,19 @@ namespace RainsAltChecker {
     } catch { $liveEvidence.Add('Live process information could not be read.') }
     $liveEvidence.Add('Loaded DLLs, agents, and process events are review evidence. Legitimate software can produce them.')
 
+    $modulePathsToVerify = [string[]]@($liveModules.Keys | Sort-Object)
+    $moduleWorker = $null
+    if ($modulePathsToVerify.Count -and (Get-Command Get-AuthenticodeSignature).CommandType -eq 'Cmdlet' -and
+        (Get-Command Get-FileHash).ModuleName -eq 'Microsoft.PowerShell.Utility') {
+        try {
+            $moduleWorker = [PowerShell]::Create()
+            [void]$moduleWorker.AddScript($verifyModules.ToString()).AddArgument($modulePathsToVerify)
+            $moduleJob = $moduleWorker.BeginInvoke()
+        } catch {
+            if ($moduleWorker) { $moduleWorker.Dispose(); $moduleWorker = $null }
+        }
+    }
+
     Add-Type -AssemblyName System.IO.Compression
     if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
         $archiveIndicatorSource = @'
@@ -1352,6 +1372,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
 namespace RainsAltChecker {
@@ -2240,6 +2261,38 @@ namespace RainsAltChecker {
                     }
                     hits.Add(kind + "|" + evidence + helper);
                 }
+            }
+        }
+
+        public sealed class PreparedArchive : IDisposable {
+            public FileStream Stream { get; private set; }
+            public ZipArchive Archive { get; private set; }
+            public CombatAnalysis Analysis { get; private set; }
+
+            public static Task<PreparedArchive> Start(string path) {
+                return Task.Run(() => {
+                    var work = new PreparedArchive();
+                    try {
+                        work.Stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                        if (work.Stream.Length <= 512L * 1024 * 1024) {
+                            work.Archive = new ZipArchive(work.Stream, ZipArchiveMode.Read, true);
+                            if (work.Archive.Entries.Count <= 50000) {
+                                work.Analysis = AnalyzeCombatCode(work.Archive);
+                                work.Stream.Position = 0;
+                                return work;
+                            }
+                        }
+                    } catch (Exception) {
+                        // The normal scan retries failures and reports the original coverage reason.
+                    }
+                    work.Dispose();
+                    return null;
+                });
+            }
+
+            public void Dispose() {
+                try { if (Archive != null) Archive.Dispose(); }
+                finally { if (Stream != null) Stream.Dispose(); }
             }
         }
 
@@ -3841,12 +3894,12 @@ namespace RainsAltChecker {
     Start-ScanPhase 'Inspect mods and tools'
     $combatCache = @{}
     $combatCacheStats = @{ Bytes = [long]0; Methods = 0; Hits = 0 }
-    function Get-CombatAnalysis($Archive, [string]$Hash) {
+    function Get-CombatAnalysis($Archive, [string]$Hash, $PreparedAnalysis) {
         if ($Hash -and $combatCache.ContainsKey($Hash)) {
             $combatCacheStats.Hits++
             return $combatCache[$Hash]
         }
-        $analysis = [RainsAltChecker.ArchiveIndicators]::AnalyzeCombatCode($Archive)
+        $analysis = if ($PreparedAnalysis) { $PreparedAnalysis } else { [RainsAltChecker.ArchiveIndicators]::AnalyzeCombatCode($Archive) }
         if ($Hash -and $combatCache.Count -lt 64 -and
             $combatCacheStats.Bytes + $analysis.DecodedBytes -le 64MB -and
             $combatCacheStats.Methods + $analysis.MethodCount -le 40000) {
@@ -3862,11 +3915,24 @@ namespace RainsAltChecker {
         if ($candidate.Inspect) { $archiveLengths[$candidate.File.Length]++ }
     }
     Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
-    $index = 0
+    $sortedCandidates = @($files.Values | Sort-Object { $_.File.FullName })
+    $archiveJobs = @{}
+    $queueIndex = 0
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
-        foreach ($candidate in ($files.Values | Sort-Object { $_.File.FullName })) {
-            $index++
+        for ($position = 0; $position -lt $sortedCandidates.Count; $position++) {
+            $candidate = $sortedCandidates[$position]
+            $index = $position + 1
+            if ($ArchiveWorkers -gt 1) {
+                while ($archiveJobs.Count -lt $ArchiveWorkers -and $queueIndex -lt $sortedCandidates.Count) {
+                    $queued = $sortedCandidates[$queueIndex++]
+                    $queuedFile = $queued.File
+                    if (-not $queued.Inspect -or $queuedFile.Length -gt 512MB -or
+                        $archiveLengths[$queuedFile.Length] -gt 1 -or $libraryHashes[[string]$queuedFile.Length] -or
+                        $publisherSizes.Contains($queuedFile.Length) -or $queuedFile.Directory.Parent.Name -eq 'versions') { continue }
+                    $archiveJobs[$queuedFile.FullName] = [RainsAltChecker.ArchiveIndicators+PreparedArchive]::Start($queuedFile.FullName)
+                }
+            }
             Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
             $file = $candidate.File
             $path = $file.FullName
@@ -3914,8 +3980,14 @@ namespace RainsAltChecker {
             $exactMatch = $null
             $id = $null
             $combatHash = $null
+            $prepared = $null
             try {
-                $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
+                if ($archiveJobs.ContainsKey($path)) {
+                    $job = $archiveJobs[$path]
+                    $archiveJobs.Remove($path)
+                    $prepared = $job.GetAwaiter().GetResult()
+                }
+                $stream = if ($prepared) { $prepared.Stream } else { [IO.File]::Open($path, 'Open', 'Read', 'Read') }
                 if ($filenameLead -and ($file.Extension -notin '.exe','.dll' -or (Test-PortableExecutable $stream))) {
                     $review.Add("Possible standalone client | Filename match only | $path")
                 }
@@ -3945,7 +4017,7 @@ namespace RainsAltChecker {
                     $issues.Add("Archive inspection skipped above 512 MiB: $path")
                     continue
                 }
-                $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
+                $archive = if ($prepared) { $prepared.Archive } else { [IO.Compression.ZipArchive]::new($stream, 'Read', $true) }
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
@@ -4009,7 +4081,7 @@ namespace RainsAltChecker {
                         catch [IO.IOException] { $combatHash = $null }
                         finally { $stream.Position = 0 }
                     }
-                    $combatAnalysis = Get-CombatAnalysis $archive $combatHash
+                    $combatAnalysis = Get-CombatAnalysis $archive $combatHash $prepared.Analysis
                     $bytecodeHits = $combatAnalysis.Hits
                     if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and
                         (Test-FabricReference $archive)) { $knownLibrary = $true }
@@ -4164,11 +4236,20 @@ namespace RainsAltChecker {
                 } else { $issues.Add("File could not be inspected: $path") }
             }
             finally {
-                if ($archive) { $archive.Dispose() }
-                if ($stream) { $stream.Dispose() }
+                if ($prepared) { $prepared.Dispose() }
+                else {
+                    if ($archive) { $archive.Dispose() }
+                    if ($stream) { $stream.Dispose() }
+                }
             }
         }
-    } finally { $sha256.Dispose() }
+    } finally {
+        $sha256.Dispose()
+        foreach ($job in $archiveJobs.Values) {
+            $unused = $job.GetAwaiter().GetResult()
+            if ($unused) { $unused.Dispose() }
+        }
+    }
     $combatCache.Clear()
     $combatAnalysis = $null
     Start-ScanPhase 'Archive follow-up and source review'
@@ -5121,33 +5202,45 @@ namespace RainsAltChecker {
     }
 
 
+    $prefetchJarLeads = [Collections.Generic.List[string]]::new()
+    $prefetchJavaStats = @{ Rows = 0 }
     $readPrefetchFiles = {
         param([string]$Directory, [string[]]$ExeNames, [string]$NamePattern)
         $names = [Collections.Generic.HashSet[string]]::new($ExeNames,[StringComparer]::OrdinalIgnoreCase)
+        $javaCandidates = [Collections.Generic.List[IO.FileInfo]]::new()
         $candidates = @(foreach ($path in [IO.Directory]::EnumerateFiles($Directory,'*.pf')) {
             if ([IO.Path]::GetFileName($path) -notmatch '^(?<exe>.+\.exe)-[a-f0-9]{8}\.pf$') { continue }
             $name = $Matches.exe
-            if ($names.Contains($name) -or [IO.Path]::GetFileNameWithoutExtension($name) -match $NamePattern) {
-                $file = [IO.FileInfo]::new($path)
-                if (-not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $file }
-            }
+            $java = $name -in 'java.exe','javaw.exe'
+            $tracked = $names.Contains($name) -or [IO.Path]::GetFileNameWithoutExtension($name) -match $NamePattern
+            if (-not ($java -or $tracked)) { continue }
+            $file = [IO.FileInfo]::new($path)
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($tracked) { $file }
+            elseif ($java) { $javaCandidates.Add($file) }
         })
+        $selected = @($candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 256) +
+            @($javaCandidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 32)
         $total = 0L
-        $records = @(foreach ($file in ($candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 256)) {
+        $javaTotal = 0L
+        $records = @(foreach ($file in $selected) {
             try {
                 $stream = [IO.File]::Open($file.FullName,'Open','Read','ReadWrite, Delete')
                 try {
                     $length = $stream.Length
-                    if ($length -lt 1 -or $length -gt 4MB -or $total + $length -gt 32MB) { continue }
+                    $extraJava = $file -in $javaCandidates
+                    if ($length -lt 1 -or $length -gt 4MB -or
+                        ($extraJava -and $javaTotal + $length -gt 8MB) -or
+                        (-not $extraJava -and $total + $length -gt 32MB)) { continue }
                     $reader = [IO.BinaryReader]::new($stream)
                     $bytes = $reader.ReadBytes([int]$length)
                     if ($bytes.Length -ne $length) { continue }
-                    $total += $length
+                    if ($extraJava) { $javaTotal += $length } else { $total += $length }
                     [pscustomobject]@{ Name=$file.Name; Bytes=$bytes }
                 } finally { $stream.Dispose() }
             } catch {}
         })
-        [pscustomobject]@{ Candidates=$candidates.Count; Records=$records }
+        [pscustomobject]@{ Candidates=($candidates.Count + $javaCandidates.Count); Records=$records }
     }
 
     function Read-ProtectedPrefetch([string[]]$ExeNames) {
@@ -5207,14 +5300,14 @@ try {
                 if (-not $read.Wait($remaining)) { throw 'The elevated Prefetch reader timed out.' }
                 $count = $read.Result
                 if (-not $count) { break }
-                if ($memory.Length + $count -gt 33MB) { throw 'Invalid Prefetch reader output size.' }
+                if ($memory.Length + $count -gt 41MB) { throw 'Invalid Prefetch reader output size.' }
                 $memory.Write($buffer,0,$count)
             }
             $memory.Position = 0
             $reader = [IO.BinaryReader]::new($memory)
             $candidates = $reader.ReadInt32()
             $count = $reader.ReadInt32()
-            if ($count -lt 0 -or $count -gt 256 -or $candidates -lt $count) { throw 'Invalid Prefetch reader record count.' }
+            if ($count -lt 0 -or $count -gt 288 -or $candidates -lt $count) { throw 'Invalid Prefetch reader record count.' }
             $records = @(for ($i=0; $i -lt $count; $i++) {
                 $name = $reader.ReadString()
                 $size = $reader.ReadInt32()
@@ -5225,6 +5318,50 @@ try {
             })
             [pscustomobject]@{ Candidates=$candidates; Records=$records; FilterLimited=($filterNames.Count -lt $ExeNames.Count) }
         } finally { $pipe.Dispose(); $memory.Dispose() }
+    }
+
+    function Add-JavaPrefetchReferences($Row) {
+        if ($Row.ExecutableName -notin 'java.exe','javaw.exe' -or
+            ($Row.ParsingError -and $Row.ParsingError -ne 'False') -or
+            -not $Row.PSObject.Properties['FilesLoaded']) { return }
+        $prefetchJavaStats.Rows++
+        $filesLoaded = [string]$Row.FilesLoaded
+        if (-not $filesLoaded -or $filesLoaded.Length -gt 2MB) { return }
+        $source = [IO.Path]::GetFileName([string]$Row.SourceFilename)
+        if ($source -notmatch '^JAVA(?:W)?\.EXE-[0-9A-F]{8}\.pf$') { return }
+        $at = [datetimeoffset]::MinValue
+        $lastRun = if ([datetimeoffset]::TryParse([string]$Row.LastRun,$dateCulture,'AssumeUniversal',[ref]$at)) {
+            " | Latest retained Java run: $(Format-LocalTimestamp $at.LocalDateTime)"
+        } else { '' }
+        $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($reference in ($filesLoaded -split ', (?=(?:[A-Z]:\\|\\(?:Device\\|Volume\{)))')) {
+            if ($prefetchJarLeads.Count -ge 32) { break }
+            if ($reference -notmatch '^(?:[A-Z]:\\|\\Device\\HarddiskVolume\d+\\|\\Volume\{[a-f0-9-]{8,64}\}\\)[^|\p{C}<>:"?*]{1,1500}$') { continue }
+            $file = $reference.Substring($reference.LastIndexOf('\') + 1)
+            if ($file -notmatch '^doomsday(?:[ ._-]*(?:client|launcher|loader))?(?:[ ._-]*v?\d[0-9a-z._-]*)?\.jar$' -or
+                -not $paths.Add($reference)) { continue }
+            $prefetchJarLeads.Add("Doomsday filename | $reference | $source$lastRun")
+        }
+    }
+
+    function Read-PrefetchCsv([string]$Exe, [string]$InputPath, [string]$Scratch, [string]$Tag) {
+        $fileName = "$Tag.csv"
+        $arguments = '-d "{0}" -q --csv "{1}" --csvf {2} --co false --dt "yyyy-MM-ddTHH:mm:ss.fffffffK"' -f $InputPath,$Scratch,$fileName
+        $process = Start-Process -FilePath $Exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
+        try {
+            if (-not (Wait-ScanProcess $process 25000 96 'Reading Windows Prefetch')) {
+                $process.Kill()
+                $process.WaitForExit(2000) | Out-Null
+                return @{ Status = 'PECmd timed out'; Rows = @() }
+            }
+            $status = if ($process.ExitCode) { 'PECmd reported incomplete results' } else { '' }
+        } finally { $process.Dispose() }
+        $csv = Join-Path $Scratch $fileName
+        if (-not (Test-Path -LiteralPath $csv -PathType Leaf)) {
+            if (-not $status) { $status = 'No matching Prefetch files could be decoded' }
+            return @{ Status = $status; Rows = @() }
+        }
+        return @{ Status = $status; Rows = @(Import-Csv -LiteralPath $csv) }
     }
 
     function Read-PrefetchLaunches {
@@ -5278,29 +5415,40 @@ try {
                 } finally { $package.Dispose() }
             } finally { $zipStream.Dispose(); $hash.Dispose() }
             $copied = 0
+            $javaCopied = 0
+            $javaDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'java')).FullName
             $stage = 'copying Prefetch files'
             foreach ($file in $snapshot.Records) {
                 try {
-                    [IO.File]::WriteAllBytes((Join-Path $inputDir $file.Name),$file.Bytes)
-                    $copied++
+                    $javaOnly = $file.Name -match '^(?<exe>JAVA(?:W)?\.EXE)-[0-9A-F]{8}\.pf$' -and $Matches.exe -notin $names
+                    if ($javaOnly) {
+                        [IO.File]::WriteAllBytes((Join-Path $javaDir $file.Name),$file.Bytes)
+                        $javaCopied++
+                    } else {
+                        [IO.File]::WriteAllBytes((Join-Path $inputDir $file.Name),$file.Bytes)
+                        $copied++
+                    }
                 } catch {}
             }
-            if (-not $copied) { return 'Matching Prefetch files could not be copied within the scan limits' }
+            if (-not ($copied + $javaCopied)) { return 'Matching Prefetch files could not be copied within the scan limits' }
             $stage = 'running PECmd'
-            $arguments = '-d "{0}" -q --csv "{1}" --csvf prefetch.csv --co false --dt "yyyy-MM-ddTHH:mm:ss.fffffffK"' -f $inputDir,$scratch
-            $process = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru
-            try {
-                if (-not (Wait-ScanProcess $process 25000 96 'Reading Windows Prefetch')) { $process.Kill(); $process.WaitForExit(2000) | Out-Null; return 'Unavailable (PECmd timed out)' }
-                if ($process.ExitCode -ne 0) { return 'Unavailable (PECmd did not complete successfully)' }
-            } finally { $process.Dispose() }
-            $csv = Join-Path $scratch 'prefetch.csv'
-            $stage = 'reading PECmd output'
-            if (-not (Test-Path -LiteralPath $csv -PathType Leaf)) { return 'No matching Prefetch files could be decoded' }
-            $results = @(Import-Csv -LiteralPath $csv)
+            $results = [Collections.Generic.List[object]]::new()
+            $parserNotes = [Collections.Generic.List[string]]::new()
+            foreach ($group in @(@{ Count=$copied; Path=$inputDir; Tag='prefetch' }, @{ Count=$javaCopied; Path=$javaDir; Tag='java' })) {
+                if (-not $group.Count) { continue }
+                try {
+                    $parsed = Read-PrefetchCsv $exe $group.Path $scratch $group.Tag
+                    foreach ($item in $parsed.Rows) { $results.Add($item) }
+                    if ($parsed.Status) { $parserNotes.Add("$($group.Tag): $($parsed.Status)") }
+                } catch { $parserNotes.Add("$($group.Tag): PECmd output could not be read") }
+            }
+            if (-not $results.Count -and $parserNotes.Count) { return "Unavailable ($($parserNotes -join ' | '))" }
+            $copied += $javaCopied
             $skipped = $snapshot.Candidates - $copied
             $errors = 0
             foreach ($row in $results) {
                 if ($row.ParsingError -and $row.ParsingError -ne 'False') { $errors++ }
+                Add-JavaPrefetchReferences $row
                 if ($row.ExecutableName -notmatch '^[^\\/:\p{C}|]+\.exe$' -or
                     ($row.ExecutableName -notin $names -and [IO.Path]::GetFileNameWithoutExtension($row.ExecutableName) -notmatch $standaloneNames)) { continue }
                 $full = Get-LocalJavaPath ([string]$row.FullPath)
@@ -5314,7 +5462,8 @@ try {
                     }
                 }
             }
-            "Parsed $($results.Count) matching files$access. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors.$filterNote"
+            $parserNote = if ($parserNotes.Count) { " $($parserNotes -join ' | ')." } else { '' }
+            "Parsed $($results.Count) matching files$access. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors.$filterNote$parserNote"
         } catch {
             $cause = $_.Exception.GetBaseException()
             if ($stage -eq 'listing Prefetch files' -and $cause -is [UnauthorizedAccessException]) {
@@ -5775,6 +5924,23 @@ try {
             $bundleIssuesByFile[$path].Add("$($Matches.reason): $($Matches.entry)")
         }
     }
+    if ($moduleWorker) {
+        try {
+            foreach ($record in $moduleWorker.EndInvoke($moduleJob)) { $moduleChecks[$record.Path] = $record }
+        } catch {
+            # Any unfinished items are checked in the main session.
+        } finally { $moduleWorker.Dispose() }
+    }
+    $remainingModules = [string[]]@($modulePathsToVerify | Where-Object { -not $moduleChecks.ContainsKey($_) })
+    if ($remainingModules.Count) {
+        foreach ($record in (& $verifyModules $remainingModules)) { $moduleChecks[$record.Path] = $record }
+    }
+    for ($sectionIndex = $moduleSections.Count - 1; $sectionIndex -ge 0; $sectionIndex--) {
+        $section = $moduleSections[$sectionIndex]
+        $records = @(foreach ($path in $section.Paths) { $moduleChecks[$path] })
+        $liveEvidence.InsertRange($section.After, (Format-ModuleEvidence $records))
+    }
+
     $moduleResults = @($liveEvidence | Where-Object { $_ -match '^  Loaded DLLs(?: unavailable|:)' })
     $liveStatus = if (-not $moduleResults.Count) { 'No live inspection completed' }
         elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
@@ -6108,6 +6274,14 @@ try {
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
         "Windows BAM: $bamStatus"
         "Windows Prefetch: $prefetchStatus"
+        if ($prefetchJavaStats.Rows) {
+            "Java Prefetch file references | $($prefetchJavaStats.Rows) Java records with file lists"
+            if ($prefetchJarLeads.Count) {
+                'Paths are filename leads. The saved Java run time does not date an individual file reference.'
+                $prefetchJarLeads.ToArray()
+                if ($prefetchJarLeads.Count -ge 32) { 'Java Prefetch reference display reached the 32-row limit.' }
+            } else { 'No matching Doomsday archive names in those records.' }
+        }
         if ($FullScan) {
             if ($usnStatus.Count) { "NTFS USN Journal: $($usnStatus -join ' | ')" }
             else { 'NTFS USN Journal: No eligible local volumes' }
@@ -6443,16 +6617,70 @@ $missing = [System.Collections.Generic.List[string]]::new()
 $unverified = [System.Collections.Generic.List[string]]::new()
 $conflicts = @{}
 $knownIds = @{}
+$readMinecraftProfile = {
+    param([string]$Uri)
+    try {
+        $response = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 -Uri $Uri -ErrorAction Stop
+        [pscustomobject]@{ Profile = $response; Missing = $false; Failed = $false }
+    } catch {
+        $httpResponse = $_.Exception.Response
+        [pscustomobject]@{ Profile = $null; Missing = [bool]($httpResponse -and [int]$httpResponse.StatusCode -eq 404); Failed = $true }
+    }
+}
+function Get-MinecraftProfiles([string[]]$Keys, [string]$Prefix) {
+    $results = @{}
+    if (-not $Keys.Count) { return $results }
+    $pool = $null
+    if ($Keys.Count -gt 1 -and (Get-Command Invoke-RestMethod).CommandType -eq 'Cmdlet') {
+        try {
+            $pool = [RunspaceFactory]::CreateRunspacePool(1,4)
+            $pool.Open()
+        } catch { if ($pool) { $pool.Dispose(); $pool = $null } }
+    }
+    try {
+        if ($pool) {
+            for ($first = 0; $first -lt $Keys.Count; $first += 4) {
+                $pending = @(for ($k = $first; $k -lt [Math]::Min($first + 4, $Keys.Count); $k++) {
+                    $worker = [PowerShell]::Create()
+                    try {
+                        $worker.RunspacePool = $pool
+                        [void]$worker.AddScript($readMinecraftProfile.ToString()).AddArgument($Prefix + $Keys[$k])
+                        @{ Key = $Keys[$k]; Worker = $worker; Job = $worker.BeginInvoke() }
+                    } catch { $worker.Dispose() }
+                })
+                foreach ($item in $pending) {
+                    try {
+                        $rows = $item.Worker.EndInvoke($item.Job)
+                        if ($rows.Count -eq 1) { $results[$item.Key] = $rows[0] }
+                    } catch {} finally { $item.Worker.Dispose() }
+                }
+            }
+        }
+        foreach ($key in $Keys) {
+            if (-not $results.ContainsKey($key)) { $results[$key] = & $readMinecraftProfile ($Prefix + $key) }
+        }
+    } finally { if ($pool) { $pool.Dispose() } }
+    return $results
+}
 $candidateNames = @((@($minecraft.Keys) + @($identityRecords.Keys)) | Sort-Object -Unique)
 $nameIndex = 0
 $sharedAccountLogs.Clear()
 Start-ScanPhase 'Check account names and UUIDs'
 Show-ScanStatus 90 'Checking IGNs' -Stage
 foreach ($ign in $candidateNames) {
-    $nameIndex++
-    Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking IGNs | $nameIndex/$($candidateNames.Count)"
     $records = if ($identityRecords.ContainsKey($ign)) { $identityRecords[$ign].Values }
     $knownIds[$ign] = @($records | Where-Object { $_ -and $_.Kind -notlike 'Offline *' } | ForEach-Object Id | Sort-Object -Unique)
+}
+$profileLookups = @{}
+if (-not $Offline) {
+    $eligibleNames = [string[]]@($candidateNames | Where-Object {
+        $knownIds[$_].Count -le 1 -and ($minecraft.ContainsKey($_) -or $knownIds[$_].Count)
+    })
+    $profileLookups = Get-MinecraftProfiles $eligibleNames 'https://api.minecraftservices.com/minecraft/profile/lookup/name/'
+}
+foreach ($ign in $candidateNames) {
+    $nameIndex++
+    Show-ScanStatus (90 + [int][Math]::Floor(7 * $nameIndex / $candidateNames.Count)) "Checking IGNs | $nameIndex/$($candidateNames.Count)"
     if ($knownIds[$ign].Count -gt 1) {
         $conflicts[$ign] = $knownIds[$ign]
         continue
@@ -6463,8 +6691,12 @@ foreach ($ign in $candidateNames) {
         continue
     }
     try {
-        $response = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 `
-            -Uri "https://api.minecraftservices.com/minecraft/profile/lookup/name/$ign"
+        $lookup = $profileLookups[$ign]
+        if ($lookup.Failed) {
+            if ($lookup.Missing) { $missing.Add($ign) } else { $unverified.Add($ign) }
+            continue
+        }
+        $response = $lookup.Profile
         if ($response.id -match '^[0-9a-f]{32}$' -and $response.name -ieq $ign) {
             if ($knownIds[$ign].Count -eq 1 -and $knownIds[$ign][0] -ine $response.id) {
                 $conflicts[$ign] = @($knownIds[$ign][0], "$($response.id) (current Minecraft profile)")
@@ -6476,27 +6708,25 @@ foreach ($ign in $candidateNames) {
         } else {
             $unverified.Add($ign)
         }
-    } catch {
-        $httpResponse = $_.Exception.Response
-        if ($httpResponse -and [int]$httpResponse.StatusCode -eq 404) {
-            $missing.Add($ign)
-        } else {
-            $unverified.Add($ign)
-        }
-    }
+    } catch { $unverified.Add($ign) }
 }
 
 $renames = @{}
 $reverseLookups = @{}
 Show-ScanStatus 98 'Checking UUIDs' -Stage
+$eligibleUuids = [string[]]@($missing | ForEach-Object {
+    if ($knownIds[$_].Count -eq 1 -and -not $namesByUuid.ContainsKey($knownIds[$_][0])) { $knownIds[$_][0] }
+} | Select-Object -Unique)
+$uuidLookups = Get-MinecraftProfiles $eligibleUuids 'https://sessionserver.mojang.com/session/minecraft/profile/'
 foreach ($oldName in $missing) {
     if ($knownIds[$oldName].Count -eq 1) {
         $id = $knownIds[$oldName][0]
         if (-not $namesByUuid.ContainsKey($id) -and -not $reverseLookups.ContainsKey($id)) {
             $reverseLookups[$id] = $true
             try {
-                $profile = Invoke-RestMethod -UseBasicParsing -TimeoutSec 5 -MaximumRedirection 0 `
-                    -Uri "https://sessionserver.mojang.com/session/minecraft/profile/$id"
+                $lookup = $uuidLookups[$id]
+                if ($lookup.Failed) { throw 'Historical UUID lookup failed.' }
+                $profile = $lookup.Profile
                 if ($profile.id -ieq $id -and $profile.name -cmatch '^[A-Za-z0-9_]{1,16}$' -and
                     -not $conflicts.ContainsKey($profile.name) -and
                     (-not $knownIds[$profile.name].Count -or $id -in $knownIds[$profile.name]) -and

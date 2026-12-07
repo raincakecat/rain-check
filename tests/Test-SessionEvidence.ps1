@@ -104,7 +104,31 @@ try {
     }
     $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
-    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, UUID evidence, and AutoHotkey input parsing.'
+    $tokens = $null
+    $parseErrors = $null
+    $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
+    foreach ($name in 'Add-JavaPrefetchReferences','Format-LocalTimestamp') {
+        $definition = $scannerAst.Find({ param($node)
+            $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        },$true)
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $dateCulture = [Globalization.CultureInfo]::InvariantCulture
+    $prefetchJavaStats = @{ Rows=0 }
+    $prefetchJarLeads = [Collections.Generic.List[string]]::new()
+    $prefetchFixture = @'
+ExecutableName,SourceFilename,FilesLoaded,LastRun,ParsingError
+javaw.exe,JAVAW.EXE-1234ABCD.pf,"C:\Games\other.jar, C:\Games\Doomsday-1.2.jar, C:\Games\Doomsday-1.2.jar, \DEVICE\HARDDISKVOLUME4\Downloads\Doomsday Launcher.jar, C:\Doomsday\ordinary.jar, C:\Games\NotDoomsday.jar",2026-06-01T12:30:00Z,False
+notjava.exe,NOTJAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,False
+java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
+'@
+    foreach ($row in ($prefetchFixture | ConvertFrom-Csv)) { Add-JavaPrefetchReferences $row }
+    if ($prefetchJavaStats.Rows -ne 1 -or $prefetchJarLeads.Count -ne 2 -or
+        $prefetchJarLeads[0] -notlike '*C:\Games\Doomsday-1.2.jar*Latest retained Java run:*' -or
+        $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*JAVAW.EXE-1234ABCD.pf*') {
+        throw "Incorrect Java Prefetch file references: $($prefetchJarLeads -join ', ')"
+    }
+    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, UUID evidence, AutoHotkey input parsing, and Java Prefetch references.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
