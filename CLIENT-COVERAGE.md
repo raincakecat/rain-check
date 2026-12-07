@@ -17,6 +17,8 @@ The checker shows what it found on the scanned PC. File and class matches establ
 | [Inertia 3.1.3](https://openeye.openmods.info/mod/inertia/3.1.3), Konas, and Rise 5.100r1 | File and compiled class fingerprints for [archived builds](https://github.com/kaxonomy/wonderlandlibrary/tree/229da7fa89ea0823bb069c03951c86fa2f8d24ee/jars). The Inertia 1.12.2 file SHA-256 also matches OpenEye. Inertia 1.14.4 and 1.16.5, Konas, and Rise are archive references. Inertia and Konas have additional code or metadata indicators. |
 | Other established references | Dqrkis, Raven XD, TrollHack, CrossSine, Lambda, Aoba, Trouser Streak, Meteor Rejects, Seppuku, selected Trident cores, ClickCrystals, the Doomsday loader, and selected Prestige components have known file hashes in the catalog. Dqrkis, Raven XD, TrollHack, and CrossSine also have a fingerprint based on all compiled classes in those reference builds. See the [README](README.md#mods-and-tools) for sources. |
 
+**Rebuilt behavior matches** cover paired methods from Vector Addon 0.4.0 and ThunderHack 1.7. They compare normalized instruction and gameplay-call patterns, and show which methods matched.
+
 A **selected class match** compares three specific class paths and their compiled bytes with a release. The match can survive a changed manifest, additional files, and a different archive name. Changes to the selected classes can break it. The report prints the paths and digest so a reviewer can see exactly which code matched. A **class fingerprint** compares the entire set of compiled classes. An **exact hash** compares every byte of the file. Each check applies to the artifact or code it matched, which can also be present in forks.
 
 ## The rest of the submitted list

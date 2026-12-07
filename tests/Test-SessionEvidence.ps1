@@ -1,0 +1,98 @@
+$ErrorActionPreference = 'Stop'
+$scanner = Join-Path $PSScriptRoot '..\AccountReport.ps1'
+$workspace = Join-Path ([IO.Path]::GetTempPath()) ('CheckerSessionTest-' + [guid]::NewGuid())
+$game = Join-Path $workspace 'game'
+$downloads = Join-Path $workspace 'reports'
+$mods = Join-Path $game 'mods'
+$logs = Join-Path $game 'logs'
+try {
+    $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs
+    $first = Join-Path $mods 'session-tool.exe'
+    $copy = Join-Path $mods 'session-copy.exe'
+    [IO.File]::WriteAllText($first,'Harmless executable-name fixture')
+    [IO.File]::Copy($first,$copy)
+    $sha = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
+    $catalog = Join-Path $workspace 'hashes.csv'
+    [IO.File]::WriteAllLines($catalog,@('Name,SHA256,Kind,Bytes', "Session test reference,$sha,Standalone,$((Get-Item -LiteralPath $first).Length)"))
+    $currentUuid = 'aaaaaaaaaaaa4aaabaaaaaaaaaaaaaaa'
+    $secondUuid = 'bbbbbbbbbbbb4bbbbbbbbbbbbbbbbbbb'
+    $offlineUuid = 'cccccccccccc3cccbccccccccccccccc'
+    $lines = @(
+        "[12:00:00] [main/INFO] [cpw.mods.modlauncher.LaunchServiceHandler/MODLAUNCHER]: Launching target 'forgeclient' with arguments [--username, CurrentIgn, --uuid, $currentUuid]",
+        '[12:00:01] [main/INFO]: Setting user: CurrentIgn',
+        "[12:00:02] [main/INFO] [cpw.mods.modlauncher.LaunchServiceHandler/MODLAUNCHER]: Launching target 'forgeclient' with arguments [--username, FormerIgn, --uuid, $currentUuid]",
+        '[12:00:03] [main/INFO]: Setting user: FormerIgn',
+        "[12:00:04] [main/INFO] [cpw.mods.modlauncher.LaunchServiceHandler/MODLAUNCHER]: Launching target 'forgeclient' with arguments [--username, SharedIgn, --uuid, $currentUuid]",
+        '[12:00:05] [main/INFO]: Setting user: SharedIgn',
+        "[12:00:06] [main/INFO] [cpw.mods.modlauncher.LaunchServiceHandler/MODLAUNCHER]: Launching target 'forgeclient' with arguments [--username, SharedIgn, --uuid, $secondUuid]",
+        '[12:00:07] [main/INFO]: Setting user: SharedIgn',
+        "[12:00:08] [main/INFO] [cpw.mods.modlauncher.LaunchServiceHandler/MODLAUNCHER]: Launching target 'forgeclient' with arguments [--username, OfflineIgn, --uuid, $offlineUuid]",
+        '[12:00:09] [main/INFO]: Setting user: OfflineIgn',
+        '[12:00:10] [main/INFO]: Setting user: NameOnlyIgn'
+        )
+    [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),$lines)
+    $clock = Get-Date
+    $java = 'C:\Fixtures\javaw.exe'
+    $fixtures = @(
+        @{Id=1; Offset=-30; Image=$java; ProcessGuid='{game-one}'; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
+        @{Id=5; Offset=-12; Image=$java; ProcessGuid='{game-one}'; ProcessId='170'},
+        @{Id=1; Offset=-10; Image=$java; ProcessGuid='{game-two}'; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
+        @{Id=5; Offset=-2;  Image=$java; ProcessGuid='{game-two}'; ProcessId='170'},
+        @{Id=1; Offset=-9;  Image=$java; ProcessGuid='{game-three}'; ProcessId='171'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
+        @{Id=5; Offset=-4;  Image=$java; ProcessGuid='{game-three}'; ProcessId='171'},
+        @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
+        @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
+        @{Id=1; Offset=-7;  Image='C:\Fixtures\AutoClicker.exe'; ProcessGuid='{unbounded}'; ProcessId='181'},
+        @{Id=1; Offset=-50; Image='C:\Fixtures\TinyTask.exe'; ProcessGuid='{disjoint}'; ProcessId='182'},
+        @{Id=5; Offset=-40; Image='C:\Fixtures\TinyTask.exe'; ProcessGuid='{disjoint}'; ProcessId='182'}
+        )
+    function Get-WinEvent {
+        param($FilterHashtable,$MaxEvents,$ErrorAction)
+    if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Sysmon/Operational') { return }
+    foreach ($fixture in $fixtures) {
+            if ($fixture.Id -notin $FilterHashtable.Id) { continue }
+            $fields = @(
+                foreach ($key in ($fixture.Keys | Where-Object { $_ -notin 'Id','Offset' })) {
+                    '<Data Name="' + $key + '">' + [Security.SecurityElement]::Escape([string]$fixture[$key]) + '</Data>'
+                }
+            )
+            $record = [pscustomobject]@{ Id=$fixture.Id; TimeCreated=$clock.AddMinutes($fixture.Offset); Xml='<Event><EventData>' + ($fields -join '') + '</EventData></Event>' }
+            $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+        }
+        }
+    function Invoke-RestMethod {
+        param($Uri,$TimeoutSec,$MaximumRedirection,[switch]$UseBasicParsing)
+    if ($Uri -like '*/CurrentIgn' -or $Uri -like "*/profile/$currentUuid") { return @{ name='CurrentIgn'; id=$currentUuid } }
+    if ($Uri -like '*/FormerIgn') {
+            $failure = [Exception]::new('Fixture not found')
+            $failure | Add-Member NoteProperty Response ([pscustomobject]@{ StatusCode=404 })
+            throw $failure
+        }
+        throw 'Unverified fixture'
+        }
+    function Get-CimInstance { param($ClassName,$Filter,$ErrorAction); return }
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog
+    $report = [IO.File]::ReadAllText((Join-Path $downloads "Raincake's Checker.log"))
+    $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
+    $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
+    foreach ($value in 'F001','Overlapped Minecraft','Session overlap unknown') {
+    if (-not $excerpt.Contains($value)) { throw "Missing ticket evidence $value. Fixture: $workspace" }
+        }
+    if ($excerpt -match '[A-Z]:\\|Loaded in Minecraft|fixture-secret') { throw 'Ticket excerpt leaked a full path or overstated the finding.' }
+    if ([regex]::Matches($overlap,'Overlapped Minecraft').Count -ne 2 -or $overlap -match 'TinyTask') { throw 'Session overlap was joined incorrectly.' }
+    if (-not $report.Contains("Identical copy: $first") -and -not $report.Contains("Identical copy: $copy")) { throw 'Identical copies were not grouped.' }
+    foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
+    if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
+        }
+    $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
+    if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
+    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, and UUID evidence.'
+} finally {
+    $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
+    $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+    if ($resolved -and $resolved.FullName -eq $workspace -and $resolved.Parent.FullName -eq $temp -and
+        $resolved.Name -match '^CheckerSessionTest-[0-9a-f-]{36}$' -and
+        -not ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $resolved.FullName -Recurse -Force
+    }
+}
