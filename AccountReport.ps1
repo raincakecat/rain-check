@@ -1894,7 +1894,7 @@ namespace RainsAltChecker {
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
-    $hasStandalone = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count -gt 0
+    $standaloneHashCount = @($signatures.Values | Where-Object Kind -eq 'Standalone').Count
     $signatureSizes = [Collections.Generic.HashSet[long]]::new([long[]]@($signatures.Values | Where-Object Bytes | ForEach-Object Bytes))
     $hasUnsizedJarHash = @($signatures.Values | Where-Object { $_.Kind -eq 'Jar' -and -not $_.Bytes }).Count -gt 0
     $hasUnsizedStandalone = @($signatures.Values | Where-Object { $_.Kind -eq 'Standalone' -and -not $_.Bytes }).Count -gt 0
@@ -2282,23 +2282,24 @@ namespace RainsAltChecker {
                     } catch { $issues.Add("Bundled mod metadata unreadable: $OuterPath > $location") }
                     finally { $reader.Dispose() }
                 }
-                if ($signatures.Count) {
-                    $memory.Position = 0
-                    $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
-                    if ($signatures.ContainsKey($nestedHash)) {
-                        $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
-                    }
-                    $publisherRelease = $publisherReleases[$nestedHash]
-                    if ($publisherRelease -and $publisherRelease.Bytes -eq $memory.Length) {
-                        $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
-                        continue
-                    }
+                $memory.Position = 0
+                $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
+                if ($signatures.ContainsKey($nestedHash)) {
+                    $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
+                }
+                $publisherRelease = $publisherReleases[$nestedHash]
+                if ($publisherRelease -and $publisherRelease.Bytes -eq $memory.Length) {
+                    $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
+                    continue
                 }
                 $nestedHits = @([RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested))
-                if ($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and (Test-FabricReference $nested)) {
+                $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)')
+                $inspectGraphMember = $Budget.Graph -and $DeclaredChain -and $isDeclared
+                $verifiedFabric = ($hasNestedCodeHits -or $inspectGraphMember) -and (Test-FabricReference $nested)
+                if ($hasNestedCodeHits -and $verifiedFabric) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $OuterPath > $location")
                 } else {
-                    if ($Budget.Graph -and $DeclaredChain -and $isDeclared -and -not (Test-FabricReference $nested)) {
+                    if ($inspectGraphMember -and -not $verifiedFabric) {
                         [void][RainsAltChecker.ArchiveIndicators]::FindCombatCode($nested,$Budget.Graph,$location)
                     }
                     foreach ($hit in $nestedHits) {
@@ -3813,7 +3814,7 @@ try {
                 foreach ($streamInfo in (Get-Item -LiteralPath $path -Stream '*')) {
                     if ($streamInfo.Stream -in ':$DATA','Zone.Identifier' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
                     $label = 'Additional NTFS stream (review only)'
-                    if ($signatures.Count -and $streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
+                    if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
                         $bytes = [byte[]](Get-Content -LiteralPath $path -Stream $streamInfo.Stream -Encoding Byte -TotalCount 4194305 -ReadCount 0)
                         if ($bytes.Length -le 4MB) {
                             $digest = [BitConverter]::ToString($streamHasher.ComputeHash($bytes)).Replace('-', '')
@@ -4083,7 +4084,7 @@ try {
         "Bundled archives: $nestedInspected inspected, $($archiveLimits.Count) skipped by limits"
         "Verified archives: $($verifiedVanilla.Count) official Minecraft clients, $($verifiedLibraries.Count) Fabric dependencies"
         if ($verifiedPublisherFiles.Count) { "Exact publisher release matches: $($verifiedPublisherFiles.Count)" }
-        $standaloneHashStatus = if ($hasStandalone) { "$(@($signatures.Values | Where-Object Kind -eq 'Standalone').Count) hashes configured" } else { 'no reference hashes' }
+        $standaloneHashStatus = if ($standaloneHashCount) { "$standaloneHashCount hashes configured" } else { 'no reference hashes' }
         "Standalone tools: $standaloneHashStatus, $($standaloneRuleset.Count) publisher rules"
         if ($otherIssues.Count) {
             'Other coverage limits:'
