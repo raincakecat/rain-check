@@ -3815,7 +3815,10 @@ try {
                     if ($streamInfo.Stream -in ':$DATA','Zone.Identifier' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
                     $label = 'Additional NTFS stream (review only)'
                     if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
-                        $bytes = [byte[]](Get-Content -LiteralPath $path -Stream $streamInfo.Stream -Encoding Byte -TotalCount 4194305 -ReadCount 0)
+                        $readStream = @{LiteralPath=$path;Stream=$streamInfo.Stream;TotalCount=4194305;ReadCount=0}
+                        if ($PSVersionTable.PSEdition -eq 'Desktop') { $readStream.Encoding = 'Byte' }
+                        else { $readStream.AsByteStream = $true }
+                        $bytes = [byte[]](Get-Content @readStream)
                         if ($bytes.Length -le 4MB) {
                             $digest = [BitConverter]::ToString($streamHasher.ComputeHash($bytes)).Replace('-', '')
                             if ($signatures.ContainsKey($digest)) { $label = "Exact catalog hash in stream ($($signatures[$digest].Name))" }
