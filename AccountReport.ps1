@@ -498,8 +498,11 @@ if ($CheatScan) {
 }
 $driveClientPaths = @()
 $driveClientLimit = $false
-$standaloneNames = '^(?:prestige(?:[ ._-]*(?:client|launcher|injector))?|doomsday(?:[ ._-]*(?:client|launcher))?|vape(?:[ ._-]*(?:v4|lite|client))?)(?:[ ._-]*v?\d[0-9a-z._-]*)?(?:[ ._-]+(?:setup|installer|windows|win64|x64)){0,3}(?: \(\d+\))?$'
-$knownArchiveNames = '^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday)(?:[-_. ][A-Za-z0-9][A-Za-z0-9_. +()\-]*)?\.(?:jar|zip)(?:\.disabled)?$'
+$standaloneNames = '^(?:prestige(?:[ ._-]*(?:client|launcher|injector))?|doomsday(?:[ ._-]*(?:client|launcher))?|vape(?:[ ._-]*(?:v4|lite|client))?|slinky(?:[ ._-]*(?:client|launcher|loader))?|entropy[ ._-]*(?:client|launcher|loader)|drip[ ._-]*(?:lite|x))(?:[ ._-]*v?\d[0-9a-z._-]*)?(?:[ ._-]+(?:setup|installer|windows|win64|x64)){0,3}(?: \(\d+\))?$'
+$archiveFilenameLeads = 'dqrkis(?:[-_ ]client)?|rusherhack(?:[-_ ]?(?:client|loader|installer))?|future[-_ ]client|shoreline[-_ ]client'
+$archiveNameSuffix = '(?:[-_. ][A-Za-z0-9][A-Za-z0-9_. +()\-]*)?\.(?:jar|zip)(?:\.disabled)?$'
+$archiveLeadNames = "^(?:$archiveFilenameLeads)$archiveNameSuffix"
+$knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
 $shippedSignatures = @{
     # Original release byte sizes and hashes. Sources are recorded in README.md.
     '57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a' = @{ Name = 'Lambda 0.1.0+1.21.11'; Kind = 'Jar'; Bytes = 19789984 }
@@ -528,6 +531,14 @@ $shippedSignatures = @{
     '1c367093f29078e62286f10fe9514479bdcc1594b95d35458c4d9a14faffcb3c' = @{ Name = 'Prestige Injector'; Kind = 'Jar'; Bytes = 11567 }
     '4cfe6e550f42de91e389eb36bb8f78aba4351f4b6570343fb292f466880539af' = @{ Name = 'Prestige psloader'; Kind = 'Standalone'; Bytes = 13312 }
     'B7FACE8F799B9B8C97A5A3367447FA8ECC9D6E36FDFB917826846D44BBC78B31' = @{ Name = 'Doomsday vendor loader (2026-12-06)'; Kind = 'Jar'; Bytes = 3061232; Source = 'Doomsday official download' }
+    '747978D22B343DC999D3ECECD6D0183C8B52CBF27D8CC6BCCA772DA58AF0CC48' = @{ Name = 'Dqrkis official download (2026-12-06)'; Kind = 'Jar'; Bytes = 1563190; Source = 'Dqrkis official site' }
+    '928a3ca933b66b967e1cbd051f6f240817338656619208dc3c94d885591604f8' = @{ Name = 'Aoba 26.3 (2026-11-28)'; Kind = 'Jar'; Bytes = 16448760; Source = 'Cocolots GitHub releases' }
+    '29c69e9f75542c49b7c35d4a4323ffea9687cb161dc1093a9ba2c8f1239b5c2b' = @{ Name = 'Aoba 26.3 (2026-10-31)'; Kind = 'Jar'; Bytes = 16442689; Source = 'Cocolots GitHub releases' }
+    'c0558aed1e07e7ca27285b9fc0d62a2a0876ef413d577f2c496eb7af8b21ee6e' = @{ Name = 'Trouser Streak 1.7.0 for 26.3'; Kind = 'Jar'; Bytes = 955410; Source = 'etianl GitHub releases' }
+    'b3c89266882e1e7ff1eda4a23f710efd1db07a0722d9b6dcb51fed49b5d856f4' = @{ Name = 'Trouser Streak 1.7.0 for 26.2'; Kind = 'Jar'; Bytes = 951281; Source = 'etianl GitHub releases' }
+    'b2d8a077d579dcb6e7eac99c8569491e127b7fd57d6463be27d63cf054b88ef4' = @{ Name = 'Meteor Rejects 0.3'; Kind = 'Jar'; Bytes = 3163659; Source = 'AntiCope GitHub releases' }
+    '7aa5e6c22664eeea6f2927727c82c67206c29495eebbb2e3c29e8c134278d94f' = @{ Name = 'Meteor Rejects 0.3'; Kind = 'Jar'; Bytes = 3177032; Source = 'AntiCope GitHub releases' }
+    '07f85d34845ca97ac56f4d11f79ecd33ed8bd21872df5903a856f7d74ec08122' = @{ Name = 'Seppuku 3.3.0'; Kind = 'Jar'; Bytes = 1637426; Source = 'SeppukuDevelopment GitHub releases' }
 }
 $driveReadFailures = @{}
 function Get-DriveReadLimits {
@@ -1283,6 +1294,29 @@ namespace RainsAltChecker {
                 return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(summary.ToString())));
             }
         }
+        public static string ClassContentDigest(ZipArchive archive, int expectedCount) {
+            var classes = new List<ZipArchiveEntry>();
+            long totalBytes = 0;
+            foreach (var entry in archive.Entries) {
+                if (!entry.FullName.EndsWith(".class", StringComparison.Ordinal)) continue;
+                if (classes.Count == expectedCount || entry.Length < 4 || entry.Length > 512 * 1024 ||
+                    (totalBytes += entry.Length) > 64 * 1024 * 1024) return null;
+                classes.Add(entry);
+            }
+            if (classes.Count != expectedCount) return null;
+            var hashes = new List<string>(classes.Count);
+            using (var sha = SHA256.Create()) {
+                foreach (var entry in classes) {
+                    using (var reader = new BinaryReader(entry.Open())) {
+                        byte[] bytes = reader.ReadBytes((int)entry.Length + 1);
+                        if (bytes.Length != entry.Length || bytes[0] != 0xca || bytes[1] != 0xfe || bytes[2] != 0xba || bytes[3] != 0xbe) return null;
+                        hashes.Add(BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", ""));
+                    }
+                }
+                hashes.Sort(StringComparer.Ordinal);
+                return BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(String.Join("\n", hashes)))).Replace("-", "");
+            }
+        }
         private static int Byte(BinaryReader reader) { return reader.ReadByte(); }
         private static int Short(BinaryReader reader) { return (Byte(reader) << 8) | Byte(reader); }
         private static void Skip(BinaryReader reader, int count) {
@@ -1294,7 +1328,7 @@ namespace RainsAltChecker {
             None = 0, Tick = 1, Target = 2, Attack = 4, Use = 8, Slot = 16, Inventory = 32,
             Input = 64, Totem = 128, Reach = 256, AttributeWrite = 512, Movement = 1024, Aim = 2048,
             GamePacket = 4096, Send = 8192, TickRegister = 16384, TickHandler = 32768, CombatKey = 65536,
-            PacketTypeCheck = 131072, Cancel = 262144, Crystal = 524288
+            PacketTypeCheck = 131072, Cancel = 262144, Crystal = 524288, Anchor = 1048576, Glowstone = 2097152
         }
 
         internal sealed class MethodActions {
@@ -1336,6 +1370,8 @@ namespace RainsAltChecker {
                 if (crossed) {
                     string kind = null;
                     if (Has(flags, GameAction.Totem | GameAction.Inventory) && Has(current.Actions, GameAction.Inventory)) kind = "automatic totem equip";
+                    else if (Has(flags, GameAction.Target | GameAction.Anchor | GameAction.Glowstone | GameAction.Slot | GameAction.Use) &&
+                        Has(current.Actions, GameAction.Use)) kind = "targeted anchor and glowstone interaction";
                     else if (Has(flags, GameAction.Target) && (current.Actions & (GameAction.Attack | GameAction.Use)) != 0)
                         kind = Has(flags, GameAction.Crystal) ? "targeted crystal combat action" :
                             Has(flags, GameAction.Slot) ? "targeted slot swap and combat action" : "targeted combat action";
@@ -1426,7 +1462,13 @@ namespace RainsAltChecker {
             bool write = opcode == 179 || opcode == 181;
             if ((owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") &&
                 (name == "field_8288" || name == "TOTEM_OF_UNDYING")) return GameAction.Totem;
-            if ((owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") && name == "END_CRYSTAL") return GameAction.Crystal;
+            if (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") {
+                if (name == "END_CRYSTAL" || name == "field_8301") return GameAction.Crystal;
+                if (name == "RESPAWN_ANCHOR" || name == "field_23141") return GameAction.Anchor;
+                if (name == "GLOWSTONE" || name == "field_8801") return GameAction.Glowstone;
+            }
+            if ((owner == "net/minecraft/block/Blocks" || owner == "net/minecraft/world/level/block/Blocks" || owner == "net/minecraft/class_2246") &&
+                (name == "RESPAWN_ANCHOR" || name == "field_23152")) return GameAction.Anchor;
             if ((owner == "net/minecraft/class_5134" || owner.EndsWith("/EntityAttributes", StringComparison.Ordinal) ||
                  owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
                 (name == "field_47759" || name == "ENTITY_INTERACTION_RANGE" || name == "PLAYER_ENTITY_INTERACTION_RANGE")) return GameAction.Reach;
@@ -1439,7 +1481,8 @@ namespace RainsAltChecker {
             if (owner == "net/minecraft/class_636" || owner.EndsWith("/ClientPlayerInteractionManager", StringComparison.Ordinal) ||
                 owner.EndsWith("/MultiPlayerGameMode", StringComparison.Ordinal)) {
                 if (name == "method_2918" || name == "method_75407" || name == "attackEntity" || name == "attackWithPiercingWeapon" || name == "attack") return GameAction.Attack;
-                if (name == "method_2919" || name == "interactItem" || name == "useItem") return GameAction.Use;
+                if (name == "method_2919" || name == "method_2896" || name == "interactItem" || name == "interactBlock" ||
+                    name == "useItem" || name == "useItemOn") return GameAction.Use;
                 if (name == "method_2906" || name == "clickSlot" || name == "handleInventoryMouseClick") return GameAction.Inventory;
             }
             if (owner == "net/minecraft/class_1661" || owner.EndsWith("/PlayerInventory", StringComparison.Ordinal) ||
@@ -1589,6 +1632,8 @@ namespace RainsAltChecker {
         private static GameAction BehaviorActions(string behavior) {
             switch (behavior) {
                 case "TICKATTACK": return GameAction.Target | GameAction.Attack;
+                case "CRYSTALCOMBAT": return GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack;
+                case "ANCHORCOMBAT": return GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use;
                 case "TICKTOTEM": return GameAction.Totem | GameAction.Inventory;
                 case "TICKSWAP": return GameAction.Slot | GameAction.Attack | GameAction.Use | GameAction.Input | GameAction.Target;
                 case "TICKINPUT": return GameAction.CombatKey | GameAction.Input | GameAction.Target;
@@ -1633,6 +1678,8 @@ namespace RainsAltChecker {
                 string evidence = method.Path + "|" + method.Name;
                 var signals = new List<string>();
                 if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
+                if (tick && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
+                if (tick && Has(flags, GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use)) signals.Add("ANCHORCOMBAT");
                 if (tick && Has(flags, GameAction.Totem | GameAction.Inventory)) signals.Add("TICKTOTEM");
                 if (tick && Has(flags, GameAction.Slot) && ((flags & (GameAction.Attack | GameAction.Use)) != 0) && ((flags & (GameAction.Target | GameAction.Input)) != 0)) signals.Add("TICKSWAP");
                 if (tick && Has(flags, GameAction.CombatKey | GameAction.Input | GameAction.Target)) signals.Add("TICKINPUT");
@@ -1889,8 +1936,22 @@ namespace RainsAltChecker {
         @{ Name = 'Trident CartCore'; Id = 'cartcore'; Entry = 'thetruetrident.cartcore.CartcoreClient'; Package = 'thetruetrident/cartcore/' }
         @{ Name = 'Trident BridgeCore'; Id = 'bridgecore'; Entry = 'thetruetrident.bridgecore.BridgecoreClient'; Package = 'thetruetrident/bridgecore/' }
         @{ Name = 'Trident TotemCore'; Id = ''; Entry = 'thetruetrident.totemcore.coreMainClient'; Package = 'thetruetrident/totemcore/' }
+        @{ Name = 'Aoba Client'; Id = 'aoba'; Entry = 'net.aoba.Aoba'; Package = 'net/aoba/' }
+        @{ Name = 'Jex Client'; Id = 'jex'; Entry = 'me.dustin.jex.load.JexLoad'; Package = 'me/dustin/jex/' }
+        @{ Name = 'Trouser Streak'; Id = 'streak-addon'; Entry = 'pwn.noobs.trouserstreak.Trouser'; Package = 'pwn/noobs/trouserstreak/' }
+        @{ Name = 'Meteor Rejects'; Id = 'meteor-rejects'; Entry = 'anticope.rejects.MeteorRejectsAddon'; Package = 'anticope/rejects/' }
+        @{ Name = 'BlackOut (Meteor add-on)'; Id = ''; Entry = 'kassuk.addon.blackout.BlackOut'; Package = 'kassuk/addon/blackout/' }
+        @{ Name = '3arthh4ck'; Id = 'earthhack'; Package = 'me/earth/earthhack/' }
+        @{ Name = 'ForgeHax'; Id = 'forgehax'; Package = 'dev/fiki/forgehax/' }
+        @{ Name = 'KAMI Blue'; Id = 'kamiblue'; Package = '' }
+        @{ Name = 'GameSense'; Id = 'gamesense'; Package = 'com/gamesense/client/' }
+        @{ Name = 'Seppuku'; Id = 'seppukumod'; Package = 'me/rigamortis/seppuku/' }
     )
     $prefixes = [string[]]@($catalog | ForEach-Object Package)
+    $compiledReferences = @{
+        '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = 'Dqrkis official build (2026-12-06)'
+    }
+    $compiledReferenceClassCount = 2139
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
@@ -1943,6 +2004,8 @@ namespace RainsAltChecker {
     $archiveNames = [Collections.Generic.List[string]]::new()
     $nestedInspected = 0
     $codeLabels = @{
+        CRYSTALCOMBAT = 'Bytecode behavior: crystal targeting with automatic use and attack from a client tick'
+        ANCHORCOMBAT = 'Bytecode behavior: targeted anchor and glowstone interaction with slot changes from a client tick'
         TICKATTACK = 'Bytecode behavior: target access and attack from a client tick'
         TICKTOTEM = 'Bytecode behavior: totem access and inventory action from a client tick'
         TICKSWAP = 'Bytecode behavior: slot switching with combat or use input from a client tick'
@@ -1991,7 +2054,8 @@ namespace RainsAltChecker {
         }
     } catch { $issues.Add('Standalone metadata rules could not be read.') }
     $catalogRows = [string[]]@(
-        @('Filename',$standaloneNames,$knownArchiveNames) -join '|'
+        @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
+        foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferenceClassCount,$digest,$compiledReferences[$digest]) -join '|' }
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
@@ -2090,7 +2154,7 @@ namespace RainsAltChecker {
         try { return [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key] }
         catch { return $false }
     }
-    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot) {
+    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot, [switch]$ProbeLooseJars) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $configured = $ModRoot -and (Join-Path $ModRoot 'logs') -in $configuredLogDirectories -and (Test-Path -LiteralPath $ModRoot -PathType Container)
@@ -2146,12 +2210,14 @@ namespace RainsAltChecker {
                             if (-not $disguised) { continue }
                         }
                         $inspectKnownArchive = $child.Name -match $knownArchiveNames
-                        if ($NameOnly -and -not $inspectKnownArchive -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
+                        $probeClasses = $ProbeLooseJars -and $child.Extension -ieq '.jar'
+                        if ($NameOnly -and -not $inspectKnownArchive -and -not $probeClasses -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
                         if ($files.ContainsKey($child.FullName)) {
                             $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect -or $inspectKnownArchive
+                            if ($probeClasses) { $files[$child.FullName].ProbeClasses = $true }
                             if ($ModRoot) { $files[$child.FullName].ModRoot = $ModRoot }
                         } else {
-                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = ($Inspect -or $inspectKnownArchive); ModRoot = $ModRoot; UnexpectedExtension = $disguised }
+                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = ($Inspect -or $inspectKnownArchive); ModRoot = $ModRoot; UnexpectedExtension = $disguised; ProbeClasses = $probeClasses }
                         }
                         if ($disguised) { $files[$child.FullName].UnexpectedExtension = $true }
                     }
@@ -2286,6 +2352,11 @@ namespace RainsAltChecker {
                 $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
                 if ($signatures.ContainsKey($nestedHash)) {
                     $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
+                } else {
+                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($nested,$compiledReferenceClassCount)
+                    if ($digest -and $compiledReferences.ContainsKey($digest)) {
+                        $review.Add("Bundled class fingerprint match | $($compiledReferences[$digest]) in $location ($digest) | $OuterPath")
+                    }
                 }
                 $publisherRelease = $publisherReleases[$nestedHash]
                 if ($publisherRelease -and $publisherRelease.Bytes -eq $memory.Length) {
@@ -2334,7 +2405,7 @@ namespace RainsAltChecker {
         Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
-        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars
     }
     foreach ($path in $driveClientPaths) {
         if ($files.ContainsKey($path)) { continue }
@@ -2502,9 +2573,10 @@ namespace RainsAltChecker {
                 } catch { $issues.Add("Standalone file metadata unavailable: $path") }
             }
             $hashCandidate = $signatureSizes.Contains($file.Length) -or $hasUnsizedStandalone -or ($candidate.Inspect -and $hasUnsizedJarHash)
-            if (-not $candidate.Inspect -and -not $hashCandidate) { continue }
+            if (-not $candidate.Inspect -and -not $candidate.ProbeClasses -and -not $hashCandidate) { continue }
             $stream = $null
             $archive = $null
+            $exactMatch = $null
             try {
                 $stream = [IO.File]::Open($path, 'Open', 'Read', 'Read')
                 $knownLibrary = $false
@@ -2513,9 +2585,10 @@ namespace RainsAltChecker {
                 if ($libraryHash -or $checkPublisher -or $hashCandidate) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
                     $knownLibrary = $libraryHash -and $id -ceq $libraryHash
-                    if ($signatures.ContainsKey($id)) {
-                        $reference = if ($signatures[$id].Source) { " | Reference: $($signatures[$id].Source)" } else { '' }
-                        $found.Add("$($signatures[$id].Name) | SHA-256 $id$reference | $path")
+                    $exactMatch = $signatures[$id]
+                    if ($exactMatch) {
+                        $reference = if ($exactMatch.Source) { " | Reference: $($exactMatch.Source)" } else { '' }
+                        $found.Add("$($exactMatch.Name) | SHA-256 $id$reference | $path")
                         if (-not $candidate.Inspect) { continue }
                     }
                     $publisherRelease = if ($checkPublisher) { $publisherReleases[$id] }
@@ -2526,18 +2599,31 @@ namespace RainsAltChecker {
                     }
                     $stream.Position = 0
                 }
-                if (-not $candidate.Inspect) { continue }
+                if (-not $candidate.Inspect -and -not $candidate.ProbeClasses) { continue }
                 if ($stream.Length -gt 512MB) {
                     $issues.Add("Archive inspection skipped above 512 MiB: $path")
                     continue
                 }
                 $archive = [IO.Compression.ZipArchive]::new($stream, 'Read', $true)
-                if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
                 }
                 $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
+                if (-not $exactMatch) {
+                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledReferenceClassCount)
+                    if ($digest -and $compiledReferences.ContainsKey($digest)) {
+                        $review.Add("Known compiled classes | $($compiledReferences[$digest]) | Classes SHA-256 $digest | $path")
+                    }
+                }
+                if (-not $candidate.Inspect) { continue }
+                if (-not $exactMatch -and $file.Name -match $archiveLeadNames -and ($archive.GetEntry('fabric.mod.json') -or
+                    $archive.GetEntry('quilt.mod.json') -or $archive.GetEntry('mcmod.info') -or
+                    $archive.GetEntry('META-INF/mods.toml') -or $archive.GetEntry('META-INF/neoforge.mods.toml') -or
+                    $archive.GetEntry('META-INF/MANIFEST.MF'))) {
+                    $review.Add("Possible client archive | Filename match only | $path")
+                }
+                if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
                 $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($archive, $modMetadataPaths)
                 if ($duplicate) {
                     $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
@@ -2693,7 +2779,12 @@ namespace RainsAltChecker {
                     $stream.Position = 0
                     $archiveFingerprints[$path] = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
                 }
-            } catch { $issues.Add("File could not be inspected: $path") }
+            } catch {
+                $cause = $_.Exception.GetBaseException()
+                if ($cause.HResult -in -2147024671,-2147024670) {
+                    $issues.Add("Windows security blocked access to a file: $path")
+                } else { $issues.Add("File could not be inspected: $path") }
+            }
             finally {
                 if ($archive) { $archive.Dispose() }
                 if ($stream) { $stream.Dispose() }
@@ -3036,6 +3127,7 @@ namespace RainsAltChecker {
             '^Inventory packet' { 'The same class references an inventory-click packet and a send API.'; break }
             '^Inventory interaction' { 'The class references the inventory click API, which ordinary inventory mods can also use.'; break }
             '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
+            ' \(class fingerprint\)$' { 'The compiled Java class bytes match a known build. The archive metadata and other resources can differ.'; break }
             '^Module names' { 'Class names resemble modules from multiple categories. The names do not establish what the code does.'; break }
             '\(exact hash\)$' { 'The file bytes match a SHA-256 in the catalog.'; break }
             '\(mod ID\)$' { 'The archive declares a cataloged mod ID. A manifest can copy that ID.'; break }
@@ -3159,7 +3251,8 @@ namespace RainsAltChecker {
             '^Hotbar-selection' { 'Hotbar-selection packet calls'; break }
             '^Packet (?:cancellation hook|redirect hook|argument modification hook) indicator$' { $parts[0]; break }
             '^Bundled ' { "$($parts[0]) ($($parts[1]))"; break }
-            '^Possible standalone client$' { 'Possible client filename'; break }
+            '^Possible (?:standalone client|client archive)$' { 'Possible client filename'; break }
+            '^Known compiled classes$' { "$($parts[1]) (class fingerprint)"; break }
             '^Standalone publisher and product match$' { $parts[1]; break }
             '^Standalone product and embedded marker match$' { $parts[1]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
