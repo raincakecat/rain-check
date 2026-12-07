@@ -152,6 +152,17 @@ $differentUri = ([uri]$different).AbsoluteUri
     "[$($when.ToString('HH:mm:ss'))] [Render thread/INFO]: Setting user: SharedLogIGN"
 ) | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
 
+$archiveLog = Join-Path $logs '2025-01-01-1.log.gz'
+$archiveStream = [IO.File]::Create($archiveLog)
+try {
+    $gzip = [IO.Compression.GZipStream]::new($archiveStream, [IO.Compression.CompressionMode]::Compress, $true)
+    $writer = [IO.StreamWriter]::new($gzip)
+    try {
+        $writer.WriteLine('[09:15:00] [Render thread/INFO]: Reloading ResourceManager: fabric, wurst')
+        $writer.WriteLine('[09:15:05] [Render thread/INFO]: Setting user: ArchivedLogIGN')
+    } finally { $writer.Dispose() }
+} finally { $archiveStream.Dispose() }
+
 function Get-CimInstance {
     [CmdletBinding()]param($ClassName,$Filter)
     if ($Filter -like "*javaw.exe*") {
@@ -176,8 +187,8 @@ foreach ($expected in @(
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
     'Read 2 lines across 1 logs and linked 2 flagged archives', 'declared game version 1.21.11 | declared mapping namespace named',
-    'Account logs reused | 1',
-    'latest.log:4', 'Setting user: SharedLogIGN'
+    'Account logs reused | 2',
+    'latest.log:4', 'Setting user: SharedLogIGN', '2025-01-01-1.log.gz:2', 'Setting user: ArchivedLogIGN'
 )) {
     if (-not $report.Contains($expected)) { throw "Missing regression evidence: $expected. Report: $reportPath" }
 }

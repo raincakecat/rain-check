@@ -1351,6 +1351,7 @@ using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace RainsAltChecker {
@@ -2474,24 +2475,105 @@ namespace RainsAltChecker {
                 Classes = classes, ClassBytes = bytes
             };
         }
-        public static bool[] FindClassPaths(ZipArchive archive, string[] selectors) {
-            var found = new bool[selectors.Length];
-            int remaining = found.Length;
-            foreach (var entry in archive.Entries) {
-                string name = entry.FullName;
-                if (!name.EndsWith(".class", StringComparison.Ordinal)) continue;
+        public sealed class ClassPathSelectors {
+            private readonly string[] selectors;
+            private readonly List<int> exact = new List<int>();
+            private readonly Dictionary<string, List<int>> packages =
+                new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            private readonly int packageCount;
+
+            public ClassPathSelectors(string[] selectors) {
+                this.selectors = selectors;
                 for (int i = 0; i < selectors.Length; i++) {
                     string selector = selectors[i];
-                    if (found[i] || String.IsNullOrEmpty(selector)) continue;
-                    bool matches = selector.EndsWith("/", StringComparison.Ordinal)
-                        ? name.StartsWith(selector, StringComparison.Ordinal)
-                        : name.Equals(selector, StringComparison.Ordinal);
-                    if (!matches) continue;
-                    found[i] = true;
-                    if (--remaining == 0) return found;
+                    if (String.IsNullOrEmpty(selector)) continue;
+                    if (selector.EndsWith(".class", StringComparison.Ordinal)) exact.Add(i);
+                    if (!selector.EndsWith("/", StringComparison.Ordinal)) continue;
+                    string root = selector.Substring(0, selector.IndexOf('/') + 1);
+                    List<int> indices;
+                    if (!packages.TryGetValue(root, out indices)) packages.Add(root, indices = new List<int>());
+                    indices.Add(i);
+                    packageCount++;
                 }
             }
-            return found;
+
+            public bool[] Find(ZipArchive archive) {
+                var found = new bool[selectors.Length];
+                foreach (int index in exact) found[index] = archive.GetEntry(selectors[index]) != null;
+                int remaining = packageCount;
+                foreach (var entry in archive.Entries) {
+                    if (remaining == 0) break;
+                    string name = entry.FullName;
+                    int slash = name.IndexOf('/');
+                    if (slash < 0 || !name.EndsWith(".class", StringComparison.Ordinal)) continue;
+                    List<int> indices;
+                    if (!packages.TryGetValue(name.Substring(0, slash + 1), out indices)) continue;
+                    foreach (int index in indices) {
+                        if (found[index] || !name.StartsWith(selectors[index], StringComparison.Ordinal)) continue;
+                        found[index] = true;
+                        remaining--;
+                    }
+                }
+                return found;
+            }
+        }
+
+        public sealed class LaunchLogReader {
+            private static readonly Regex ResourceSeparator = new Regex(@",\s*");
+
+            public static IEnumerable<string> MatchResourceIds(string list, HashSet<string> wanted) {
+                foreach (string id in ResourceSeparator.Split(list)) {
+                    if (wanted.Contains(id)) yield return id;
+                }
+            }
+
+            public sealed class AccountLine {
+                public int Number { get; private set; }
+                public string Text { get; private set; }
+                internal AccountLine(int number, string text) { Number = number; Text = text; }
+            }
+
+            private readonly StreamReader reader;
+            public int LineNumber { get; private set; }
+            public List<AccountLine> AccountLines { get; private set; }
+
+            public LaunchLogReader(StreamReader reader, bool shareAccounts) {
+                this.reader = reader;
+                if (shareAccounts) AccountLines = new List<AccountLine>();
+            }
+
+            private string ReadLine() {
+                if (LineNumber >= 2000) return null;
+                string line = reader.ReadLine();
+                if (line == null) return null;
+                LineNumber++;
+                if (AccountLines != null) {
+                    // Forge launch arguments can contain credentials. Leave those logs to the account reader.
+                    if (line.Contains("/MODLAUNCHER]: Launching target ")) AccountLines = null;
+                    else if (line.Contains("]: Setting user: ")) {
+                        if (line.Length > 512 || AccountLines.Count >= 64) AccountLines = null;
+                        else AccountLines.Add(new AccountLine(LineNumber, line));
+                    }
+                }
+                return line;
+            }
+
+            public string ReadModLine(bool listing, bool listingsEnabled, bool origins, bool agentWarnings) {
+                string line;
+                while ((line = ReadLine()) != null) {
+                    if ((listingsEnabled && (listing || line.Contains("Reloading ResourceManager: ") || line.Contains(" mods:"))) ||
+                        (origins && line.Contains("Found valid mod file ")) ||
+                        (agentWarnings && line.Length <= 4096 && line.Contains("agent has been loaded dynamically"))) return line;
+                }
+                return null;
+            }
+
+            public void FinishAccountSnapshot() {
+                try {
+                    while (AccountLines != null && ReadLine() != null) { }
+                } catch (IOException) { AccountLines = null; }
+                catch (InvalidDataException) { AccountLines = null; }
+            }
         }
 
         public static int FindModuleFamilies(ZipArchive archive) {
@@ -2566,6 +2648,7 @@ namespace RainsAltChecker {
         @{ Name = 'MatHax Legacy'; Id = 'mathaxlegacy'; Entry = 'mathax.legacy.client.MatHaxLegacy'; Package = 'mathax/legacy/client/' }
     )
     $classSelectors = [string[]]@($catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } })
+    $classPathIndex = [RainsAltChecker.ArchiveIndicators+ClassPathSelectors]::new($classSelectors)
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
     $compiledReferences = @{
@@ -3500,7 +3583,7 @@ namespace RainsAltChecker {
                         if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
                     }
-                    $classMatches = [RainsAltChecker.ArchiveIndicators]::FindClassPaths($nested, $classSelectors)
+                    $classMatches = $classPathIndex.Find($nested)
                     for ($i = 0; $i -lt $classMatches.Length; $i++) {
                         if (-not $classMatches[$i]) { continue }
                         $rule = $catalog[$i]
@@ -4041,7 +4124,7 @@ namespace RainsAltChecker {
                 if ($described -match '\bremoves?\s+(?:the\s+)?(?:hidden\s+)?shield(?:\s+blocking)?\s+delay\b') {
                     $review.Add("Shield timing change | Declared mod behavior | $path")
                 }
-                $classMatches = [RainsAltChecker.ArchiveIndicators]::FindClassPaths($archive, $classSelectors)
+                $classMatches = $classPathIndex.Find($archive)
                 $identified = $false
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
@@ -4291,19 +4374,11 @@ namespace RainsAltChecker {
                 $isLatestLog = $log.Name -ieq 'latest.log'
                 $originLog = $log.Name -in 'latest.log','debug.log' -or $log.Name -match '^\d{4}-\d{2}-\d{2}.*\.log\.gz$'
                 $completeResourceListing = $false
-                $accountLines = if ($Combined -and $log.Name -ne 'debug.log' -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768) {
-                    ,([Collections.Generic.List[object]]::new())
-                }
-                while ($lineNumber -lt 2000 -and $null -ne ($line = $reader.ReadLine())) {
-                    $lineNumber++
-                    if ($null -ne $accountLines) {
-                        # Forge launch argument lines can contain credentials. Read those logs directly in the account phase.
-                        if ($line.Contains('/MODLAUNCHER]: Launching target ')) { $accountLines = $null }
-                        elseif ($line.Contains(']: Setting user: ')) {
-                            if ($line.Length -gt 512 -or $accountLines.Count -ge 64) { $accountLines = $null }
-                            else { $accountLines.Add(@{ Number = $lineNumber; Text = $line }) }
-                        }
-                    }
+                $readListings = $log.Name -ne 'debug.log'
+                $shareAccounts = $Combined -and $readListings -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768
+                $launchReader = [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
+                while ($null -ne ($line = $launchReader.ReadModLine($listing, ($readListings -and -not $completeResourceListing), $originLog, ($dynamicAgentEvidence.Count -lt 30)))) {
+                    $lineNumber = $launchReader.LineNumber
                     if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
                         $warning = [regex]::Match($line,'^(?:\[(?<time>\d{2}:\d{2}:\d{2})\] \[[^\]\r\n]{1,100}\]: )?WARNING: A (?<kind>Java|JVM TI) agent has been loaded dynamically \((?<path>[^|\x00-\x1f]{1,2048})\)\s*$')
                         if ($warning.Success) {
@@ -4372,14 +4447,16 @@ namespace RainsAltChecker {
                         }
                         $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
                         if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
-                        foreach ($modId in ($ids -split ',\s*')) {
-                            if (-not $wanted.Contains($modId)) { continue }
+                        $source = "$($log.FullName):$lineNumber"
+                        foreach ($modId in [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::MatchResourceIds($ids, $wanted)) {
                             $key = "$root|$modId"
-                            $record = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Resource manager' }
-                            if ($isLatestLog -and -not $latestLogRecords.ContainsKey($key)) { $latestLogRecords[$key] = $record }
+                            $latestNeeded = $isLatestLog -and -not $latestLogRecords.ContainsKey($key)
                             $existing = $loaderRecords[$key]
-                            if ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName))) { continue }
-                            $loaderRecords[$key] = $record
+                            $historyNeeded = -not ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName)))
+                            if (-not ($latestNeeded -or $historyNeeded)) { continue }
+                            $record = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = $source; File = $log.FullName; Kind = 'Resource manager' }
+                            if ($latestNeeded) { $latestLogRecords[$key] = $record }
+                            if ($historyNeeded) { $loaderRecords[$key] = $record }
                         }
                         $completeResourceListing = $true
                         if ($isLatestLog) { continue }
@@ -4417,10 +4494,12 @@ namespace RainsAltChecker {
                         $loaderRecords[$key] = $record
                     }
                 }
-                if ($isLatestLog -and -not $completeResourceListing -and $lineNumber -ge 2000 -and $reader.Peek() -ge 0) {
+                if ($isLatestLog -and -not $completeResourceListing -and $launchReader.LineNumber -ge 2000 -and $reader.Peek() -ge 0) {
                     $latestLogLimits[$root] = $log.FullName
                     $issues.Add("Latest launch log reached the 2,000-line inspection limit: $($log.FullName)")
                 }
+                if ($completeResourceListing -and -not $isLatestLog) { $launchReader.FinishAccountSnapshot() }
+                $accountLines = $launchReader.AccountLines
                 if ($null -ne $accountLines -and $sharedAccountLogLines + $accountLines.Count -le 32768) {
                     $snapshot = [IO.FileInfo]::new($log.FullName)
                     if ($snapshot.Exists -and $snapshot.Length -eq $log.Length -and
