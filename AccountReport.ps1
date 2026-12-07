@@ -543,6 +543,32 @@ $shippedSignatures = @{
     '3615d6316d47f27026d81e686ecd38bd6b7a375bd41fd65bb06769e3801a8aa3' = @{ Name = 'TrollHack 1.3.1'; Kind = 'Jar'; Bytes = 3970886; Source = 'Luna5ama GitHub releases' }
     'b3643c9aff096fea917fa23f5600116b0d691a1dadb6f271faa2bb0322e3b47b' = @{ Name = 'CrossSine B47'; Kind = 'Jar'; Bytes = 18221191; Source = 'shxp3 GitHub releases' }
     '07f85d34845ca97ac56f4d11f79ecd33ed8bd21872df5903a856f7d74ec08122' = @{ Name = 'Seppuku 3.3.0'; Kind = 'Jar'; Bytes = 1637426; Source = 'SeppukuDevelopment GitHub releases' }
+    '87ffc5dd23e0ca1aef519a97c810da95e822cf1a7f6023be639ea46ce6db4404' = @{ Name = 'MeteorBounce 0.42.0'; Kind = 'Jar'; Bytes = 83122385; Source = 'MeteorBounce GitHub releases' }
+    '8ecbc3400a96c3492a4016db79da08ef64968ed34f50d6fafd4e37436ce5522d' = @{ Name = 'Vector Addon 0.4.0'; Kind = 'Jar'; Bytes = 246118; Source = 'cally72jhb GitHub releases' }
+    '7f141216365829128c097dd7cd0256f29065b81ea12365824819cf574e255a3d' = @{ Name = 'Vector Addon 0.3.9'; Kind = 'Jar'; Bytes = 246181; Source = 'cally72jhb GitHub releases' }
+    'e6e0712ac2505d8f40ff6551fbe287a290b717fa5ae51422a0e174beaf270e2a' = @{ Name = 'Combatant Client 0.4.2 full'; Kind = 'Jar'; Bytes = 164620404; Source = 'Combatant GitHub releases' }
+    'b407e9fe8b0d9d025c258125a590fe54f82dcdfd0fc947e537c851ebfe1e362f' = @{ Name = 'Combatant Client 0.4.2 Windows'; Kind = 'Jar'; Bytes = 76209264; Source = 'Combatant GitHub releases' }
+    '9c7388b934151a844b9e6b7a490afbdd5745c85a40d5986714c6e0d7b179515c' = @{ Name = 'Impact 4.9.1 for 1.16.5'; Kind = 'Jar'; Bytes = 3435542; Source = 'ImpactDevelopment GitHub releases' }
+    '28026e19b1021b8970f741e01e44418d2d4ad82af513a6aaf5ff0e8f4ea50367' = @{ Name = 'Impact 4.9.1 for 1.15.2'; Kind = 'Jar'; Bytes = 3436914; Source = 'ImpactDevelopment GitHub releases' }
+    '5ec004e8ee735cd5085beb6033d4f88c3aedb63b103defcea67611deaf2473d8' = @{ Name = 'Impact 4.9.1 for 1.14.4'; Kind = 'Jar'; Bytes = 3458473; Source = 'ImpactDevelopment GitHub releases' }
+    '5f5215960e6f280e5428437f99ebb585fabdb741d6ed32218ee8337d09bd9438' = @{ Name = 'Raven B++ 1.0.2'; Kind = 'Jar'; Bytes = 4881709; Source = 'K-ov' }
+    'dd4371cb2827b02b56a184cdcb0d3b4ea119a98c0c923d97aaa5a9abb9a6af36' = @{ Name = 'Raven B++ 1.0.0'; Kind = 'Jar'; Bytes = 5165065; Source = 'K-ov' }
+    '2e063c99c71784ab5c477c97c4acaa172cedb8bfc57a249c8d3f719313e5a11e' = @{ Name = 'Meteor Client 26.3-46'; Kind = 'Jar'; Bytes = 5087734; Source = 'Meteor client official site' }
+    'b420f33e8402dfee3383654d645bd043985ac71340c58627eab66e1de287bdc4' = @{ Name = 'Wurst 7.57 for 26.3'; Kind = 'Jar'; Bytes = 1915028; Source = 'Wurst Imperium release' }
+    '66e7285aeb51b820cfbe30cc10d81cac20871f0ca51e9ba2f54a1d7014780317' = @{ Name = 'Wurst 7.57 for 1.21.11'; Kind = 'Jar'; Bytes = 1895681; Source = 'Wurst Imperium release' }
+    '96c69c3658565fc9dada2c39d361e9061ad8c4fee1e3d62752a823e9f188b243' = @{ Name = 'BleachHack 1.2.6 for 1.19.4'; Kind = 'Jar'; Bytes = 1180919; Source = 'BleachDev GitHub releases' }
+    '45b1669a4422e35a3badaed31c8e15a496684c21e32758611f3c6feeac684354' = @{ Name = 'BleachHack 1.2.6 for 1.18.2'; Kind = 'Jar'; Bytes = 866807; Source = 'BleachDev GitHub releases' }
+    '027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11' = @{ Name = 'ThunderHack 1.7 for 1.21'; Kind = 'Jar'; Bytes = 6377588; Source = 'Pan4ur GitHub releases' }
+    '0bdc2e7f1e1798d8b1dc1bd7ee96204f1fef8ce080a21544282c2c810f2d01fa' = @{ Name = 'Impact Java installer 0.9.5'; Kind = 'Jar'; Bytes = 2219638; Source = 'ImpactDevelopment Installer releases' }
+    'e60e46352c711d876d38e5f413c7fc1037517bc03659a9aa86809fbe5882c9dd' = @{ Name = 'Impact Windows installer 0.9.5'; Kind = 'Standalone'; Bytes = 2505846; Source = 'ImpactDevelopment Installer releases' }
+    'a9ab7f084babf3a63cd778609d454654a364f6c1331085b1481aae81a4f162d4' = @{ Name = 'Horion 3.3.0'; Kind = 'Standalone'; Bytes = 1064448; Source = 'Horionclient GitHub releases' }
+    '904168e6601dd2151bea096d67bfe563afb1c5d4bdbcf1963e10dd4d917264ca' = @{ Name = 'Horion 3.2.5'; Kind = 'Standalone'; Bytes = 1024512; Source = 'Horionclient GitHub releases' }
+    'f2ed5fcc3bee0f56bc8b6fb80a7b7ef4159895020f64ca84577addad5ff0c359' = @{ Name = 'Horion 3.2.4'; Kind = 'Standalone'; Bytes = 1025024; Source = 'Horionclient GitHub releases' }
+    '4f61137445f8b50dc3dae876abfa7c18ea06a5560dd84807d7c1680fcaa1f0c2' = @{ Name = 'Borion v26.5X-beta1'; Kind = 'Standalone'; Bytes = 4022784; Source = 'Borion Updated GitHub releases' }
+    '972ab8cad9731b37b4f6f9af931a44ec2ac4dfedc4b943d75f163d4527984bce' = @{ Name = 'Borion v26.1X-beta4'; Kind = 'Standalone'; Bytes = 7104512; Source = 'Borion Updated GitHub releases' }
+    'f817a885da4dccbf2fca45dbce77e035a232956a8c31faeb3dad303ee0f84c4b' = @{ Name = 'Borion v26.X-release2'; Kind = 'Standalone'; Bytes = 7101952; Source = 'Borion Updated GitHub releases' }
+    'cec35a32a316ae68b97876de52223194af863526ee9102d841a84d6a5f74a35f' = @{ Name = 'Prax 1.2.7'; Kind = 'Standalone'; Bytes = 7588864; Source = 'Prax Client GitHub releases' }
+    '26ae9069f2c8ef56394dbd4bbd53763fe93936487a90e923618de65b67b6ff50' = @{ Name = 'Prax 1.2.6'; Kind = 'Standalone'; Bytes = 7500288; Source = 'Prax Client GitHub releases' }
 }
 $driveReadFailures = @{}
 function Get-DriveReadLimits {
@@ -1308,6 +1334,19 @@ namespace RainsAltChecker {
                 classes.Add(entry);
             }
             if (!expectedCounts.Contains(classes.Count)) return null;
+            return DigestClasses(classes);
+        }
+        public static string SelectedClassDigest(ZipArchive archive, string[] paths) {
+            var classes = new List<ZipArchiveEntry>(paths.Length);
+            foreach (string path in paths) {
+                var entry = archive.GetEntry(path);
+                if (entry == null || !entry.FullName.Equals(path, StringComparison.Ordinal) ||
+                    entry.Length < 4 || entry.Length > 1024 * 1024) return null;
+                classes.Add(entry);
+            }
+            return DigestClasses(classes);
+        }
+        private static string DigestClasses(List<ZipArchiveEntry> classes) {
             var hashes = new List<string>(classes.Count);
             using (var sha = SHA256.Create()) {
                 foreach (var entry in classes) {
@@ -1961,9 +2000,17 @@ namespace RainsAltChecker {
         @{ Name = 'Wurst+2'; Id = 'wurstplus'; Package = 'me/travis/wurstplus/' }
         @{ Name = 'OyVey'; Id = 'oyvey'; Entry = 'me.alpha432.oyvey.OyVey'; Class = 'me/alpha432/oyvey/OyVey.class' }
         @{ Name = 'Phobos'; Id = ''; Class = 'me/earth/phobos/Phobos.class' }
+        @{ Name = 'Impact'; Id = ''; Package = 'net/impactclient/' }
+        @{ Name = 'Impact Java installer'; Id = ''; Class = 'io/github/ImpactDevelopment/installer/Installer.class' }
+        @{ Name = 'Combatant Client'; Id = 'combatant'; Entry = 'combatant.client.Combatant'; Class = 'combatant/client/Combatant.class' }
+        @{ Name = 'MeteorBounce'; Id = ''; Entry = 'net.ccbluex.liquidbounce.frankenstein.FrankensteinEntrypoint'; Class = 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class' }
+        @{ Name = 'Vector Addon'; Id = 'vector-addon'; Entry = 'cally72jhb.addon.VectorAddon'; Class = 'cally72jhb/addon/VectorAddon.class' }
+        @{ Name = 'MatHax'; Id = 'mathax'; Entry = 'mathax.client.MatHax'; Package = 'mathax/client/' }
+        @{ Name = 'MatHax Legacy'; Id = 'mathaxlegacy'; Entry = 'mathax.legacy.client.MatHaxLegacy'; Package = 'mathax/legacy/client/' }
     )
     $classSelectors = [string[]]@($catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } })
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
+    $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
     $compiledReferences = @{
         '8541637EE9D8F0464D0B648360C7934B9362FC47ECDC74C4BAAAE685474CFC6D' = @{ Name = 'Dqrkis official build (2026-12-06)'; Classes = 2139 }
         '1fc627cbc176f84544b9c5770181770b2d73a792ffa4779f74ea9a31b217c2b1' = @{ Name = 'Raven XD 3.2'; Classes = 945 }
@@ -1973,6 +2020,70 @@ namespace RainsAltChecker {
     }
     $compiledClassCounts = [Collections.Generic.HashSet[int]]::new([int[]]@($compiledReferences.Values.Classes))
     $maxFingerprintClasses = ($compiledClassCounts | Measure-Object -Maximum).Maximum
+    $selectedClassReferences = @(
+        @{
+            Paths = [string[]]@('cally72jhb/addon/VectorAddon.class', 'cally72jhb/addon/modules/combat/PacketHoleFill.class', 'cally72jhb/addon/modules/combat/SurroundPlus.class')
+            Matches = @{
+                '17b9cf84a614ede607ed647458ec9d59b38b8ebd6f2bffc983e8016f115703de' = 'Vector Addon 0.4.0'
+                '93e0482a3dbd28011b1c39bb32e82e9a93bc505c4e66c72d12d47c3995bdcc35' = 'Vector Addon 0.3.9'
+            }
+        }
+        @{
+            Paths = [string[]]@('keystrokesmod/client/main/Raven.class', 'keystrokesmod/client/clickgui/raven/ClickGui.class', 'keystrokesmod/client/module/modules/combat/aura/KillAura.class')
+            Matches = @{
+                '8b5966225a6de5202ce9119caa440ba21dd066be7eadbb542da8172f08517fe8' = 'Raven B++ 1.0.2'
+                'ef77a4fb3fa21532e562906fe39667deea8306f004ad579e3653640d7301d16c' = 'Raven B++ 1.0.0'
+            }
+        }
+        @{
+            Paths = [string[]]@('net/wurstclient/WurstClient.class', 'net/wurstclient/hacks/KillauraHack.class', 'net/wurstclient/hacks/AutoTotemHack.class')
+            Matches = @{
+                '8758d2ff262e34b31899022f012e46157d167ca0a1e914fcb62f937ab79abfaf' = 'Wurst 7.57 for 26.3'
+                '7d9acec70ad66f36834154ead7dad615680621e842d62d573f6fae066a0299e5' = 'Wurst 7.57 for 1.21.11'
+            }
+        }
+        @{
+            Paths = [string[]]@('meteordevelopment/meteorclient/MeteorClient.class', 'meteordevelopment/meteorclient/systems/modules/combat/KillAura.class', 'meteordevelopment/meteorclient/systems/modules/combat/AutoTotem.class')
+            Matches = @{
+                'a3caaca396fbe0ec094ce202f5dc05ab52d79c07ffa1fbaf83cf4489ec6cb07e' = 'Meteor Client 26.3-46'
+            }
+        }
+        @{
+            Paths = [string[]]@('org/bleachhack/module/mods/Killaura.class', 'org/bleachhack/module/mods/AutoTotem.class', 'org/bleachhack/module/mods/CrystalAura.class')
+            Matches = @{
+                '7d792e271add1f1812a6030b7214f0cca0061351b8f491b6b2276ce606c1d39c' = 'BleachHack 1.2.6 for 1.19.4'
+                'e0d577676105d3466e67302d0677507e4f42cc0fd06f73552c99620b89e2e71d' = 'BleachHack 1.2.6 for 1.18.2'
+            }
+        }
+        @{
+            Paths = [string[]]@('thunder/hack/gui/clickui/ClickGUI.class', 'thunder/hack/features/modules/combat/Aura.class', 'thunder/hack/features/modules/combat/TNTAura.class')
+            Matches = @{
+                '967cb04defbad8703281062ab516bec504ae4bdec68c0f7bd82eac46d51a01c9' = 'ThunderHack 1.7 for 1.21'
+            }
+        }
+        @{
+            Paths = [string[]]@('net/impactclient/0.class', 'net/impactclient/4.class', 'net/impactclient/8.class')
+            Matches = @{
+                '461dcc49fe0d82fb56d2fa8e7717528c4981f7037e502c3269959248803cd9ea' = 'Impact 4.9.1 for 1.16.5'
+                '6a2a64b2e451f4a42edf12b64b35c01a0daa25b57297c3243713a9edc3e922a6' = 'Impact 4.9.1 for 1.15.2'
+                '6130246f0da2e89586f88145470b32216e18ac0a912f40f56730b944a167921d' = 'Impact 4.9.1 for 1.14.4'
+            }
+        }
+        @{
+            Paths = [string[]]@('io/github/ImpactDevelopment/installer/Installer.class', 'io/github/ImpactDevelopment/installer/setting/InstallationConfig.class', 'io/github/ImpactDevelopment/installer/utils/GPG.class')
+            Matches = @{
+                'c0f629d0b2ec034ac28ea3bfc8e75e469aeb362ee5d43079bf7cb948db0537a3' = 'Impact Java installer 0.9.5'
+            }
+        }
+    )
+    function Get-MatchingClassSet($Archive) {
+        foreach ($reference in $selectedClassReferences) {
+            $digest = [RainsAltChecker.ArchiveIndicators]::SelectedClassDigest($Archive, $reference.Paths)
+            if ($digest -and $reference.Matches.ContainsKey($digest)) {
+                [pscustomobject]@{ Name = $reference.Matches[$digest]; Digest = $digest; Paths = $reference.Paths }
+            }
+        }
+    }
     $signatures = $shippedSignatures.Clone()
     foreach ($digest in $configuredSignatures.Keys) { $signatures[$digest] = $configuredSignatures[$digest] }
 
@@ -2077,6 +2188,9 @@ namespace RainsAltChecker {
     $catalogRows = [string[]]@(
         @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
         foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferences[$digest].Classes,$digest,$compiledReferences[$digest].Name) -join '|' }
+        foreach ($reference in $selectedClassReferences) {
+            foreach ($digest in $reference.Matches.Keys) { @('Selected classes',$digest,$reference.Matches[$digest],($reference.Paths -join ',')) -join '|' }
+        }
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package,$rule.Class) -join '|' }
         foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
@@ -2377,6 +2491,10 @@ namespace RainsAltChecker {
                     $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($nested,$compiledClassCounts,$maxFingerprintClasses)
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
                         $review.Add("Bundled class fingerprint match | $($compiledReferences[$digest].Name) in $location ($digest) | $OuterPath")
+                    } else {
+                        foreach ($match in (Get-MatchingClassSet $nested)) {
+                            $review.Add("Bundled selected class match | $($match.Name) in $location | Classes SHA-256 $($match.Digest) | $($match.Paths -join ', ') | $OuterPath")
+                        }
                     }
                 }
                 $publisherRelease = $publisherReleases[$nestedHash]
@@ -2404,7 +2522,7 @@ namespace RainsAltChecker {
                     for ($i = 0; $i -lt $classMatches.Length; $i++) {
                         if (-not $classMatches[$i]) { continue }
                         $rule = $catalog[$i]
-                        if ($rule.Id -eq 'liquidbounce' -and $classMatches[$crossSineIndex]) { continue }
+                        if ($rule.Id -eq 'liquidbounce' -and ($classMatches[$crossSineIndex] -or $classMatches[$meteorBounceIndex])) { continue }
                         if ($rule.Class) { $review.Add("Bundled client class indicator | $($rule.Name) in $location ($($rule.Class)) | $OuterPath") }
                         else { $review.Add("Bundled client package indicator | $($rule.Name) in $location | $OuterPath") }
                     }
@@ -2639,6 +2757,10 @@ namespace RainsAltChecker {
                     $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledClassCounts,$maxFingerprintClasses)
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
                         $review.Add("Known compiled classes | $($compiledReferences[$digest].Name) | Classes SHA-256 $digest | $path")
+                    } else {
+                        foreach ($match in (Get-MatchingClassSet $archive)) {
+                            $review.Add("Selected compiled classes | $($match.Name) | Classes SHA-256 $($match.Digest) | $($match.Paths -join ', ') | $path")
+                        }
                     }
                 }
                 if (-not $candidate.Inspect) { continue }
@@ -2784,6 +2906,7 @@ namespace RainsAltChecker {
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
                     $signals = @()
+                    if ($rule.Id -eq 'liquidbounce' -and $classMatches[$meteorBounceIndex]) { continue }
                     if ($rule.Id -cin $modIds) { $signals += "mod ID $($rule.Id)" }
                     if ($rule.Entry -and $rule.Entry -cin $entrypoints) { $signals += "entrypoint $($rule.Entry)" }
                     if ($classMatches[$ruleIndex]) {
@@ -3157,6 +3280,7 @@ namespace RainsAltChecker {
             '^Inventory packet' { 'The same class references an inventory-click packet and a send API.'; break }
             '^Inventory interaction' { 'The class references the inventory click API, which ordinary inventory mods can also use.'; break }
             '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
+            ' \(selected class match\)$' { 'Several specific compiled classes match a reference release. Other contents can differ. Use launch evidence to assess whether the file was loaded.'; break }
             ' \(class fingerprint\)$' { 'The compiled Java class bytes match a known build. The archive metadata and other resources can differ.'; break }
             '^Module names' { 'Class names resemble modules from multiple categories. The names do not establish what the code does.'; break }
             '\(exact hash\)$' { 'The file bytes match a SHA-256 in the catalog.'; break }
@@ -3283,6 +3407,7 @@ namespace RainsAltChecker {
             '^Bundled ' { "$($parts[0]) ($($parts[1]))"; break }
             '^Possible (?:standalone client|client archive)$' { 'Possible client filename'; break }
             '^Known compiled classes$' { "$($parts[1]) (class fingerprint)"; break }
+            '^Selected compiled classes$' { "$($parts[1]) (selected class match)"; break }
             '^Standalone publisher and product match$' { $parts[1]; break }
             '^Standalone product and embedded marker match$' { $parts[1]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
