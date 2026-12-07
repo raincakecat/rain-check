@@ -18,12 +18,6 @@ The command downloads `run.cmd` from this repository and runs it. The launcher d
 - **What goes online.** The checker sends Minecraft usernames or UUIDs to Minecraft's public profile services to verify them. It can download reference files and tools for reading Java classes or Prefetch records. The report and scanned files stay on your PC unless you share them.
 - **What you get.** Explorer selects the read-only `Raincake's Checker.log` in Downloads when the scan finishes. The report lists Minecraft accounts, plus cheat and macro findings with paths and timestamps where available. Later scans get numbered filenames, and the console prints the report's SHA-256. A finding can show a file was present or loaded. Proving it was used during a match takes separate evidence.
 
-### Why this isn't a RAT
-
-The checker runs one scan and exits. It saves the report in Downloads, where you can read it and decide whether to share it.
-
-The CMD command fetches the launcher from GitHub's `main` branch, so that file can change. The SHA-256 check confirms that the scanner matches the copy the launcher expects. You can read both files using the links above. To run the exact scanner you reviewed, save that copy of `AccountReport.ps1` and run `.\AccountReport.ps1 -Combined -Offline` from its folder in PowerShell. Offline mode skips profile lookups, reference downloads, and tool downloads.
-
 [Read the report](#read-the-report) · [Client coverage](CLIENT-COVERAGE.md) · [Windows history](#windows-history) · [Verify a report](#verify-a-report)
 
 ### Scan options
