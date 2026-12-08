@@ -6,6 +6,7 @@ param(
     [switch]$FullScan,
     [switch]$Combined,
     [switch]$CheatScan,
+    [string]$InspectJar,
     [switch]$NoDecompile,
     [ValidateRange(1,4)] [int]$ArchiveWorkers = $(if ([Environment]::ProcessorCount -ge 8) { 4 } elseif ([Environment]::ProcessorCount -ge 4) { 2 } else { 1 }),
     [switch]$KeepReviewZip,
@@ -233,6 +234,15 @@ function Get-ServiceHistory([datetime]$Since, [datetime]$TestWindow) {
     'Service settings and log gaps describe evidence coverage. They do not establish why a change was made.'
 }
 if ($Combined) { $CheatScan = $true }
+if ($InspectJar) {
+    $jarToInspect = Get-Item -LiteralPath $InspectJar -Force
+    if ($jarToInspect.PSIsContainer -or ($jarToInspect.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        [IO.Path]::GetExtension($jarToInspect.Name) -notin '.jar','.zip','.disabled') { throw 'Select a regular JAR or ZIP archive.' }
+    $CheatScan = $true
+    $Combined = $false
+    $FullScan = $false
+    $NoDecompile = $true
+}
 $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
     else { 'Scanner SHA-256 (local script): ' + (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash }
 function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
@@ -261,7 +271,7 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-$title = if ($Combined) { $productName } elseif ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
+$title = if ($InspectJar) { "$productName - JAR inspection" } elseif ($Combined) { $productName } elseif ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
 $frame = '  +' + ('-' * ($title.Length + 4)) + '+'
 Write-Host $frame -ForegroundColor DarkCyan
 Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
@@ -488,7 +498,7 @@ namespace RainsAltChecker {
     }
 }
 
-if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+if (-not $InspectJar -and -not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
     foreach ($prismRoot in $prismRoots) {
     $prismInstances = Join-Path $prismRoot 'instances'
     $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
@@ -568,7 +578,7 @@ if (-not $windowsHost -and (-not $CheatScan -or $Combined)) {
 
 $logDirectories = @(
     Join-Path $MinecraftDirectory 'logs'
-    if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+    if (-not $InspectJar -and -not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
         foreach ($profileFile in @('launcher_profiles.json', 'launcher_profiles_microsoft_store.json')) {
             $path = Join-Path $MinecraftDirectory $profileFile
             try {
@@ -605,6 +615,33 @@ $logDirectories = @(
         }
     }
 )
+function Get-AdditionalLauncherLogs([string]$HomeDirectory, [string]$DataDirectory, [string]$GameDirectory) {
+    foreach ($base in @(
+        (Join-Path $DataDirectory 'MultiMC/instances'),
+        (Join-Path $HomeDirectory 'MultiMC/instances'),
+        (Join-Path $HomeDirectory '.local/share/multimc/instances')
+    ) | Sort-Object -Unique) {
+        foreach ($instance in (Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($name in '.minecraft','minecraft') {
+                $target = Join-Path $instance.FullName $name
+                if ([IO.Directory]::Exists($target)) { Join-Path $target 'logs' }
+            }
+        }
+    }
+    foreach ($folder in @(
+        (Join-Path $HomeDirectory '.lunarclient/offline/multiver/logs'),
+        (Join-Path $GameDirectory 'logs/blclient'),
+        (Join-Path $GameDirectory 'feather/logs'),
+        (Join-Path $HomeDirectory '.feather/logs'),
+        (Join-Path $DataDirectory '.feather/logs')
+    )) {
+        if ([IO.Directory]::Exists($folder)) { $folder }
+    }
+}
+if ($InspectJar) { $logDirectories = @() }
+elseif (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+    $logDirectories += @(Get-AdditionalLauncherLogs $HOME $dataHome $MinecraftDirectory)
+}
 $configuredLogDirectories = @($logDirectories)
 $driveMacroPaths = @()
 $driveMacroLimit = $false
@@ -1185,8 +1222,8 @@ namespace RainsAltChecker {
     }
     $liveAgentOptions = 0
     Start-ScanPhase 'Live Minecraft and scan setup'
-    Show-ScanStatus 64 'Looking for running Minecraft' -Stage
-    if ($windowsHost) {
+    if (-not $InspectJar) { Show-ScanStatus 64 'Looking for running Minecraft' -Stage }
+    if ($windowsHost -and -not $InspectJar) {
     try {
         try {
             $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
@@ -3096,7 +3133,9 @@ namespace RainsAltChecker {
     try {
         $catalogFingerprint = [BitConverter]::ToString($catalogHasher.ComputeHash([Text.Encoding]::UTF8.GetBytes($catalogRows -join "`n"))).Replace('-', '')
     } finally { $catalogHasher.Dispose() }
-    $roots = @($logDirectories | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    $roots = @($logDirectories | Where-Object { (Split-Path -Leaf $_) -ne 'blclient' } | ForEach-Object { Split-Path -Parent $_ } | Sort-Object -Unique)
+    $modDirectoriesRead = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $instancesWithModsRead = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
     function Open-GameAsset([string]$Directory,[string]$Relative,$Zip,[int]$Limit) {
         if ($Zip) {
@@ -3606,7 +3645,12 @@ namespace RainsAltChecker {
                     if ($linked) { $configuredFolderChecks.Add("Already checked: $reportedPath -> $directory") }
                     continue
                 }
-                foreach ($child in (Get-ChildItem -LiteralPath $directory -Force)) {
+                $children = @(Get-ChildItem -LiteralPath $directory -Force)
+                if ($ModRoot) {
+                    [void]$modDirectoriesRead.Add($directory)
+                    [void]$instancesWithModsRead.Add($ModRoot)
+                }
+                foreach ($child in $children) {
                     if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
                         if ($windowsHost -and $ModRoot -and $child.PSIsContainer -and $Recurse -and $child.LinkType -in 'Junction','SymbolicLink') {
                             $pending.Push($child.FullName)
@@ -3834,7 +3878,7 @@ namespace RainsAltChecker {
         Add-ScanFiles (Join-Path $root 'libraries/EMC') @('.jar', '.zip') $true $false -ProbeLooseJars
         Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
     }
-    foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ } | Sort-Object -Unique) {
+    foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ -and -not $InspectJar } | Sort-Object -Unique) {
         Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars
     }
     foreach ($path in $driveClientPaths) {
@@ -3846,7 +3890,12 @@ namespace RainsAltChecker {
             }
         } catch { $issues.Add("Known-client candidate could not be read: $path") }
     }
+    if ($InspectJar) {
+        $files.Clear()
+        $files[$jarToInspect.FullName] = [pscustomobject]@{ File=$jarToInspect; Inspect=$true; ModRoot=''; UnexpectedExtension=$false }
+    }
     foreach ($path in $javaArchivePaths.Keys) {
+        if ($InspectJar) { break }
         $reference = $javaArchivePaths[$path]
         $inspect = $reference.File.Extension -in '.jar','.zip'
         if ($files.ContainsKey($path)) {
@@ -3859,6 +3908,7 @@ namespace RainsAltChecker {
             $files[$path] = [pscustomobject]@{ File = $reference.File; Inspect = $inspect; ModRoot = $modRoot; UnexpectedExtension = $false }
         }
     }
+    if (-not $InspectJar) {
     Show-ScanStatus 65 'Looking for macro scripts and profiles' -Stage
     $logitechStatus = 'Settings database absent'
     if ($env:LOCALAPPDATA) {
@@ -4035,6 +4085,8 @@ namespace RainsAltChecker {
         } catch { $issues.Add("Macro script could not be checked: $scriptPath") }
     }
 
+    }
+
     function Test-PortableExecutable([IO.Stream]$Stream) {
         $reader = [IO.BinaryReader]::new($Stream,[Text.Encoding]::ASCII,$true)
         try {
@@ -4083,6 +4135,8 @@ namespace RainsAltChecker {
         if ($candidate.Inspect) { $archiveLengths[$candidate.File.Length]++ }
     }
     Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
+    $diagnosticHash = $null
+    $diagnosticOpened = $false
     $sortedCandidates = @($files.Values | Sort-Object { $_.File.FullName })
     $archiveJobs = @{}
     $queueIndex = 0
@@ -4141,7 +4195,7 @@ namespace RainsAltChecker {
                     }
                 } catch { $issues.Add("Standalone file metadata unavailable: $path") }
             }
-            $hashCandidate = $signatureSizes.Contains($file.Length) -or $hasUnsizedStandalone -or ($candidate.Inspect -and $hasUnsizedJarHash)
+            $hashCandidate = $InspectJar -or $signatureSizes.Contains($file.Length) -or $hasUnsizedStandalone -or ($candidate.Inspect -and $hasUnsizedJarHash)
             if (-not $candidate.Inspect -and -not $candidate.ProbeClasses -and -not $hashCandidate -and -not $filenameLead) { continue }
             $stream = $null
             $archive = $null
@@ -4164,6 +4218,7 @@ namespace RainsAltChecker {
                 $checkPublisher = $candidate.Inspect -and $publisherSizes.Contains($stream.Length)
                 if ($libraryHash -or $checkPublisher -or $hashCandidate) {
                     $id = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+                    if ($InspectJar) { $diagnosticHash = $id }
                     $knownLibrary = $libraryHash -and $id -ceq $libraryHash
                     $exactMatch = $signatures[$id]
                     if ($exactMatch) {
@@ -4190,6 +4245,7 @@ namespace RainsAltChecker {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
                     continue
                 }
+                if ($InspectJar) { $diagnosticOpened = $true }
                 $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
                 if (-not $exactMatch) {
                     $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledClassCounts,$maxFingerprintClasses)
@@ -4428,6 +4484,32 @@ namespace RainsAltChecker {
     $combatCache.Clear()
     $combatAnalysis = $null
     Start-ScanPhase 'Archive follow-up and source review'
+    if ($InspectJar) {
+        if ($moduleWorker) { $moduleWorker.Dispose() }
+        $detail = @(
+            "Raincake's Checker | JAR inspection"
+            $buildDescription
+            "Path: $($jarToInspect.FullName)"
+            if ($diagnosticHash) { "File SHA-256: $diagnosticHash" }
+            else { 'File SHA-256 unavailable.' }
+            if ($diagnosticOpened) { 'Archive checked for catalog matches, metadata, class behavior, and supported bundles.' }
+            elseif ($verifiedPublisherFiles.Count) { 'Exact publisher reference matched.' }
+            else { 'Archive inspection incomplete. See read issues.' }
+            ''
+            $found.ToArray()
+            $identifiers.ToArray()
+            $review.ToArray()
+            $codeReview.ToArray()
+            $verifiedLibraries.ToArray()
+            $verifiedPublisherFiles.ToArray()
+            if ($diagnosticOpened -and -not ($found.Count + $identifiers.Count + $review.Count + $codeReview.Count + $verifiedLibraries.Count)) {
+                'No matching indicators in the checks that completed.'
+            }
+            if ($issues.Count) { 'Read issues'; $issues | Sort-Object -Unique }
+        )
+        Save-ScanReport $title $detail @("JAR        $($jarToInspect.Name)")
+        return
+    }
 
     function Open-VerifiedSourceArchive([string]$Path, [string]$ExpectedHash) {
         $original = $null
@@ -4591,6 +4673,38 @@ namespace RainsAltChecker {
                 if ([IO.Directory]::Exists($scratch) -and -not @(Get-ChildItem -LiteralPath $scratch -Force).Count) {
                     [IO.Directory]::Delete($scratch)
                 }
+            }
+        }
+    }
+
+    $modConfigEvidence = [Collections.Generic.List[string]]::new()
+    $modConfigLimit = $false
+    $configFeatures = @('autoTotem','aimAssist','triggerBot','killAura','autoClicker','crystalAura','autoCrystal','anchorMacro','autoAnchor','autoEquip','shieldSlamming','axeSwapping','spearSwapping','fastPlace','velocity')
+    foreach ($root in $roots) {
+        foreach ($rule in $catalog) {
+            if ($modConfigEvidence.Count -ge 40) { $modConfigLimit = $true; break }
+            foreach ($pattern in 'config/{0}.json','config/{0}/config.json','config/{0}/settings.json') {
+                if ($modConfigEvidence.Count -ge 40) { $modConfigLimit = $true; break }
+                $relative = $pattern -f $rule.Id
+                if (-not [IO.File]::Exists((Join-Path $root $relative))) { continue }
+                try {
+                    $raw = Read-GameAssetText $root $relative $null 65536
+                    if (-not $raw) { continue }
+                    $config = $raw | ConvertFrom-Json
+                    $matching = @(foreach ($key in $configFeatures) {
+                        $value = $config.$key
+                        if ($value -isnot [bool] -and $config.modules) { $value = $config.modules.$key }
+                        if ($value -isnot [bool] -and $null -ne $value) { $value = $value.enabled }
+                        if ($value -is [bool]) { "$key=$($value.ToString().ToLowerInvariant())" }
+                    })
+                    if (-not $matching.Count) { continue }
+                    $file = Get-Item -LiteralPath (Join-Path $root $relative)
+                    $related = @($inventory | Where-Object { $_.Root -eq $root -and $rule.Id -cin $_.Ids })
+                    $context = if ($related.Count -eq 1) { "Matching mod ID in $([IO.Path]::GetFileName($related[0].File))" }
+                        elseif ($related.Count -gt 1) { "$($related.Count) archives declare this mod ID" }
+                        else { 'Config only' }
+                    $modConfigEvidence.Add("$($rule.Name) | $($file.FullName) | Modified $(Format-LocalTimestamp $file.LastWriteTimeUtc) | $context | $($matching -join ', ')")
+                } catch { $issues.Add("Client configuration could not be read: $(Join-Path $root $relative)") }
             }
         }
     }
@@ -5293,13 +5407,42 @@ namespace RainsAltChecker {
         private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, byte[] input, int inputSize,
             [Out] byte[] output, int outputSize, out int transferred, IntPtr overlapped);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileInformation {
+            public uint Attributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Written;
+            public uint Volume, SizeHigh, SizeLow, Links, IdHigh, IdLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation information);
+
+        private static Dictionary<ulong, string> ReadParentPaths(string drive, string[] directories) {
+            var paths = new Dictionary<ulong, string>();
+            foreach (string path in directories) {
+                if (!path.StartsWith(drive, StringComparison.OrdinalIgnoreCase) || paths.Count >= 2048) continue;
+                using (var handle = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+                    FileInformation info;
+                    if (handle.IsInvalid || !GetFileInformationByHandle(handle, out info) ||
+                        (info.Attributes & 0x400) != 0 || (info.Attributes & 16) == 0) continue;
+                    paths[((ulong)info.IdHigh << 32) | info.IdLow] = path;
+                }
+            }
+            return paths;
+        }
+
         public sealed class Entry {
+            public ulong FileId { get; set; }
+            public ulong ParentId { get; set; }
+            public bool HasFileId { get; set; }
+            public string Path { get; set; }
+            public string PreviousPath { get; set; }
+            public string PreviousName { get; set; }
             public DateTime Time { get; set; }
             public string Name { get; set; }
             public string Action { get; set; }
         }
 
-        public static Entry[] Read(string drive, DateTime since, string[] names, string standalonePattern, string archivePattern) {
+        public static Entry[] Read(string drive, DateTime since, string[] names, string standalonePattern, string archivePattern, string[] directories) {
             if (drive == null || !Regex.IsMatch(drive, @"\A[A-Za-z]:\\\z"))
                 throw new ArgumentException("Expected a local drive letter.");
             var known = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
@@ -5307,6 +5450,8 @@ namespace RainsAltChecker {
             var standalone = new Regex(standalonePattern, options);
             var archive = new Regex(archivePattern, options);
             var found = new Queue<Entry>();
+            var parents = ReadParentPaths(drive, directories);
+            var previousNames = new Dictionary<ulong, Entry>();
             using (var volume = CreateFile(@"\\.\" + drive.TrimEnd('\\'), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
                 if (volume.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
                 var journal = new byte[80];
@@ -5332,11 +5477,30 @@ namespace RainsAltChecker {
                         int length = BitConverter.ToInt32(data, offset);
                         if (length < 8 || length > count - offset) throw new InvalidDataException("Invalid journal record size.");
                         Entry entry = Parse(data, offset, length, since);
-                        if (entry != null && (known.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
-                            (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) &&
-                             standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name))))) {
-                            if (found.Count == 100) found.Dequeue();
-                            found.Enqueue(entry);
+                        if (entry != null) {
+                            string directory;
+                            if (entry.HasFileId && parents.TryGetValue(entry.ParentId, out directory))
+                                entry.Path = Path.Combine(directory, entry.Name);
+                            bool matched = known.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
+                                (entry.Path != null && Regex.IsMatch(entry.Name, @"\.(?:jar|zip)(?:\.disabled)?$", options)) ||
+                                (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) &&
+                                 standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name)));
+                            Entry prior;
+                            if (entry.HasFileId && entry.Action == "New name recorded" &&
+                                previousNames.TryGetValue(entry.FileId, out prior)) {
+                                previousNames.Remove(entry.FileId);
+                                if (entry.Time >= prior.Time && entry.Time - prior.Time <= TimeSpan.FromSeconds(10)) {
+                                    entry.PreviousName = prior.Name;
+                                    entry.PreviousPath = prior.Path;
+                                    matched = true;
+                                }
+                            }
+                            if (matched) {
+                                if (entry.HasFileId && entry.Action == "Previous name recorded" && previousNames.Count < 4096)
+                                    previousNames[entry.FileId] = entry;
+                                if (found.Count == 100) found.Dequeue();
+                                found.Enqueue(entry);
+                            }
                         }
                         offset += length;
                     }
@@ -5365,23 +5529,32 @@ namespace RainsAltChecker {
             if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
             string action = (reason & FileDelete) != 0 ? "Deleted name" :
                 (reason & RenameOld) != 0 ? "Previous name recorded" : "New name recorded";
-            return new Entry { Time = time, Name = name, Action = action };
+            bool idSupported = version == 2 ||
+                (BitConverter.ToUInt64(data, offset + 16) == 0 && BitConverter.ToUInt64(data, offset + 32) == 0);
+            return new Entry {
+                Time = time, Name = name, Action = action, HasFileId = idSupported,
+                FileId = BitConverter.ToUInt64(data, offset + 8),
+                ParentId = BitConverter.ToUInt64(data, offset + (version == 2 ? 16 : 24))
+            };
         }
     }
 }
 '@
             }
+            $journalDirectories = [string[]]@($modDirectoriesRead | ForEach-Object { $_ })
             $knownUsnNames = [string[]]@($suspects.Keys | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
             foreach ($drive in $systemDrives) {
                 if (-not $drive.IsReady -or $drive.DriveType -notin 'Fixed','Removable') { continue }
                 try {
                     if ($drive.DriveFormat -ne 'NTFS') { continue }
-                    $records = @([RainsAltChecker.NtfsHistory]::Read($drive.Name,$since.ToUniversalTime(),$knownUsnNames,$standaloneNames,$knownArchiveNames))
+                    $records = @([RainsAltChecker.NtfsHistory]::Read($drive.Name,$since.ToUniversalTime(),$knownUsnNames,$standaloneNames,$knownArchiveNames,$journalDirectories))
                     $usnStatus.Add("$($drive.Name) sampled ($($records.Count) matches)")
                     foreach ($entry in $records) {
-                        $action = "$($entry.Action) in NTFS journal (filename lead)"
-                        $filename = "$($entry.Name) [volume $($drive.Name)]"
-                        Add-History $entry.Time.ToLocalTime() $filename $action 'NTFS USN Journal' -Deletion:($entry.Action -eq 'Deleted name')
+                        $resolution = if ($entry.Path) { 'parent matched an inspected directory' } else { 'filename lead' }
+                        $action = "$($entry.Action) in NTFS journal ($resolution)"
+                        if ($entry.PreviousName) { $action += " | Earlier name: $($entry.PreviousName)" }
+                        $filename = if ($entry.Path) { $entry.Path } else { "$($entry.Name) [volume $($drive.Name)]" }
+                        Add-History $entry.Time.ToLocalTime() $filename $action 'NTFS USN Journal' $entry.PreviousPath -Deletion:($entry.Action -eq 'Deleted name')
                     }
                 } catch {
                     $cause = $_.Exception.GetBaseException()
@@ -6458,6 +6631,14 @@ try {
             $loaded.ToArray()
             ''
         }
+        if ($modConfigEvidence.Count) {
+            'Saved mod configuration'
+            '-----------------------'
+            $modConfigEvidence.ToArray()
+            if ($modConfigLimit) { 'Saved configuration report reached its 40-file limit.' }
+            'Saved settings leave current runtime use unverified.'
+            ''
+        }
         if ($weaponConfigEvidence.Count) {
             'Weapon mod configuration evidence'
             '---------------------------------'
@@ -6626,6 +6807,9 @@ try {
             if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
             Get-DriveReadLimits
         }
+        $instanceCount = @($roots | Where-Object { Test-Path -LiteralPath $_ -PathType Container }).Count
+        $presentLogCount = @($logDirectories | Where-Object { Test-Path -LiteralPath $_ -PathType Container }).Count
+        "Minecraft game folders present: $instanceCount | Instances with mod folders inspected: $($instancesWithModsRead.Count) | Log folders present: $presentLogCount"
         "Candidate files: $($files.Count) | Catalog: $($catalog.Count) mod IDs, $($signatures.Count) hashes"
         "Bundled archives: $nestedInspected inspected, $($archiveLimits.Count) skipped by limits"
         "Verified archives: $($verifiedVanilla.Count) official Minecraft clients, $($verifiedLibraries.Count) Fabric dependencies"

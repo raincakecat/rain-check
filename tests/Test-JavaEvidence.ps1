@@ -149,6 +149,11 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id,[switch]$De
     } finally { $archive.Dispose() }
     $path
 }
+$configDirectory = Join-Path $game 'config'
+[void][IO.Directory]::CreateDirectory($configDirectory)
+'{"modules":{"aimAssist":{"enabled":false}},"privateToken":"hidden-config-fixture"}' |
+    Set-Content -LiteralPath (Join-Path $configDirectory 'wurst.json')
+'{"triggerBot":true}' | Set-Content -LiteralPath (Join-Path $configDirectory 'liquidbounce.json')
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
 $different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
 $legacy = New-FixtureArchive 'legacy.jar' 'LegacyAttack' ''
@@ -219,7 +224,7 @@ foreach ($expected in @(
     'Read 3 lines across 2 logs and linked 3 flagged archives',
     'Java 8 class-load log names this archive for CipherFixture | Timestamp unavailable', 'launcher_log.txt:1',
     'mod entrypoint reaches decrypted class definition', 'CipherFixture.onInitializeClient -> CipherFixture.inspect', 'declared game version 1.21.11 | declared mapping namespace named',
-    'Account logs reused | 2',
+    'Account logs reused | 2', 'Saved mod configuration', 'aimAssist=false', 'Config only | triggerBot=true', 'Instances with mod folders inspected: 1',
     'latest.log:4', 'Setting user: SharedLogIGN', '2025-01-01-1.log.gz:2', 'Setting user: ArchivedLogIGN'
 )) {
     if (-not $report.Contains($expected)) { throw "Missing regression evidence: $expected. Report: $reportPath" }
@@ -227,7 +232,7 @@ foreach ($expected in @(
 if ($report -notmatch '(?m)^Archive bytecode analyses reused \| [1-9]\d*\r?$') {
     throw "The scanner did not reuse the analysis of identical archives. Report: $reportPath"
 }
-if ($report -match 'JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
+if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
@@ -264,7 +269,36 @@ foreach ($expected in @(
 if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }
-'PASS: argument tracing, loader bytecode, Java 8 log attribution, legacy aliases, duplicate-ID attribution, compact report, Mixin evidence, and archive and log reuse'
+$tokens = $null
+$parseErrors = $null
+$scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
+$launcherFunction = $scannerAst.Find({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-AdditionalLauncherLogs'
+},$true)
+. ([scriptblock]::Create($launcherFunction.Extent.Text))
+$fixtureHome = Join-Path $workspace 'Launcher Home'
+$fixtureData = Join-Path $workspace 'Launcher Data'
+$multiGame = Join-Path $fixtureData 'MultiMC/instances/Pack/.minecraft'
+$launcherLogs = @(
+    (Join-Path $fixtureHome '.lunarclient/offline/multiver/logs'),
+    (Join-Path $game 'logs/blclient'),
+    (Join-Path $game 'feather/logs'),
+    (Join-Path $multiGame 'logs')
+)
+foreach ($path in $launcherLogs[0..2]) { [void][IO.Directory]::CreateDirectory($path) }
+[void][IO.Directory]::CreateDirectory((Join-Path $multiGame 'mods'))
+$discovered = @(Get-AdditionalLauncherLogs $fixtureHome $fixtureData $game)
+foreach ($path in $launcherLogs) {
+    if ($path -notin $discovered) { throw "Missing launcher fixture: $path" }
+}
+$diagnostic = Join-Path $workspace 'JAR Diagnostic'
+& $scanner -Combined -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
+$drilldown = Get-Content -LiteralPath (Join-Path $diagnostic "Raincake's Checker - JAR inspection.log") -Raw
+if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
+    $drilldown -notmatch 'mod entrypoint reaches decrypted class definition' -or
+    $drilldown -match 'duplicate-id\.jar|Minecraft accounts') { throw 'Single-file inspection did not stay scoped to the selected JAR.' }
+
+'PASS: launcher paths, JAR diagnostics, config evidence, argument tracing, loader bytecode, Java 8 log attribution, legacy aliases, duplicate-ID attribution, compact report, Mixin evidence, and archive and log reuse'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
