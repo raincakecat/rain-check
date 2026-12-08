@@ -12,7 +12,7 @@ curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/rai
 
 ### What this does
 
-The command downloads `run.cmd` from this repository and runs it. The launcher downloads the scanner at a specific Git commit, checks its SHA-256, and starts it with Windows PowerShell. You can read both files before running the command. [CMD launcher](run.cmd) · [Scanner source at the pinned commit](https://github.com/raincakecat/raincakes-checker/blob/db041a210744291547c58d6f8fe93083d38711dd/AccountReport.ps1)
+The command downloads `run.cmd` from this repository and runs it. The launcher downloads the scanner at a specific Git commit, checks its SHA-256, and starts it with Windows PowerShell. You can read both files before running the command. [CMD launcher](run.cmd) · [Scanner source at the pinned commit](https://github.com/raincakecat/raincakes-checker/blob/dcac4fe82cb8b73518cef50fa386864c358d5777/AccountReport.ps1)
 
 - **What it reads.** It searches connected local drives for Minecraft Java installs and related tools, including AutoHotkey scripts. It reads launcher profiles, game logs, and mod files. If Minecraft is open, it checks the running game. It also checks available Windows launch and file history, including BAM, Prefetch, and Recycle Bin records. It may ask for administrator permission to read BAM or Prefetch. You can decline and the report will show what was unavailable.
 - **What goes online.** The checker sends Minecraft usernames or UUIDs to Minecraft's public profile services to verify them. It can download reference files and tools for reading Java classes or Prefetch records. The report and scanned files stay on your PC unless you share them.
@@ -31,7 +31,7 @@ Accounts and mods share one drive search. The checker looks in the usual Minecra
 Install PowerShell 7, then paste this into Terminal. [Linux installation](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux) · [macOS installation](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.sh -o /tmp/raincakes-checker.sh && bash /tmp/raincakes-checker.sh
+( launcher=$(mktemp) && trap 'rm -f "$launcher"' EXIT && curl -fsSLo "$launcher" https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.sh && bash "$launcher" )
 ```
 
 The checker saves a read-only report in `~/Downloads`. It reads Minecraft account profiles, retained launch logs, mod archives, scripts, and resource packs. It checks the usual Minecraft Launcher, Lunar, CurseForge, Modrinth, and Prism locations, including known Flatpak paths. For a custom instance, append `-MinecraftDirectory "/path/to/instance"` to the Bash command. Append `-Offline` to skip online checks.

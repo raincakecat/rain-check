@@ -31,7 +31,13 @@ try {
     if ($report.Contains('fixture_secret') -or $report -match '(?m)^Windows history$') { throw 'Unexpected report content.' }
     $mode = [IO.File]::GetUnixFileMode($path)
     if ($mode -ne [IO.UnixFileMode]::UserRead) { throw "Unexpected report file mode: $mode" }
-    'PASS: account evidence, JAR catalog, launch evidence, and local report permissions.'
+    $launcher = Join-Path (Split-Path -Parent $scanner) 'run.sh'
+    $launcherDownloads = Join-Path $scratch.FullName 'Launcher Downloads'
+    & bash $launcher -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $launcherDownloads
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath (Join-Path $launcherDownloads "Raincake's Checker.log"))) {
+        throw 'The portable launcher failed to save the report.'
+    }
+    'PASS: account evidence, JAR catalog, launch evidence, local report permissions, and the GitHub launcher.'
 } finally {
     $scratch.Delete($true)
 }
