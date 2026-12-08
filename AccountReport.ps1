@@ -672,7 +672,15 @@ $archiveNameSuffix = '(?:[-_. ][A-Za-z0-9][A-Za-z0-9_. +()\-]*)?\.(?:jar|zip)(?:
 $archiveLeadNames = "^(?:$archiveFilenameLeads)$archiveNameSuffix"
 $knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
 $shippedSignatures = @{
-    # Release hashes and public sample references. Sources are recorded in README.md.
+    # Release hashes and public sample references. Sources are recorded in the coverage guide.
+    'fb5a67523799da385996fb983236614f12d78cd27c32e9a6be3610fc2844cd56' = @{ Name = 'Osiris 1.0.6 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 31538555; Source = 'qe7 GitHub release' }
+    'bf33a8c30c110164f6a5d559da511bf914314db9426632b2922b48ce3cd1ebc8' = @{ Name = 'Osiris 1.0.5 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 31529517; Source = 'qe7 GitHub release' }
+    '8a4276a4a72494dcb20962f03e433643e59c386a739b1c2a0f7927c6dd20defc' = @{ Name = 'Osiris 1.0.4 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 8282101; Source = 'qe7 GitHub release' }
+    '546e0cd6a3bdea3edcc7763fdb0a4a01617ca7cc7b89cb3831e25e055a9b1c23' = @{ Name = 'Osiris 1.0.3 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 8282102; Source = 'qe7 GitHub release' }
+    'ecbed4ffb6eb6c92123d1604cbee1675abeecbeadd8f242c9934874fe39e593f' = @{ Name = 'Osiris 1.0.2 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 7773906; Source = 'qe7 GitHub release' }
+    '4d96a08757484d34e9fce2a7c3645c6c65941f10fe133725423dc633daa48cc7' = @{ Name = 'Osiris 1.0.1 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 7770721; Source = 'qe7 GitHub release' }
+    '903c758cb48f8104b1e528198fb85502f5d9e5cd6f29073c4b2abb5577ad4a0f' = @{ Name = 'Osiris 1.0.0 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 7763902; Source = 'qe7 GitHub release' }
+    '7e4bcd35ba69658144dcae968c4db1c65c81dde9298df0f9c91679484f9f928a' = @{ Name = 'Malicious JAR labeled Novoware (public sample)'; Kind = 'Jar'; Bytes = 0; Source = 'Joe Sandbox analysis 1937598 (publisher unverified)' }
     '5cd2b3dcec209d7377cf45887fba2cd74a2e9e5ee7a59632ce0824918e457d02' = @{ Name = 'Raven B4 (public sample)'; Kind = 'Jar'; Bytes = 0; Source = 'MalwareTips file report (publisher unverified)' }
     '57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a' = @{ Name = 'Lambda 0.1.0+1.21.11'; Kind = 'Jar'; Bytes = 19789984 }
     '660c2679a30be51a7e4cbf38b73e563de9d08997c92f8f6dc0c180bb17d8cb81' = @{ Name = 'Lambda 0.0.2+1.21.5'; Kind = 'Jar'; Bytes = 19072154 }

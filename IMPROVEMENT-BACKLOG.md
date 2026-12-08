@@ -26,10 +26,10 @@ Common launcher path discovery, compact scan coverage counts, single-JAR diagnos
 
 ## Client research leads
 
-- **Novoware.** The Meow project describes client-specific detection and journal correlation. Its published material does not provide an independently verified build fingerprint for our catalog. Track it as a reference to verify. [Meow Novoware research](https://github.com/MeowTonynoh/MeowNovowareFucker)
+- **Novoware.** Meow describes client-specific detection and journal correlation. A public sandbox report provides an exact fingerprint for a malicious JAR submitted under the Novoware name. The catalog identifies that sample by its bytes. Authentic builds remain a research lead. [Meow Novoware research](https://github.com/MeowTonynoh/MeowNovowareFucker) · [Public sample report](https://www.joesandbox.com/analysis/1937598)
 - **Argon, 198Macros, and crystal clients.** The Meow client list names Argon, 198Macros, Delta, Elysian, Onyx, Lumina, and Momentum. These are candidates for targeted research. Product name mentions carry no catalog verdict. [Meow client list](https://github.com/MeowTonynoh/MeowClientFucker)
 - **Krypton name collision.** Keep the legitimate Fabric networking mod as a negative control. Other files using that name need build-specific evidence. [p1ae ModAnalyzer](https://github.com/p1aegg/powershell/blob/main/ModAnalyzer.ps1) · [Krypton optimization mod](https://modrinth.com/project/krypton)
-- **Osiris.** Multiple projects use the name. One public repository documents a Minecraft 1.2.5 client, which can seed a version-specific review after verifying the artifact. [Osiris source](https://github.com/qe7/Osiris)
+- **Osiris.** The catalog includes exact hashes for seven official releases from qe7’s Minecraft 1.2.5 project. Other projects using the name need separate evidence. [Osiris releases](https://github.com/qe7/Osiris/releases)
 
 ## Review notes
 
