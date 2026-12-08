@@ -1,7 +1,7 @@
 # Report local Minecraft Java account evidence and inspect mods and tools.
 [CmdletBinding()]
 param(
-    [string]$MinecraftDirectory = (Join-Path $env:APPDATA '.minecraft'),
+    [string]$MinecraftDirectory,
     [switch]$Offline,
     [switch]$FullScan,
     [switch]$Combined,
@@ -30,6 +30,19 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$windowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+if (-not ($windowsHost -or $IsLinux -or $IsMacOS)) { throw 'The checker supports Windows, Linux, and macOS.' }
+$tempDirectory = [IO.Path]::GetTempPath()
+$dataHome = if ($windowsHost) { $env:APPDATA } elseif ($IsMacOS) { Join-Path $HOME 'Library/Application Support' }
+    elseif ($env:XDG_DATA_HOME -and [IO.Path]::IsPathRooted($env:XDG_DATA_HOME)) { $env:XDG_DATA_HOME }
+    else { Join-Path $HOME '.local/share' }
+$configHome = if ($windowsHost) { $env:LOCALAPPDATA } elseif ($IsMacOS) { $dataHome }
+    elseif ($env:XDG_CONFIG_HOME -and [IO.Path]::IsPathRooted($env:XDG_CONFIG_HOME)) { $env:XDG_CONFIG_HOME }
+    else { Join-Path $HOME '.config' }
+if (-not $MinecraftDirectory) {
+    $MinecraftDirectory = if ($windowsHost) { Join-Path $dataHome '.minecraft' } elseif ($IsMacOS) { Join-Path $dataHome 'minecraft' }
+        else { Join-Path $HOME '.minecraft' }
+}
 $elapsed = [Diagnostics.Stopwatch]::StartNew()
 $scanPhases = [ordered]@{}
 function Start-ScanPhase([string]$Name) {
@@ -256,6 +269,7 @@ Write-Host $title -ForegroundColor Green -NoNewline
 Write-Host '  |' -ForegroundColor DarkCyan
 Write-Host $frame -ForegroundColor DarkCyan
 Show-ScanStatus 0 'Checking launchers' -Stage
+if (-not $DownloadsDirectory -and -not $windowsHost) { $DownloadsDirectory = Join-Path $HOME 'Downloads' }
 if (-not $DownloadsDirectory) {
     $folders = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
     $DownloadsDirectory = $folders.'{374DE290-123F-4565-9164-39C4925E467B}'
@@ -266,9 +280,9 @@ if (-not $DownloadsDirectory) {
     }
 }
 function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
-    $currentPath = Join-Path (Join-Path $env:LOCALAPPDATA $productName) $FileName
+    $currentPath = Join-Path (Join-Path $configHome $productName) $FileName
     if (Test-Path -LiteralPath $currentPath -PathType Leaf) { return $currentPath }
-    $legacyPath = Join-Path (Join-Path $env:LOCALAPPDATA $LegacyFolder) $FileName
+    $legacyPath = Join-Path (Join-Path $configHome $LegacyFolder) $FileName
     if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { return $legacyPath }
     $currentPath
 }
@@ -332,7 +346,11 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         if ($sha256) { $sha256.Dispose() }
         $output.Dispose()
     }
-    (Get-Item -LiteralPath $path).IsReadOnly = $true
+    if ($windowsHost) { (Get-Item -LiteralPath $path).IsReadOnly = $true }
+    else {
+        & chmod 400 ([IO.Path]::GetFullPath($path))
+        if ($LASTEXITCODE) { throw 'The report was saved, but its permissions could not be set.' }
+    }
     Show-ScanStatus 100 'Scan complete' -Stage
     if ($interactive) { Write-Host '' }
     Write-Host ''
@@ -341,7 +359,13 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     Write-Output "Saved read-only report to $path"
     Write-Output "SHA-256 (report content): $bodyFingerprint"
     Write-Output "SHA-256: $fingerprint"
-    if ($OpenDownloads) {
+    if ($OpenDownloads -and -not $windowsHost) {
+        $opener = if ($IsMacOS) { 'open' } else { 'xdg-open' }
+        if ((Get-Command $opener -CommandType Application -ErrorAction SilentlyContinue) -and ($IsMacOS -or $env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
+            try { & $opener $DownloadsDirectory } catch { Write-Warning 'The report was saved, but Downloads could not be opened.' }
+        }
+    }
+    if ($OpenDownloads -and $windowsHost) {
         try {
             $explorer = Join-Path $env:WINDIR 'explorer.exe'
             Start-Process -FilePath $explorer -ArgumentList ('/select,"{0}"' -f $path)
@@ -361,9 +385,19 @@ $dateCulture = [Globalization.CultureInfo]::InvariantCulture
 $issues = [System.Collections.Generic.List[string]]::new()
 $systemDrives = @([IO.DriveInfo]::GetDrives())
 $checkedDrives = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$prismRoot = Join-Path $env:APPDATA 'PrismLauncher'
-$prismInstances = Join-Path $prismRoot 'instances'
-$modrinthRoots = @((Join-Path $env:APPDATA 'ModrinthApp'), (Join-Path $env:APPDATA 'com.modrinth.theseus'))
+$prismRoots = @(
+    Join-Path $dataHome 'PrismLauncher'
+    if ($IsLinux) { Join-Path $HOME '.var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher' }
+)
+$modrinthRoots = @(
+    Join-Path $dataHome 'ModrinthApp'
+    Join-Path $dataHome 'com.modrinth.theseus'
+    if ($IsLinux) {
+        Join-Path $HOME '.var/app/com.modrinth.ModrinthApp/data/ModrinthApp'
+        Join-Path $HOME '.var/app/com.modrinth.ModrinthApp/data/com.modrinth.theseus'
+    }
+)
+$prismInstanceRoots = [Collections.Generic.List[string]]::new()
 $instanceRoots = [System.Collections.Generic.List[string]]::new()
 
 function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Line, [string]$Kind) {
@@ -375,6 +409,10 @@ function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Lin
 }
 
 function Resolve-ConfiguredDirectory([string]$Path) {
+    if (-not $windowsHost) {
+        if ($Path.StartsWith('/') -and -not $Path.StartsWith('//') -and $Path -notmatch '[\x00-\x1f|]') { [IO.Path]::GetFullPath($Path) }
+        return
+    }
     if ($Path -notmatch '^[A-Za-z]:[\\/]') { return }
     $absolute = [IO.Path]::GetFullPath($Path)
     $root = [IO.Path]::GetPathRoot($absolute)
@@ -385,7 +423,7 @@ function Resolve-ConfiguredDirectory([string]$Path) {
 
 function Initialize-CheckerSqlite {
     if (-not ('RainsAltChecker.SettingsDatabase' -as [type])) {
-        Add-Type -TypeDefinition @'
+        $sqliteSource = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -442,10 +480,17 @@ namespace RainsAltChecker {
     }
 }
 '@
+        if (-not $windowsHost) {
+            $library = if ($IsMacOS) { '/usr/lib/libsqlite3.dylib' } else { 'libsqlite3.so.0' }
+            $sqliteSource = $sqliteSource.Replace('winsqlite3.dll', $library)
+        }
+        Add-Type -TypeDefinition $sqliteSource
     }
 }
 
 if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+    foreach ($prismRoot in $prismRoots) {
+    $prismInstances = Join-Path $prismRoot 'instances'
     $prismConfig = Join-Path $prismRoot 'prismlauncher.cfg'
     try {
         if (Test-Path -LiteralPath $prismConfig -PathType Leaf) {
@@ -459,6 +504,8 @@ if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
             }
         }
     } catch { $issues.Add('Prism instance settings could not be read.') }
+    $prismInstanceRoots.Add($prismInstances)
+    }
 
     if (@($modrinthRoots | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'app.db') -PathType Leaf }).Count) {
         try {
@@ -487,7 +534,35 @@ if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
                     }
                 } catch { $issues.Add('Modrinth profile metadata could not be read.') }
             }
-        } catch { $issues.Add('Windows could not load the read-only Modrinth metadata reader.') }
+        } catch { $issues.Add('The read-only Modrinth metadata reader was unavailable.') }
+    }
+}
+
+if (-not $windowsHost -and (-not $CheatScan -or $Combined)) {
+    $profileSources = @(
+        @{ Path = (Join-Path $MinecraftDirectory 'launcher_accounts.json'); Launcher = 'Minecraft Launcher' }
+        if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
+            foreach ($root in $prismRoots) { @{ Path = (Join-Path $root 'accounts.json'); Launcher = 'Prism' } }
+        }
+    )
+    foreach ($source in $profileSources) {
+        try {
+            $file = Get-Item -LiteralPath $source.Path -ErrorAction SilentlyContinue
+            if (-not $file -or $file.PSIsContainer -or $file.Length -gt 4MB -or
+                ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $document = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable
+            $accounts = if ($source.Launcher -eq 'Prism') { $document.accounts } else { $document.accounts.Values }
+            foreach ($account in $accounts) {
+                $profile = if ($source.Launcher -eq 'Prism') { $account.profile } else { $account.minecraftProfile }
+                $uuid = [guid]::Empty
+                if ($profile.name -isnot [string] -or $profile.name -cnotmatch '^[A-Za-z0-9_]{1,16}$' -or
+                    -not [guid]::TryParse([string]$profile.id, [ref]$uuid) -or $uuid -eq [guid]::Empty) { continue }
+                $id = $uuid.ToString('N')
+                $kind = if ($account.type -ieq 'offline' -or $id[12] -eq '3') { "Offline $($source.Launcher) profile" }
+                    else { "$($source.Launcher) profile listed" }
+                Add-IdentityRecord $profile.name $id $file.FullName 0 $kind
+            }
+        } catch { $issues.Add("$($source.Launcher) profile metadata could not be read.") }
     }
 }
 
@@ -511,17 +586,17 @@ $logDirectories = @(
             } catch { $issues.Add('A Minecraft Launcher game directory could not be read.') }
         }
         foreach ($root in (@(
-            (Join-Path $env:USERPROFILE '.lunarclient\profiles'),
-            (Join-Path $env:USERPROFILE 'curseforge\minecraft\Instances'),
-            (Join-Path $env:APPDATA 'ModrinthApp\profiles'),
-            (Join-Path $env:APPDATA 'com.modrinth.theseus\profiles'),
-            $prismInstances
+            Join-Path $HOME '.lunarclient/profiles'
+            Join-Path $HOME 'curseforge/minecraft/Instances'
+            if ($IsMacOS) { Join-Path $dataHome 'curseforge/minecraft/Instances' }
+            foreach ($root in $modrinthRoots) { Join-Path $root 'profiles' }
+            $prismInstanceRoots.ToArray()
         ) + $instanceRoots.ToArray() | Sort-Object -Unique)) {
             if (Test-Path -LiteralPath $root -PathType Container) {
                 Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
                     ForEach-Object {
                         Join-Path $_.FullName 'logs'
-                        if ($root -ieq $prismInstances) {
+                        if ($root -in $prismInstanceRoots) {
                             Join-Path $_.FullName '.minecraft\logs'
                             Join-Path $_.FullName 'minecraft\logs'
                         }
@@ -631,7 +706,7 @@ function Get-DriveReadLimits {
         if ($driveReadFailures[$drive]) { "Drive $drive | $($driveReadFailures[$drive]) folders could not be fully read" }
     }
 }
-if ($FullScan) {
+if ($FullScan -and $windowsHost) {
     $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
     if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -924,6 +999,7 @@ namespace RainsAltChecker {
     $clientEntryPattern = '^(?:net\.minecraft\.client\.main\.Main|net\.minecraft\.client\.Minecraft|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient|com\.moonsworth\.lunar\.genesis\.Genesis|org\.(?:prismlauncher|multimc|polymc)\.EntryPoint)$'
     $javaOptionEndPattern = $clientEntryPattern + '|^(?:net\.minecraft\.launchwrapper\.Launch|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$'
     function Get-LocalJavaPath([string]$Path) {
+        if (-not $windowsHost) { return (Resolve-ConfiguredDirectory $Path) }
         if ($Path -notmatch '^[A-Za-z]:\\[^\x00-\x1f:|<>"?*]+$') { return }
         try {
             $full = [IO.Path]::GetFullPath($Path)
@@ -933,14 +1009,15 @@ namespace RainsAltChecker {
     }
     function Get-ArchiveEvidencePath([string]$Value) {
         $path = $Value.Trim('"')
-        if ($path -match '^(?:jar:)?file:/+[A-Za-z]:/') {
+        if (($windowsHost -and $path -match '^(?:jar:)?file:/+[A-Za-z]:/') -or
+            (-not $windowsHost -and $path -match '^(?:jar:)?file:///')) {
             $uriPath = ($path -replace '^jar:','') -replace '!/.*$',''
             $uri = $null
             if (-not [uri]::TryCreate($uriPath,[UriKind]::Absolute,[ref]$uri) -or -not $uri.IsFile -or $uri.IsUnc) { return }
             $path = $uri.LocalPath
         }
         if ($path -notmatch '\.(?:jar|zip)$') { return }
-        Get-LocalJavaPath $path.Replace('/','\')
+        if ($windowsHost) { Get-LocalJavaPath $path.Replace('/','\') } else { Get-LocalJavaPath $path }
     }
     function Read-JavaLaunchArguments([string]$Command) {
         $result = [Collections.Generic.List[string]]::new()
@@ -1108,6 +1185,7 @@ namespace RainsAltChecker {
     $liveAgentOptions = 0
     Start-ScanPhase 'Live Minecraft and scan setup'
     Show-ScanStatus 64 'Looking for running Minecraft' -Stage
+    if ($windowsHost) {
     try {
         try {
             $javaProcesses = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='java.exe' OR Name='javaw.exe'" -ErrorAction Stop)
@@ -1348,6 +1426,9 @@ namespace RainsAltChecker {
     } catch { $liveEvidence.Add('Live process information could not be read.') }
     $liveEvidence.Add('Loaded DLLs, agents, and process events are review evidence. Legitimate software can produce them.')
 
+    } else {
+        $liveEvidence.Add('Live process inspection is currently available on Windows only.')
+    }
     $modulePathsToVerify = [string[]]@($liveModules.Keys | Sort-Object)
     $moduleWorker = $null
     if ($modulePathsToVerify.Count -and (Get-Command Get-AuthenticodeSignature).CommandType -eq 'Cmdlet' -and
@@ -3387,7 +3468,7 @@ namespace RainsAltChecker {
         if (-not $fabricReferences.ContainsKey($key)) {
             if ($fabricReferences.Count -ge 20) { return $false }
             $fabricReferences[$key] = $null
-            $download = Join-Path $env:TEMP ("RainsFabric-" + [guid]::NewGuid().ToString('N') + '.jar')
+            $download = Join-Path $tempDirectory ("RainsFabric-" + [guid]::NewGuid().ToString('N') + '.jar')
             try {
                 $ProgressPreference = 'SilentlyContinue'
                 $url = "https://maven.fabricmc.net/net/fabricmc/fabric-api/$key/$artifact-$version.jar"
@@ -3414,14 +3495,14 @@ namespace RainsAltChecker {
             $directory = $pending.Pop()
             $reportedPath = $directory
             try {
-                $item = Get-Item -LiteralPath $directory -ErrorAction Stop
+                $item = Get-Item -LiteralPath $directory -Force -ErrorAction Stop
                 if (-not $item.PSIsContainer) { continue }
                 $linked = [bool]($item.Attributes -band [IO.FileAttributes]::ReparsePoint)
-                if ($linked -and -not $ModRoot) {
+                if ($linked -and (-not $ModRoot -or -not $windowsHost)) {
                     $issues.Add("Linked folder skipped: $directory")
                     continue
                 }
-                if ($ModRoot -and ($linked -or $directory -eq $Path)) {
+                if ($windowsHost -and $ModRoot -and ($linked -or $directory -eq $Path)) {
                     if ($linked -and @($item.Target | Where-Object { $_ -match '^\\\\(?!\?\\[A-Za-z]:\\)' }).Count) {
                         $configuredFolderChecks.Add("Linked target outside local drives: $reportedPath")
                         continue
@@ -3440,7 +3521,7 @@ namespace RainsAltChecker {
                 }
                 foreach ($child in (Get-ChildItem -LiteralPath $directory -Force)) {
                     if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                        if ($ModRoot -and $child.PSIsContainer -and $Recurse -and $child.LinkType -in 'Junction','SymbolicLink') {
+                        if ($windowsHost -and $ModRoot -and $child.PSIsContainer -and $Recurse -and $child.LinkType -in 'Junction','SymbolicLink') {
                             $pending.Push($child.FullName)
                         } elseif ((($child.PSIsContainer -and $Recurse) -or $child.Extension -in $Extensions) -and -not $followedModLinks.Contains($child.FullName)) {
                             $issues.Add("Linked item skipped: $($child.FullName)")
@@ -4309,10 +4390,10 @@ namespace RainsAltChecker {
         $issues.Add('Source reconstruction skipped in offline mode.')
     } elseif ($decompileTargets.Count -and -not $NoDecompile) {
         Show-ScanStatus 93 'Decompiling selected classes' -Stage
-        $java = Get-Command java.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $java = Get-Command $(if ($windowsHost) { 'java.exe' } else { 'java' }) -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $java) { $issues.Add('Source review unavailable. Java 17 or later is required.') }
         else {
-            $scratch = Join-Path $env:TEMP ("RainsSource-" + [guid]::NewGuid().ToString('N'))
+            $scratch = Join-Path $tempDirectory ("RainsSource-" + [guid]::NewGuid().ToString('N'))
             $tool = Join-Path $scratch 'vineflower.jar'
             $inputZip = Join-Path $scratch 'classes.jar'
             $outputZip = Join-Path $scratch 'source.zip'
@@ -4476,7 +4557,7 @@ namespace RainsAltChecker {
                         $origin = $modOriginPattern.Match($line)
                         if ($origin.Success) {
                             $originPath = Get-ArchiveEvidencePath $origin.Groups['file'].Value
-                            if ($originPath -and -not $files.ContainsKey($originPath)) {
+                            if ($windowsHost -and $originPath -and -not $files.ContainsKey($originPath)) {
                                 $originPath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($originPath)
                             }
                             if ($originPath -and $files.ContainsKey($originPath)) {
@@ -4724,6 +4805,7 @@ namespace RainsAltChecker {
         if ($Path -like '*.disabled') { return 'Disabled on disk.' }
         $active = @(Get-CurrentInstanceEvidence $Path $Mod)
         if ($active) { return ($active -join ' / ') }
+        if (-not $windowsHost) { return 'Live process inspection is currently available on Windows only.' }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No live Minecraft process identified at scan time.' }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
         'No matching evidence for a live Minecraft instance.'
@@ -5000,8 +5082,8 @@ namespace RainsAltChecker {
         }
         if ($macro) { $description }
     })
-    Start-ScanPhase 'Windows history and findings'
-    Show-ScanStatus 96 'Checking Windows history' -Stage
+    Start-ScanPhase 'History and findings'
+    if ($windowsHost) { Show-ScanStatus 96 'Checking Windows history' -Stage }
     $history = [Collections.Generic.List[object]]::new()
     $bamHistory = [Collections.Generic.List[object]]::new()
     $deletionHistory = [Collections.Generic.List[object]]::new()
@@ -5036,7 +5118,7 @@ namespace RainsAltChecker {
         }
     }
     $macroLiveStatus = 'Unavailable'
-    if ($macroPaths.Count) {
+    if ($windowsHost -and $macroPaths.Count) {
         try {
             foreach ($running in (Get-CimInstance -ClassName Win32_Process -Filter "Name LIKE 'AutoHotkey%.exe'" -ErrorAction Stop)) {
                 if ($running.CreationDate) { Add-MacroLaunch $running.ExecutablePath $running.CommandLine '' $running.CreationDate "Running AutoHotkey (PID $($running.ProcessId))" }
@@ -5067,6 +5149,7 @@ namespace RainsAltChecker {
             Add-Timeline $At $Action $Path $Source
         }
     }
+    if ($windowsHost) {
     $usnStatus = [Collections.Generic.List[string]]::new()
     if ($FullScan) {
         try {
@@ -5771,6 +5854,15 @@ try {
         }
     }
 
+    } else {
+        $bamStatus = 'Windows only'
+        $sysmonStatus = 'Windows only'
+        $prefetchStatus = 'Windows only'
+        $gameStarts = @{}
+        $recordedEnds = @{}
+        $recordedToolStarts = @{}
+        $recordedGameLoads = @{}
+    }
     function Get-RecordedProcessEnd($Start,$Exit,[string]$Path) {
         if ($Start -and $Exit -and $Exit.Time -ge $Start -and $Exit.Time -le (Get-Date) -and $Exit.Image -eq $Path) { $Exit.Time }
     }
@@ -5844,7 +5936,7 @@ try {
     }
 
     $macroSecurityStatus = 'Unavailable'
-    if ($macroPaths.Count) {
+    if ($windowsHost -and $macroPaths.Count) {
         try {
             $securityEvents = @(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4688;StartTime=$since} -MaxEvents 2000 -ErrorAction Stop)
             $macroSecurityStatus = if ($securityEvents.Count -eq 2000) { '2,000-event limit reached' } else { 'Checked' }
@@ -5864,6 +5956,7 @@ try {
         }
     }
 
+    if ($windowsHost) {
     if (-not $FileHistoryCsv) { $FileHistoryCsv = Get-CheckerConfigPath 'file-history.csv' 'Rains Cheat Finder' }
     try {
         if (Test-Path -LiteralPath $FileHistoryCsv -PathType Leaf) {
@@ -5910,6 +6003,7 @@ try {
             } catch { $issues.Add("NTFS streams could not be read: $path") }
         }
     } finally { $streamHasher.Dispose() }
+    }
     if ($history.Count -gt 150) { $issues.Add('The report shows only the 150 most recent matching history records.') }
     $history = @($history | Sort-Object At -Descending | Select-Object -First 150)
     $scanIssues = @($issues | Sort-Object -Unique)
@@ -5942,7 +6036,7 @@ try {
     }
 
     $moduleResults = @($liveEvidence | Where-Object { $_ -match '^  Loaded DLLs(?: unavailable|:)' })
-    $liveStatus = if (-not $moduleResults.Count) { 'No live inspection completed' }
+    $liveStatus = if (-not $windowsHost) { 'Windows only' } elseif (-not $moduleResults.Count) { 'No live inspection completed' }
         elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
         else { 'Loaded DLLs checked' }
     function Format-History($Record) {
@@ -6025,7 +6119,8 @@ try {
                 "$name | $(Format-Overlap $row) | $($row.Tool.Identity) | $($row.Tool.Source) + $($row.Game.Source)"
             }
         }
-        "Coverage | Live modules: $liveStatus | Sysmon: $sysmonStatus | Flight Recorder: $jfrStatus"
+        if (-not $windowsHost) { 'Coverage | Local Minecraft files and retained logs' }
+        else { "Coverage | Live modules: $liveStatus | Sysmon: $sysmonStatus | Flight Recorder: $jfrStatus" }
     )
     $currentModSummary = @(
         'Suspicious mods in current instance'
@@ -6058,6 +6153,7 @@ try {
             $currentMods
             $unresolvedIds.Values | Sort-Object -Unique
         }
+        elseif (-not $windowsHost) { 'Live process inspection is currently available on Windows only.' }
         elseif (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) {
             'No live Minecraft Java process identified.'
         } else {
@@ -6269,6 +6365,7 @@ try {
         if (-not $sessionRows.Count) { 'No candidate process pairs in the available sources.' }
         if ($sessionPairsOmitted -or $gameIntervals.Count -gt 32 -or $toolIntervals.Count -gt 160) { 'Process overlap inspection reached a report limit.' }
         ''
+        if ($windowsHost) {
         'Windows history'
         '---------------'
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
@@ -6339,6 +6436,12 @@ try {
             $streamEvidence.ToArray()
         }
         ''
+        } else {
+            'Platform coverage'
+            '-----------------'
+            'Windows process and execution artifacts are unavailable on this platform.'
+            ''
+        }
         if ($javaAssetEvidence.Count) {
             'Java scripts and resource packs'
             '-------------------------------'
@@ -6349,7 +6452,7 @@ try {
         'Macro evidence'
         '--------------'
         "Logitech G HUB: $logitechStatus"
-        if ($FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
+        if ($windowsHost -and $FullScan) { "AutoHotkey scripts found during drive discovery: $($driveMacroPaths.Count)" }
         if ($macroEvidence.Count) {
             foreach ($entry in $macroEvidence) {
                 "$($entry.Path) | Modified $(Format-LocalTimestamp $entry.Modified) | $($entry.Details)"
@@ -6358,7 +6461,7 @@ try {
                 elseif ($macroPaths.Contains($entry.Path)) { '  Last run seen: Unknown. No launch record naming this script was found.' }
                 else { '  Last run seen: Unknown. Per-macro execution history is unavailable for this format.' }
             }
-            if ($macroPaths.Count) {
+            if ($windowsHost -and $macroPaths.Count) {
                 "AutoHotkey launch sources: Live processes - $macroLiveStatus | Sysmon - $sysmonStatus | Windows Security - $macroSecurityStatus"
                 'A script launch can precede any macro input. These sources do not record individual hotkey presses.'
             }
@@ -6401,7 +6504,7 @@ try {
         }
         'Coverage'
         '--------'
-        if ($FullScan -and -not $Combined) {
+        if ($windowsHost -and $FullScan -and -not $Combined) {
             "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
             $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
             if ($unsearched.Count) { "Drives outside full discovery: $($unsearched -join ', ')" }
@@ -6461,7 +6564,7 @@ try {
             [void]$catalogDllNames.Add(([IO.Path]::GetFileName($path) -replace '[\p{C}|]', ' '))
         }
     }
-    $consoleLive = if (-not $liveGameCount) { 'Live       No Minecraft Java process identified' }
+    $consoleLive = if (-not $windowsHost) { 'Live       Windows only' } elseif (-not $liveGameCount) { 'Live       No Minecraft Java process identified' }
         elseif (-not $observedGamePids.Count) { "Live       Minecraft found ($liveGameCount) | DLL lists unavailable" }
         else { "Live       DLL lists read for $($observedGamePids.Count)/$liveGameCount games" }
     $consoleLoads = @(
@@ -6488,7 +6591,7 @@ try {
         $consoleFindings
         $consoleLive
         if ($consoleLoads.Count) { "Observed   $($consoleLoads -join ' | ')" }
-        "History    $($consoleHistory -join ' | ')"
+        if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
     )
     if (-not $Combined) {
         $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
@@ -6879,11 +6982,17 @@ $accountReport = @(
         }
     }
     ''
+    if ($windowsHost) {
     'Drive coverage'
     '---------------'
     'Drives checked: ' + $(if ($checked.Count) { $checked -join ', ' } else { 'None' })
     'Drives not checked: ' + $(if ($unchecked.Count) { $unchecked -join ', ' } else { 'None' })
     Get-DriveReadLimits
+    } else {
+        'Scan coverage'
+        '-------------'
+        'Checked discovered Minecraft installations. Whole-drive discovery is available on Windows.'
+    }
     if ($issues.Count) {
         ''
         'Read issues'

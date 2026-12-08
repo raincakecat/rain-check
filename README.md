@@ -1,6 +1,6 @@
 # Raincake's Checker
 
-A Windows scanner for Minecraft Java Edition accounts, mods, and related tools.
+A local scanner for Minecraft Java Edition accounts, mods, and related tools.
 
 ## Run on Windows
 
@@ -25,6 +25,18 @@ The command downloads `run.cmd` from this repository and runs it. The launcher d
 `run.cmd` checks the downloaded scanner's SHA-256 before launching it with the Windows PowerShell included with Windows. From PowerShell, use `AccountReport.ps1 -Combined -Offline` to skip online lookups and the decompiler download. Add `-FullScan` to search drives or `-MinecraftDirectory "D:\Games\My Instance"` to check one game folder. Use `-ArchiveWorkers 1` for serial JAR inspection or set a worker count up to four. The default uses the number of logical processors.
 
 Accounts and mods share one drive search. The checker looks in the usual Minecraft Java, Lunar Client, CurseForge, Modrinth, and Prism locations. It also checks custom directories in the Minecraft Launcher, Prism's `InstanceDir`, and Modrinth's app settings. It searches ready fixed and removable drives, up to six at a time. Discovery skips unreadable folders, reparse points such as junctions, and folders named `Codex` or `Codex-Archive`. The report lists checked drives and drive read failures.
+
+## Run on Linux or macOS
+
+Install PowerShell 7, then paste this into Terminal. [Linux installation](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux) · [macOS installation](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.sh -o /tmp/raincakes-checker.sh && bash /tmp/raincakes-checker.sh
+```
+
+The checker saves a read-only report in `~/Downloads`. It reads Minecraft account profiles, retained launch logs, mod archives, scripts, and resource packs. It checks the usual Minecraft Launcher, Lunar, CurseForge, Modrinth, and Prism locations, including known Flatpak paths. For a custom instance, append `-MinecraftDirectory "/path/to/instance"` to the Bash command. Append `-Offline` to skip online checks.
+
+Whole-drive discovery, live process inspection, and Windows history are available on Windows. Linux and macOS scan discovered Minecraft installations or the directory you supply. [Shell launcher](run.sh)
 
 ## Read the report
 
