@@ -133,7 +133,7 @@ When a scanned game log retains a JVM dynamic-agent warning, the report records 
 
 The checker also reads existing Flight Recorder files declared in Minecraft launch arguments or supplied with `-JfrRecording <path>`. A verified installed JDK is required. The report gives agent initialization time and binds it to a live Minecraft session only when the recording PID and JVM start time match. It omits agent options and command lines. [Flight Recorder command](https://docs.oracle.com/en/java/javase/21/docs/specs/man/jfr.html)
 
-When the JVM declares an absolute class-load log destination, the checker reads it automatically. An exact archive path and a timestamp during the session can establish a load if one identified JVM owns the log or its recorded PID matches. You can also read an existing log with `-JvmClassLog`. The checker leaves JVM options as they were. [JVM unified logging](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework)
+When the JVM declares an absolute class-load log destination, the checker reads it automatically. An exact archive path and a timestamp during the session can establish a load if one identified JVM owns the log or its recorded PID matches. You can also read an existing log with `-JvmClassLog`. The checker also reads retained Java 8 class-load records from recognized launcher logs or a supplied log. An untimestamped record can name the archive without tying it to the current process. The checker leaves JVM options as they were. [JVM unified logging](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework)
 
 For a DLL baseline, open one verified clean game and run `AccountReport.ps1 -Combined -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline`. Compare against it with the same `-LiveBaseline` and omit `-RecordLiveBaseline`. Older baselines compare paths. Record a new one to compare file hashes.
 
@@ -152,6 +152,8 @@ The full scan samples retained NTFS change journal records when Windows permits 
 For imported file history, save `%LOCALAPPDATA%\Raincake's Checker\file-history.csv` or pass it with `-FileHistoryCsv`. Use `Timestamp,Action,Path,PreviousPath` and format the time as ISO 8601 with a UTC offset or `Z`. Use `Renamed`, `Deleted`, or `Created` for `Action`. For a rename, put the destination in `Path` and the original in `PreviousPath`.
 
 The checker lists extra NTFS streams for up to 100 flagged files and skips the normal Windows download marker. It checks streams up to 4 MiB against the hash catalog and marks unfamiliar streams for review.
+
+A mod entrypoint that reaches a method feeding decrypted bytes into Java class definition appears as a loader behavior finding. The report includes the class and call chain for review. A class-loader API reference on its own does not trigger this check.
 
 ### Source review
 

@@ -88,6 +88,27 @@ public class ReadOnlyHook {
     void quiet(Object packet, CallbackInfo callback) { System.out.println(packet); }
 }
 '@
+    'CipherFixture.java' = @'
+import javax.crypto.Cipher;
+public class CipherFixture extends ClassLoader {
+    public void onInitializeClient() throws Exception { inspect(null, new byte[0]); }
+    private Class<?> inspect(Cipher cipher, byte[] input) throws Exception {
+        byte[] data = cipher.doFinal(input);
+        return defineClass("Fixture", data, 0, data.length);
+    }
+}
+'@
+    'OrdinaryLoader.java' = @'
+import javax.crypto.Cipher;
+public class OrdinaryLoader extends ClassLoader {
+    public void onInitializeClient() throws Exception { inspect(null, new byte[0]); }
+    private Class<?> inspect(Cipher cipher, byte[] input) throws Exception {
+        byte[] data = cipher.doFinal(input);
+        System.out.println(data.length);
+        return defineClass("Fixture", input, 0, input.length);
+    }
+}
+'@
 }
 
 $sources = foreach ($entry in $java.GetEnumerator()) {
@@ -100,7 +121,7 @@ $sources = foreach ($entry in $java.GetEnumerator()) {
 if ($LASTEXITCODE) { throw 'Could not compile the harmless fixture classes.' }
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
+function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id,[switch]$DeclareEntry) {
     $path = Join-Path $mods $Name
     $archive = [IO.Compression.ZipFile]::Open($path,'Create')
     try {
@@ -119,7 +140,11 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id) {
         }
         if ($Id) {
             $metadata = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
-            try { $metadata.Write(('{{"id":"{0}"}}' -f $Id)) } finally { $metadata.Dispose() }
+            try {
+                $mod = @{ id = $Id }
+                if ($DeclareEntry) { $mod.entrypoints = @{ client = @($Class) } }
+                $metadata.Write((ConvertTo-Json -InputObject $mod -Depth 4 -Compress))
+            } finally { $metadata.Dispose() }
         }
     } finally { $archive.Dispose() }
     $path
@@ -133,6 +158,9 @@ Copy-Item -LiteralPath $legacy -Destination (Join-Path (Split-Path -Parent $lega
 [void](New-FixtureArchive 'unusual-mod.tmp' 'ReadOnlyHook' '')
 [void](New-FixtureArchive 'send-hook.jar' 'SendHook' '')
 [void](New-FixtureArchive 'ordinary-observer.jar' 'ReadOnlyHook' '')
+$loader = New-FixtureArchive 'random-loader-name.jar' 'CipherFixture' 'fixture-loader' -DeclareEntry
+[void](New-FixtureArchive 'ordinary-loader.jar' 'OrdinaryLoader' 'ordinary-loader' -DeclareEntry)
+[void](New-FixtureArchive 'unreachable-loader.jar' 'CipherFixture' 'ordinary-library')
 
 $fixturePid = 42117
 $fixtureStarted = (Get-Date).AddMinutes(-3)
@@ -141,6 +169,8 @@ $when = [datetimeoffset](Get-Date).AddMinutes(-2)
 $beforeStart = $when.AddMinutes(-20)
 $actualUri = ([uri]$actual).AbsoluteUri
 $differentUri = ([uri]$different).AbsoluteUri
+$loaderUri = ([uri]$loader).AbsoluteUri
+"[Loaded CipherFixture from $loaderUri]" | Set-Content -LiteralPath (Join-Path $game 'launcher_log.txt')
 [IO.File]::WriteAllLines($classLog,[string[]]@(
     "[$($beforeStart.ToString('o'))][info][class,load] DifferentEntity source: $differentUri"
     "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
@@ -186,7 +216,9 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 2 lines across 1 logs and linked 2 flagged archives', 'declared game version 1.21.11 | declared mapping namespace named',
+    'Read 3 lines across 2 logs and linked 3 flagged archives',
+    'Java 8 class-load log names this archive for CipherFixture | Timestamp unavailable', 'launcher_log.txt:1',
+    'mod entrypoint reaches decrypted class definition', 'CipherFixture.onInitializeClient -> CipherFixture.inspect', 'declared game version 1.21.11 | declared mapping namespace named',
     'Account logs reused | 2',
     'latest.log:4', 'Setting user: SharedLogIGN', '2025-01-01-1.log.gz:2', 'Setting user: ArchivedLogIGN'
 )) {
@@ -195,7 +227,7 @@ foreach ($expected in @(
 if ($report -notmatch '(?m)^Archive bytecode analyses reused \| [1-9]\d*\r?$') {
     throw "The scanner did not reuse the analysis of identical archives. Report: $reportPath"
 }
-if ($report -match 'JVM loaded class DifferentEntity|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
+if ($report -match 'JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
@@ -232,7 +264,7 @@ foreach ($expected in @(
 if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }
-'PASS: argument tracing, legacy aliases, duplicate-ID attribution, compact report, Mixin evidence, and archive and log reuse'
+'PASS: argument tracing, loader bytecode, Java 8 log attribution, legacy aliases, duplicate-ID attribution, compact report, Mixin evidence, and archive and log reuse'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
