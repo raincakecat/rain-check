@@ -6,12 +6,12 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
-scanner_commit='832bde38b664d3cc795dfd0c6721093ff836ba07'
-scanner_sha256='e26baa28ed7f14f7ced6b257c266592e3ab9a9a555ab95b21a3c0caeb9a7c8c7'
+scanner_commit='ee22aa2678ef0b141bc52c7630f47b461e0fde69'
+scanner_sha256='c48dce2f4f72fb568f8edef7baa5809fe529a1e47fe90fbb30a45337c32a87b4'
 scratch=$(mktemp -d)
-trap 'rm -f -- "$scratch/AccountReport.ps1"; rmdir -- "$scratch"' EXIT
-scanner="$scratch/AccountReport.ps1"
-curl -fsSL --max-time 30 -o "$scanner" "https://raw.githubusercontent.com/raincakecat/raincakes-checker/$scanner_commit/AccountReport.ps1"
+trap 'rm -f -- "$scratch/RainCheck.ps1"; rmdir -- "$scratch"' EXIT
+scanner="$scratch/RainCheck.ps1"
+curl -fsSL --max-time 30 -o "$scanner" "https://raw.githubusercontent.com/raincakecat/rain-check/$scanner_commit/RainCheck.ps1"
 if command -v sha256sum >/dev/null 2>&1; then
     digest=$(sha256sum < "$scanner")
 else
