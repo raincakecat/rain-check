@@ -1,6 +1,6 @@
 # Raincake's Checker
 
-A local scanner for Minecraft Java Edition accounts, mods, and related tools.
+A local scanner to detect Minecraft Java Edition accounts, suspicious mods, in addition to cheat clients and injectables.
 
 ## Run on Windows
 
