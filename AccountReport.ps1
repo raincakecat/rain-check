@@ -4899,6 +4899,13 @@ namespace RainsAltChecker {
         if ($windowsHost) {
             $archivePath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($Path)
             if ($archivePath) { $archivePath = Get-LocalJavaPath $archivePath }
+        } elseif ($IsMacOS -and $Path -cmatch '^/(var|tmp)/') {
+            $alias = '/' + $Matches[1]
+            $expectedTarget = '/private' + $alias
+            $target = [IO.Directory]::ResolveLinkTarget($alias, $true)
+            if ($target -and $target.FullName -ceq $expectedTarget) {
+                $archivePath = $expectedTarget + $Path.Substring($alias.Length)
+            }
         }
         $file = if ($archivePath) { Get-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue }
         if (-not $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {

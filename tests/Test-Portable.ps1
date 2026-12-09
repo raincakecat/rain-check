@@ -25,7 +25,12 @@ try {
     $outside = Join-Path $scratch.FullName 'portable-class-log-only.jar'
     [IO.File]::Copy((Join-Path $mods 'renamed.jar'),$outside)
     $classLog = Join-Path $scratch.FullName 'jvm-class.log'
-    $archiveUri = [UriBuilder]::new('file','',-1,$outside).Uri.AbsoluteUri
+    $loggedArchive = $outside
+    if ($IsMacOS -and $outside -cmatch '^(?:/private)?/(?:var|tmp)/') {
+        $loggedArchive = $outside -creplace '^/private',''
+        $outside = '/private' + $loggedArchive
+    }
+    $archiveUri = [UriBuilder]::new('file','',-1,$loggedArchive).Uri.AbsoluteUri
     "[Loaded PortableFixture from $archiveUri]" | Set-Content -LiteralPath $classLog
     & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download -JvmClassLog $classLog
     $path = Join-Path $download "Raincake's Checker.log"
