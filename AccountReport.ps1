@@ -27,10 +27,89 @@ param(
     [switch]$ShowGenericReviewDetails,
     [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
     [switch]$OpenDownloads,
-    [string]$DownloadsDirectory
+    [string]$DownloadsDirectory,
+    [ValidateCount(2,2)] [string[]]$CompareReports,
+    [string]$AmcacheCsv
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CompareReports) {
+    function Read-ReportFindings([string]$ReportPath) {
+        $file = Get-Item -LiteralPath $ReportPath
+        if ($file.PSIsContainer -or $file.Length -gt 32MB) { throw "Expected a checker log up to 32 MiB: $ReportPath" }
+        $reportText = [IO.File]::ReadAllText($file.FullName)
+        if ($reportText -notmatch "(?m)^Raincake's Checker\r?$" -or
+            $reportText -notmatch '(?m)^Findings that need review \(\d+\)\r?$') { throw "Expected a combined checker report: $ReportPath" }
+        $findings = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $coverage = [Collections.Generic.List[string]]::new()
+        $findingSection = $false
+        $findingId = $null
+        $paths = [Collections.Generic.List[string]]::new()
+        foreach ($line in ($reportText -split '\r?\n')) {
+            if ($line -match '^(?:Scan date:|Scanner commit:|Catalog SHA-256:|Drives (?:not )?checked:|Coverage:|Bundled archives:|Archive inspection incomplete for |Windows (?:BAM|Prefetch):|NTFS USN Journal:|Platform coverage)') {
+                $coverage.Add($line)
+            }
+            if ($line -match '^Findings that need review \(\d+\)$') { $findingSection = $true; continue }
+            if (-not $findingSection) { continue }
+            if ($line -match '^(?<id>F\d{3,}) \| ') {
+                $findingId = $Matches.id
+                $paths.Clear()
+            } elseif ($findingId -and $line -match '^  (?:Identical copy|Path): (?<path>.+)$') {
+                $paths.Add($Matches.path)
+                $findings[$Matches.path] = [pscustomobject]@{ Id=$findingId; Hash=$null }
+            } elseif ($findingId -and $line -match '^  Scan SHA-256: (?<hash>[0-9A-Fa-f]{64})$') {
+                $hash = $Matches.hash.ToUpperInvariant()
+                foreach ($path in $paths) { $findings[$path].Hash = $hash }
+            } elseif ($line -and $line -notmatch '^(?:\s|---)') {
+                $findingSection = $false
+            }
+        }
+        [pscustomobject]@{ File=$file.FullName; Findings=$findings; Coverage=$coverage }
+    }
+    $before = Read-ReportFindings $CompareReports[0]
+    $after = Read-ReportFindings $CompareReports[1]
+    $afterByHash = @{}
+    foreach ($path in $after.Findings.Keys) {
+        $hash = $after.Findings[$path].Hash
+        if (-not $hash) { continue }
+        if (-not $afterByHash.ContainsKey($hash)) { $afterByHash[$hash] = [Collections.Generic.List[string]]::new() }
+        $afterByHash[$hash].Add($path)
+    }
+    "Earlier report | $($before.File)"
+    "Later report   | $($after.File)"
+    ''
+    'Finding changes'
+    $changes = @(foreach ($path in ($before.Findings.Keys | Sort-Object)) {
+        $old = $before.Findings[$path]
+        if ($after.Findings.ContainsKey($path)) {
+            $new = $after.Findings[$path]
+            if ($old.Hash -and $new.Hash -and $old.Hash -ne $new.Hash) {
+                "Bytes changed | $($old.Id) -> $($new.Id) | $path"
+            } elseif (-not $old.Hash -or -not $new.Hash) {
+                "Path in both reports, content unverified | $($old.Id) -> $($new.Id) | $path"
+            }
+        } elseif ($old.Hash -and $afterByHash.ContainsKey($old.Hash)) {
+            foreach ($otherPath in ($afterByHash[$old.Hash] | Sort-Object)) {
+                "Same hash at another reported path | $($old.Id) -> $($after.Findings[$otherPath].Id) | $path -> $otherPath"
+            }
+        } else {
+            "Absent from later findings | $($old.Id) | $path"
+        }
+    }
+    foreach ($path in ($after.Findings.Keys | Sort-Object)) {
+        if (-not $before.Findings.ContainsKey($path)) { "New finding path | $($after.Findings[$path].Id) | $path" }
+    })
+    if ($changes.Count) { $changes } else { 'No path or hash changes in the listed findings.' }
+    ''
+    'Coverage and scan version changes'
+    $coverageChanges = @(Compare-Object -ReferenceObject @($before.Coverage.ToArray()) -DifferenceObject @($after.Coverage.ToArray()))
+    if (-not $coverageChanges.Count) { 'No changes in the reported coverage and version fields.' }
+    foreach ($change in $coverageChanges) {
+        $label = if ($change.SideIndicator -eq '<=') { 'Earlier' } else { 'Later' }
+        "$label | $($change.InputObject)"
+    }
+    return
+}
 $windowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
 if (-not ($windowsHost -or $IsLinux -or $IsMacOS)) { throw 'The checker supports Windows, Linux, and macOS.' }
 $tempDirectory = [IO.Path]::GetTempPath()
@@ -308,7 +387,202 @@ function Wait-ScanProcess($Process,[int]$Timeout,[int]$Percent,[string]$Activity
     }
 }
 
-function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$ConsoleDetails, [hashtable]$LiveInstances) {
+function Get-ReportSection([string[]]$Lines, [string]$Heading) {
+    for ($start = 0; $start + 1 -lt $Lines.Count; $start++) {
+        if ($Lines[$start] -ne $Heading -or $Lines[$start + 1] -notmatch '^(?:-{3,}|={3,})$') { continue }
+        for ($index = $start + 2; $index -lt $Lines.Count; $index++) {
+            if ($index + 1 -lt $Lines.Count -and $Lines[$index] -match '^[A-Za-z]' -and
+                $Lines[$index + 1] -match '^(?:-{3,}|={3,})$') { break }
+            $Lines[$index]
+        }
+        break
+    }
+}
+
+function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [string]$LogHash, [hashtable]$Evidence) {
+    $encode = { param([string]$Value) [Net.WebUtility]::HtmlEncode($Value) }
+    $findings = @($Evidence.Findings | Where-Object { $_ })
+    $byId = @{}
+    foreach ($finding in $findings) { $byId[$finding.Id] = $finding }
+    $sections = [ordered]@{}
+    if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
+    if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Findings' }
+    if ($Evidence.Accounts) { $sections.accounts = 'Minecraft accounts' }
+    $historyLines = @(Get-ReportSection $Lines 'Windows history')
+    if ($historyLines.Count) { $sections.history = 'Windows history' }
+    $coverage = @(foreach ($heading in 'Drive coverage','Scan coverage','Coverage','Read issues') {
+        $sectionLines = @(Get-ReportSection $Lines $heading)
+        if ($sectionLines.Count) { $sectionLines; '' }
+    })
+    if ($coverage.Count) { $sections.coverage = 'Coverage' }
+    if (-not $Evidence.Count) { $sections.diagnostic = 'Inspection details' }
+    $style = @'
+:root {
+  color-scheme: dark;
+  --page: #151515;
+  --panel: #1d1d1d;
+  --hover: #262626;
+  --edge: #3b3b3b;
+  --strong-edge: #777;
+  --text: #ededed;
+  --muted: #b4b4b4;
+  --mono: ui-monospace, Consolas, "Liberation Mono", monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.55 system-ui, sans-serif; }
+a { color: inherit; text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid #eee; outline-offset: 3px; }
+.skip { position: absolute; top: -5rem; left: 1rem; padding: .5rem .75rem; background: var(--panel); }
+.skip:focus { top: .75rem; }
+.shell { max-width: 78rem; margin-inline: auto; padding-inline: clamp(1rem, 4vw, 3rem); }
+.report { display: grid; grid-template-columns: 10rem minmax(0, 1fr); column-gap: clamp(1.4rem, 4vw, 3rem); }
+header { grid-column: 1 / -1; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: .4rem 2rem; padding-block: 1.25rem .8rem; border-bottom: 1px solid var(--strong-edge); }
+h1, h2, p { margin: 0; }
+h1 { font-size: 1.5rem; font-weight: 650; line-height: 1.25; }
+.meta { color: var(--muted); font: .75rem/1.65 var(--mono); }
+.report-nav { align-self: start; display: grid; margin-top: 1.25rem; font-size: .8125rem; border-right: 1px solid var(--edge); padding-right: 1rem; }
+.report-nav a { color: var(--muted); padding-block: .28rem; text-decoration: none; }
+.report-nav a:hover, .report-nav a:focus-visible { color: var(--text); text-decoration: underline; }
+main { min-width: 0; padding-bottom: 1.65rem; }
+section { margin-top: 1.4rem; scroll-margin-top: .85rem; }
+h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5rem; }
+.section-heading { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.section-heading p { color: var(--muted); font-size: .75rem; }
+.current-row { display: flex; align-items: baseline; flex-wrap: wrap; gap: .15rem 1.1rem; font-size: .875rem; border-bottom: 1px solid var(--edge); padding-block: .16rem .65rem; }
+.current-row .id { margin-inline-end: .35rem; }
+.current-row a { overflow-wrap: anywhere; }
+.current-row time { color: var(--muted); }
+.status, .note { color: var(--muted); }
+.note { font-size: .875rem; }
+.mono, time, pre, .id { font-family: var(--mono); overflow-wrap: anywhere; }
+time, .mono { font-size: .8125rem; }
+.id { color: var(--muted); font-size: .75rem; }
+.row { display: grid; grid-template-columns: 3.2rem minmax(0, 1.65fr) minmax(0, 1fr) minmax(0, .8fr) 1rem; align-items: baseline; gap: .3rem .65rem; padding: .5rem .75rem; }
+.column-labels { border-block: 1px solid var(--edge); background: var(--panel); color: var(--muted); font-size: .75rem; }
+details { border-bottom: 1px solid var(--edge); scroll-margin-top: 1rem; }
+summary.row { list-style: none; cursor: pointer; overflow-wrap: anywhere; font-size: .8125rem; }
+summary::-webkit-details-marker { display: none; }
+summary:hover, details[open] > summary { background: var(--hover); }
+summary:focus-visible { outline-offset: -2px; }
+.caret::after { content: "+"; }
+details[open] .caret::after { content: "\2212"; }
+.finding-file { font-weight: 600; }
+.finding-file small { display: block; color: var(--muted); font-size: .75rem; font-weight: 400; }
+.evidence { padding: .75rem .85rem .95rem; background: var(--panel); border-top: 1px solid var(--edge); }
+dl { margin: 0; display: grid; grid-template-columns: 7.65rem minmax(0, 1fr); row-gap: .32rem; column-gap: .8rem; }
+dt { color: var(--muted); font-size: .8125rem; }
+dd { margin: 0; font-size: .875rem; overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; margin: .75rem 0 0; padding-top: .65rem; border-top: 1px solid var(--edge); font-size: .8rem; }
+.issue { font-weight: 650; }
+footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: .75rem 1.5rem; color: var(--muted); font-size: .8125rem; }
+@media (max-width: 715px) {
+  .report { display: block; }
+  .report-nav { display: flex; flex-wrap: wrap; gap: 0 .85rem; border-right: 0; border-bottom: 1px solid var(--edge); margin: 0; padding: .35rem 0; }
+  .report-nav a { padding-block: .15rem; }
+}
+@media (max-width: 480px) {
+  .column-labels { display: none; }
+  .finding-list { border-top: 1px solid var(--edge); }
+  .row { grid-template-columns: 2.5rem minmax(0, 1fr) 1rem; padding: .5rem 0; }
+  .row .id { grid-column: 1; }
+  .row .finding-file { grid-column: 2; }
+  .row .caret { grid-column: 3; grid-row: 1; }
+  .row .basis, .row .status { grid-column: 2; }
+  .evidence { padding-inline: .65rem; }
+  dl { grid-template-columns: minmax(0, 1fr); gap: .1rem; }
+  dd { margin-bottom: .38rem; }
+}
+.more { cursor: pointer; padding: .45rem 0; }
+.evidence > pre:only-child { border: 0; padding-top: 0; margin: 0; }
+.evidence:target { outline: 1px solid var(--strong-edge); outline-offset: -1px; }
+@supports selector(:has(*)) {
+  main:has(> section:target, > section :target) > section:not(:target):not(:has(:target)) { display: none; }
+  .report:not(:has(main > section:target, main > section :target)) .report-nav a[href="#main"],
+  .report:has(#current:target) .report-nav a[href="#current"],
+  .report:has(#findings:target, #findings :target) .report-nav a[href="#findings"],
+  .report:has(#accounts:target) .report-nav a[href="#accounts"],
+  .report:has(#history:target) .report-nav a[href="#history"],
+  .report:has(#coverage:target) .report-nav a[href="#coverage"],
+  .report:has(#diagnostic:target) .report-nav a[href="#diagnostic"],
+  .report:has(#output:target) .report-nav a[href="#output"] {
+    color: var(--text); font-weight: 650; text-decoration: underline;
+  }
+}
+'@
+    $markup = @(
+        '<!doctype html>'
+        '<html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="dark">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; style-src ''unsafe-inline''; base-uri ''none''; form-action ''none''">'
+        ('<title>{0}</title><style>{1}</style></head><body>' -f (& $encode $Name),$style)
+        '<a class="skip" href="#main">Skip to results</a>'
+        '<div class="shell report"><header>'
+        ('<h1>{0}</h1><p class="meta">{1}</p></header>' -f (& $encode $Name),(& $encode $scanDate))
+        '<nav class="report-nav" aria-label="Report sections">'
+        '<a href="#main">Overview</a>'
+        foreach ($id in $sections.Keys) { '<a href="#{0}">{1}</a>' -f $id,$sections[$id] }
+        if (-not $sections.Contains('diagnostic')) { '<a href="#output">Full scan output</a>' }
+        '</nav><main id="main" tabindex="-1">'
+        if ($sections.Contains('current')) {
+            '<section id="current" tabindex="-1"><h2>Current instance</h2>'
+            foreach ($line in ($Evidence.Current | Select-Object -Skip 2)) {
+                if (-not $line.Trim()) { continue }
+                if ($line -match '^(F\d+) \| ' -and $byId.ContainsKey($Matches[1])) {
+                    $id = $Matches[1]
+                    $parts = $line -split ' \| ', 3
+                    '<div class="current-row"><span><span class="id">{0}</span> <a href="#{0}">{1}</a></span><span class="status">{2}</span></div>' -f
+                        $id,(& $encode $parts[1]),(& $encode $parts[2])
+                } else {
+                    '<p class="note">{0}</p>' -f (& $encode $line.Trim())
+                }
+            }
+            '</section>'
+        }
+        if ($sections.Contains('findings')) {
+            '<section id="findings" tabindex="-1"><div class="section-heading"><h2>Findings</h2>'
+            if ($findings.Count) { '<p>{0} file groups</p>' -f $findings.Count }
+            '</div>'
+            if ($findings.Count) {
+                '<div class="column-labels row" aria-hidden="true"><span>ID</span><span>File</span><span>Evidence</span><span>Session</span></div>'
+                '<div class="finding-list">'
+                foreach ($finding in $findings) {
+                    '<details><summary class="row"><span class="id">{0}</span><span class="finding-file">{1}</span><span class="basis">{2}</span><span class="status">{3}</span><span class="caret" aria-hidden="true"></span></summary>' -f
+                        $finding.Id,(& $encode $finding.Name),(& $encode $finding.Headline),(& $encode $finding.Status)
+                    '<div class="evidence" id="{0}" tabindex="-1"><pre>{1}</pre></div></details>' -f
+                        $finding.Id,(& $encode (($finding.Details | ForEach-Object { $_ -replace '^  ', '' }) -join "`n").TrimEnd())
+                }
+                '</div>'
+            } else {
+                '<p class="note">No file findings in the inspected sources.</p>'
+            }
+            '</section>'
+        }
+        if ($sections.Contains('accounts')) {
+            '<section id="accounts" tabindex="-1"><h2>Minecraft accounts</h2><pre>{0}</pre></section>' -f
+                (& $encode (($Evidence.Accounts | Select-Object -Skip 2) -join "`n").Trim())
+        }
+        if ($sections.Contains('history')) {
+            '<section id="history" tabindex="-1"><h2>Windows history</h2><pre>{0}</pre></section>' -f (& $encode ($historyLines -join "`n").Trim())
+        }
+        if ($sections.Contains('coverage')) {
+            '<section id="coverage" tabindex="-1"><h2>Coverage</h2><pre>{0}</pre></section>' -f (& $encode ($coverage -join "`n").Trim())
+        }
+        if ($sections.Contains('diagnostic')) {
+            '<section id="diagnostic" tabindex="-1"><h2>Inspection details</h2><pre>{0}</pre></section>' -f (& $encode ($Lines -join "`n"))
+        } else {
+            '<section><details><summary class="more">Full scan output</summary><div class="evidence" id="output" tabindex="-1"><pre>{0}</pre></div></details></section>' -f (& $encode ($Lines -join "`n"))
+        }
+        '</main><footer>'
+        ('<div>{0}</div><div class="mono">Log SHA-256 {1}</div>' -f (& $encode $LogName),$LogHash)
+        '<p>File and launch records describe what the scan could observe. Match use needs its own evidence.</p>'
+        '</footer></div></body></html>'
+    )
+    $markup -join "`n"
+}
+
+function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$ConsoleDetails, [hashtable]$LiveInstances, [hashtable]$HtmlEvidence = @{}) {
     Show-ScanStatus 99 'Saving report' -Stage
     if ($null -ne $LiveInstances) {
         $stillRunning = 0
@@ -324,6 +598,7 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         '------------'
         foreach ($phase in $scanPhases.GetEnumerator()) { '{0} | {1:0.00}s' -f $phase.Key, $phase.Value.Elapsed.TotalSeconds }
         if ($CheatScan) { "Archive bytecode analyses reused | $($combatCacheStats.Hits)" }
+        if ($CheatScan) { "Archive identity checks reused | $($archiveContentReuse.Hits)" }
         if ($Combined) { "Account logs reused | $reusedAccountLogs" }
         'Elapsed before writing report | {0:0.00}s' -f $elapsed.Elapsed.TotalSeconds
     )
@@ -335,6 +610,8 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     while ($true) {
         $name = if ($index -eq 1) { "${ReportName}.log" } else { "$ReportName ($index).log" }
         $path = Join-Path $DownloadsDirectory $name
+        $htmlPath = [IO.Path]::ChangeExtension($path, '.html')
+        if ([IO.File]::Exists($htmlPath)) { $index++; continue }
         try {
             $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite)
             break
@@ -361,6 +638,24 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         & chmod 400 ([IO.Path]::GetFullPath($path))
         if ($LASTEXITCODE) { throw 'The report was saved, but its permissions could not be set.' }
     }
+    $htmlSaved = $false
+    $htmlTemp = Join-Path $DownloadsDirectory ('.raincakes-report-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        $html = New-HtmlScanReport $ReportName $Report $name $fingerprint $HtmlEvidence
+        [IO.File]::WriteAllText($htmlTemp, $html, $encoding)
+        $htmlHash = (Get-FileHash -LiteralPath $htmlTemp -Algorithm SHA256).Hash
+        if ($windowsHost) { (Get-Item -LiteralPath $htmlTemp).IsReadOnly = $true }
+        else {
+            & chmod 400 ([IO.Path]::GetFullPath($htmlTemp))
+            if ($LASTEXITCODE) { throw 'HTML report permissions could not be set.' }
+        }
+        [IO.File]::Move($htmlTemp, $htmlPath)
+        $htmlSaved = $true
+    } catch {
+        Write-Warning "The log was saved, but the HTML report could not be saved. $($_.Exception.Message)"
+    } finally {
+        if ([IO.File]::Exists($htmlTemp)) { Remove-Item -LiteralPath $htmlTemp -Force -ErrorAction SilentlyContinue }
+    }
     Show-ScanStatus 100 'Scan complete' -Stage
     if ($interactive) { Write-Host '' }
     Write-Host ''
@@ -369,6 +664,10 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     Write-Output "Saved read-only report to $path"
     Write-Output "SHA-256 (report content): $bodyFingerprint"
     Write-Output "SHA-256: $fingerprint"
+    if ($htmlSaved) {
+        Write-Output "Saved read-only HTML report to $htmlPath"
+        Write-Output "HTML SHA-256: $htmlHash"
+    }
     if ($OpenDownloads -and -not $windowsHost) {
         $opener = if ($IsMacOS) { 'open' } else { 'xdg-open' }
         if ((Get-Command $opener -CommandType Application -ErrorAction SilentlyContinue) -and ($IsMacOS -or $env:DISPLAY -or $env:WAYLAND_DISPLAY)) {
@@ -659,7 +958,10 @@ if ($CheatScan) {
                     $issues.Add('A hash catalog row was skipped. Check Name, SHA256, Kind, and optional Bytes and Source.')
                     continue
                 }
-                $configuredSignatures[$row.SHA256] = @{ Name=$row.Name; Kind=$row.Kind; Bytes=$size; Source=$row.Source }
+                $amcacheSha1 = if ($row.Kind -eq 'Standalone' -and $size -gt 0 -and $size -le 31MB -and $row.SHA1 -match '^[a-f0-9]{40}$') {
+                    $row.SHA1.ToUpperInvariant()
+                }
+                $configuredSignatures[$row.SHA256] = @{ Name=$row.Name; Kind=$row.Kind; Bytes=$size; Source=$row.Source; AmcacheSha1=$amcacheSha1 }
             }
         }
     } catch { $issues.Add('The optional hash catalog could not be read.') }
@@ -673,6 +975,10 @@ $archiveLeadNames = "^(?:$archiveFilenameLeads)$archiveNameSuffix"
 $knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
 $shippedSignatures = @{
     # Release hashes and public sample references. Sources are recorded in the coverage guide.
+    '6EA5F7A24865D755AC789568B9B946889335DD270F364C8D994FD3A948EE20C3' = @{ Name = 'Disguised Clumps sample'; Kind = 'Jar'; Bytes = 6733004; Source = 'Inspected local sample' }
+    '559f58c61bc2a82731ac7029626179ffc5eded4f1c203f6e84db23aeb4d75fb2' = @{ Name = 'RavenBS Fabric 1.1.0'; Kind = 'Jar'; Bytes = 369181; Source = 'ByteFlipper-58 release v1.1.0' }
+    '2b580b3746034581d736e48da5b23b39f8b2e7a0b5820ed9ceed67cea2007a9e' = @{ Name = 'RavenBS Fabric 1.0.1'; Kind = 'Jar'; Bytes = 297937; Source = 'ByteFlipper-58 release v1.0.1' }
+    '25702910afa286cfbbb68dcf8da5b5d7f92cc8e527a8c78ff5d407cd56162718' = @{ Name = 'RavenBS Fabric 1.0.0'; Kind = 'Jar'; Bytes = 284231; Source = 'ByteFlipper-58 release v1.0.0' }
     'fb5a67523799da385996fb983236614f12d78cd27c32e9a6be3610fc2844cd56' = @{ Name = 'Osiris 1.0.6 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 31538555; Source = 'qe7 GitHub release' }
     'bf33a8c30c110164f6a5d559da511bf914314db9426632b2922b48ce3cd1ebc8' = @{ Name = 'Osiris 1.0.5 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 31529517; Source = 'qe7 GitHub release' }
     '8a4276a4a72494dcb20962f03e433643e59c386a739b1c2a0f7927c6dd20defc' = @{ Name = 'Osiris 1.0.4 for Minecraft 1.2.5'; Kind = 'Jar'; Bytes = 8282101; Source = 'qe7 GitHub release' }
@@ -744,7 +1050,7 @@ $shippedSignatures = @{
     '45b1669a4422e35a3badaed31c8e15a496684c21e32758611f3c6feeac684354' = @{ Name = 'BleachHack 1.2.6 for 1.18.2'; Kind = 'Jar'; Bytes = 866807; Source = 'BleachDev GitHub releases' }
     '027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11' = @{ Name = 'ThunderHack 1.7 for 1.21'; Kind = 'Jar'; Bytes = 6377588; Source = 'Pan4ur GitHub releases' }
     '0bdc2e7f1e1798d8b1dc1bd7ee96204f1fef8ce080a21544282c2c810f2d01fa' = @{ Name = 'Impact Java installer 0.9.5'; Kind = 'Jar'; Bytes = 2219638; Source = 'ImpactDevelopment Installer releases' }
-    'e60e46352c711d876d38e5f413c7fc1037517bc03659a9aa86809fbe5882c9dd' = @{ Name = 'Impact Windows installer 0.9.5'; Kind = 'Standalone'; Bytes = 2505846; Source = 'ImpactDevelopment Installer releases' }
+    'e60e46352c711d876d38e5f413c7fc1037517bc03659a9aa86809fbe5882c9dd' = @{ Name = 'Impact Windows installer 0.9.5'; Kind = 'Standalone'; Bytes = 2505846; Source = 'ImpactDevelopment Installer releases'; AmcacheSha1 = 'E2334ADC6231207F8A69011710F6CACBB7ADA322' }
 }
 $driveReadFailures = @{}
 function Get-DriveReadLimits {
@@ -816,11 +1122,13 @@ namespace RainsAltChecker {
         private bool IsClientCandidate(FindData file) {
             long size = ((long)file.SizeHigh << 32) | file.SizeLow;
             if (ClientSizes.Contains(size)) return true;
-            string extension = Path.GetExtension(file.Name);
-            if (IsNamed(extension, ".jar") || IsNamed(extension, ".zip") || IsNamed(extension, ".disabled"))
-                return ClientArchiveNames.IsMatch(file.Name);
-            return (IsNamed(extension, ".exe") || IsNamed(extension, ".dll") || IsNamed(extension, ".msi")) &&
-                ClientExecutableNames.IsMatch(Path.GetFileNameWithoutExtension(file.Name));
+            string name = file.Name;
+            if (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase))
+                return ClientArchiveNames.IsMatch(name);
+            return (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+                name.EndsWith(".msi", StringComparison.OrdinalIgnoreCase)) &&
+                ClientExecutableNames.IsMatch(name.Substring(0, name.Length - 4));
         }
 
         public Task Start(string[] roots) {
@@ -849,7 +1157,7 @@ namespace RainsAltChecker {
         }
 
         private bool QueueChildren(string directory, Stack<string> pending) {
-            string prefix = directory.TrimEnd('\\') + "\\";
+            string prefix = directory.EndsWith("\\", StringComparison.Ordinal) ? directory : directory + "\\";
             string pattern = prefix + "*";
             if (pattern.Length >= 248) pattern = @"\\?\" + pattern;
             FindData data;
@@ -863,6 +1171,7 @@ namespace RainsAltChecker {
                     return error == FileNotFound || error == NoMoreFiles;
                 }
             }
+            bool? gameFolder = null;
             try {
                 do {
                     string name = data.Name;
@@ -876,11 +1185,17 @@ namespace RainsAltChecker {
                         continue;
                     }
                     if (name == "." || name == ".." || IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
-                    string child = prefix + name;
-                    if (IncludeModFolders && IsNamed(name, "mods") && IsGameFolder(directory))
-                        Logs.Add(prefix + "logs");
+                    if (IncludeModFolders && IsNamed(name, "mods")) {
+                        if (!gameFolder.HasValue) gameFolder = IsGameFolder(directory);
+                        if (gameFolder.Value) Logs.Add(prefix + "logs");
+                    }
                     if ((data.Attributes & FileAttributes.ReparsePoint) == 0) {
-                        bool gameLogs = IsNamed(name, "logs") && IsGameFolder(directory);
+                        bool gameLogs = false;
+                        if (IsNamed(name, "logs")) {
+                            if (!gameFolder.HasValue) gameFolder = IsGameFolder(directory);
+                            gameLogs = gameFolder.Value;
+                        }
+                        string child = prefix + name;
                         if (gameLogs) Logs.Add(child);
                         if (IncludeModFolders || !gameLogs) pending.Push(child);
                     }
@@ -1044,13 +1359,17 @@ namespace RainsAltChecker {
     }
     $clientEntryPattern = '^(?:net\.minecraft\.client\.main\.Main|net\.minecraft\.client\.Minecraft|net\.fabricmc\.loader(?:\.impl)?\.launch\.knot\.KnotClient|org\.quiltmc\.loader\.impl\.launch\.knot\.KnotClient|com\.moonsworth\.lunar\.genesis\.Genesis|org\.(?:prismlauncher|multimc|polymc)\.EntryPoint)$'
     $javaOptionEndPattern = $clientEntryPattern + '|^(?:net\.minecraft\.launchwrapper\.Launch|cpw\.mods\.bootstraplauncher\.BootstrapLauncher|cpw\.mods\.modlauncher\.Launcher)$'
+    $localJavaDrives = @{}
+    foreach ($drive in $systemDrives) {
+        if ($drive.IsReady -and $drive.DriveType -in 'Fixed','Removable') { $localJavaDrives[$drive.Name] = $true }
+    }
     function Get-LocalJavaPath([string]$Path) {
         if (-not $windowsHost) { return (Resolve-ConfiguredDirectory $Path) }
         if ($Path -notmatch '^[A-Za-z]:\\[^\x00-\x1f:|<>"?*]+$') { return }
         try {
             $full = [IO.Path]::GetFullPath($Path)
             $driveRoot = [IO.Path]::GetPathRoot($full)
-            if ($systemDrives | Where-Object { $_.Name -eq $driveRoot -and $_.IsReady -and $_.DriveType -in 'Fixed','Removable' }) { $full }
+            if ($localJavaDrives.ContainsKey($driveRoot)) { $full }
         } catch {}
     }
     function Get-ArchiveEvidencePath([string]$Value) {
@@ -1495,6 +1814,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1504,6 +1824,30 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RainsAltChecker {
     public static class ArchiveIndicators {
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegLoadAppKeyW")]
+        private static extern int RegLoadAppKey(string path, out SafeRegistryHandle key, int access, int options, int reserved);
+
+        [DllImport("advapi32.dll", EntryPoint = "RegQueryInfoKeyW")]
+        private static extern int RegQueryInfoKey(SafeRegistryHandle key, IntPtr className, IntPtr classLength,
+            IntPtr reserved, IntPtr subKeys, IntPtr maxSubKeyLength, IntPtr maxClassLength, IntPtr values,
+            IntPtr maxValueNameLength, IntPtr maxValueLength, IntPtr securityDescriptor, out long lastWrite);
+
+        public static SafeRegistryHandle OpenAppHive(string path) {
+            SafeRegistryHandle key;
+            int result = RegLoadAppKey(path, out key, 0x20019, 0x1, 0);
+            if (result != 0) {
+                if (key != null) key.Dispose();
+                throw new System.ComponentModel.Win32Exception(result);
+            }
+            return key;
+        }
+
+        public static DateTime? RegistryLastWrite(SafeRegistryHandle key) {
+            long fileTime;
+            if (RegQueryInfoKey(key, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero,
+                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, out fileTime) != 0 || fileTime <= 0) return null;
+            return DateTime.FromFileTimeUtc(fileTime);
+        }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern int QueryDosDevice(string name, StringBuilder target, int capacity);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -1647,7 +1991,9 @@ namespace RainsAltChecker {
             BlockUse = 1L << 33, Below = 1L << 34, BlockState = 1L << 35, QuickMove = 1L << 36,
             Container = 1L << 37, SlotRead = 1L << 38, Armor = 1L << 39,
             DepthOff = 1L << 40, EntityList = 1L << 41, WorldOutline = 1L << 42,
-            CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49, TracedEntityAttack = 1L << 50
+            CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49, TracedEntityAttack = 1L << 50,
+            CrystalEntity = 1L << 51, Elytra = 1L << 52, ChestSlot = 1L << 53, TotemOffhandButton = 1L << 54,
+            OffhandButton = 1L << 55
         }
 
         internal sealed class MethodActions {
@@ -1658,6 +2004,11 @@ namespace RainsAltChecker {
             public List<int> TickCallbacks;
             public List<string> QueueFields;
             public List<string> Hooks, MixinTargets;
+            public List<string> ModuleLabels;
+            public List<KeyValuePair<string, byte[]>> EncodedLabels;
+            public int? LabelDecoderKey;
+            public string PayloadResource, PayloadReader, PayloadKeyField;
+            public Dictionary<string, byte[]> LiteralByteFields;
 
             internal MethodActions InArchive(string archive) {
                 var copy = (MethodActions)MemberwiseClone();
@@ -1746,7 +2097,7 @@ namespace RainsAltChecker {
             public string[] Text;
             public byte[] Tag;
             public int[] A, B;
-            public bool TraceHitEntity, TraceClassDefinition, LoaderSuperclass;
+            public bool TraceHitEntity, TraceClassDefinition, LoaderSuperclass, TraceEmbeddedPayload;
             public string Name(int index) { return Text[A[index]]; }
             public string MethodKey(int index) {
                 return Name(A[index]) + "." + Text[A[B[index]]] + Text[B[B[index]]];
@@ -1871,7 +2222,8 @@ namespace RainsAltChecker {
             if (opcode == 178 && (owner == "net/minecraft/class_1713" || owner.EndsWith("/SlotActionType", StringComparison.Ordinal) ||
                 owner.EndsWith("/ClickType", StringComparison.Ordinal)) && (name == "QUICK_MOVE" || name == "field_7794")) return GameAction.QuickMove;
             if (opcode == 178 && (owner == "net/minecraft/class_1304" || owner.EndsWith("/EquipmentSlot", StringComparison.Ordinal)) &&
-                (name == "HEAD" || name == "CHEST" || name == "LEGS" || name == "FEET")) return GameAction.Armor;
+                (name == "HEAD" || name == "CHEST" || name == "field_6174" || name == "LEGS" || name == "FEET"))
+                return name == "CHEST" || name == "field_6174" ? GameAction.Armor | GameAction.ChestSlot : GameAction.Armor;
             if (opcode >= 182 && (owner == "net/minecraft/class_238" || owner.EndsWith("/Box", StringComparison.Ordinal) ||
                 owner.EndsWith("/AABB", StringComparison.Ordinal)) &&
                 (name == "expand" || name == "inflate" || name == "method_1014")) return GameAction.ExpandHitbox;
@@ -1908,6 +2260,7 @@ namespace RainsAltChecker {
                 (name == "field_8288" || name == "TOTEM_OF_UNDYING")) return GameAction.Totem;
             if (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") {
                 if (name == "END_CRYSTAL" || name == "field_8301") return GameAction.Crystal;
+                if (name == "ELYTRA" || name == "field_8833") return GameAction.Elytra;
                 if (name == "RESPAWN_ANCHOR" || name == "field_23141") return GameAction.Anchor;
                 if (name == "GLOWSTONE" || name == "field_8801") return GameAction.Glowstone;
             }
@@ -2033,16 +2386,173 @@ namespace RainsAltChecker {
             return false;
         }
 
+        private static readonly string[][] ModuleLabelsByFamily = {
+            new[] { "killaura", "triggerbot", "aimassist", "velocitycontrol", "autoclicker", "autocrystal", "clickcrystals" },
+            new[] { "cheststealer", "inventorycleaner", "autoarmor", "autototem", "autorefill" },
+            new[] { "nofall", "noslow", "scaffold", "speedhack", "stepassist" },
+            new[] { "entityesp", "playeresp", "storageesp", "blockesp", "xray", "tracers" }
+        };
+
+        private static string NormalizeModuleLabel(string label) {
+            if (String.IsNullOrEmpty(label) || label.Length > 64) return null;
+            var normalized = new StringBuilder(label.Length);
+            foreach (char original in label) {
+                char c = original >= '\uff01' && original <= '\uff5e' ? (char)(original - 0xfee0) : original;
+                if (c == ' ' || c == '\u3000' || c == '-' || c == '_') continue;
+                if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z')) return null;
+                normalized.Append(Char.ToLowerInvariant(c));
+            }
+            string key = normalized.ToString();
+            foreach (string[] family in ModuleLabelsByFamily) if (Array.IndexOf(family, key) >= 0) return key;
+            return null;
+        }
+
+        private static bool TryIntLiteral(byte[] code, ref int offset, out int value) {
+            value = 0;
+            if (offset >= code.Length) return false;
+            int op = code[offset];
+            if (op >= 2 && op <= 8) { value = op - 3; offset++; return true; }
+            if (op == 16 && offset + 1 < code.Length) { value = (sbyte)code[offset + 1]; offset += 2; return true; }
+            if (op == 17 && offset + 2 < code.Length) {
+                value = (short)((code[offset + 1] << 8) | code[offset + 2]);
+                offset += 3;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool MatchBytes(byte[] code, int at, params byte[] expected) {
+            if (at + expected.Length > code.Length) return false;
+            for (int i = 0; i < expected.Length; i++) if (code[at + i] != expected[i]) return false;
+            return true;
+        }
+
+        private static int? ReadXorLabelDecoder(byte[] code, ClassSymbols symbols, string descriptor) {
+            if (descriptor != "([I)Ljava/lang/String;" ||
+                !MatchBytes(code, 0, 42, 190, 188, 8, 76, 3, 61, 28, 42, 190, 162) ||
+                !MatchBytes(code, 13, 43, 28, 42, 28, 46)) return null;
+            int offset = 18, key;
+            if (!TryIntLiteral(code, ref offset, out key) || key < 0 || key > 255 ||
+                !MatchBytes(code, offset, 130, 145, 84, 132, 2, 1, 167) ||
+                code.Length != offset + 21) return null;
+            int finish = offset + 9;
+            if (((code[11] << 8) | code[12]) != finish - 10 ||
+                (short)((code[offset + 7] << 8) | code[offset + 8]) != 7 - (offset + 6) ||
+                code[finish] != 187 || !MatchBytes(code, finish + 3, 89, 43, 178) ||
+                code[finish + 8] != 183 || code[finish + 11] != 176) return null;
+            if (symbols.Name((code[finish + 1] << 8) | code[finish + 2]) != "java/lang/String" ||
+                symbols.MethodKey((code[finish + 6] << 8) | code[finish + 7]) != "java/nio/charset/StandardCharsets.UTF_8Ljava/nio/charset/Charset;" ||
+                symbols.MethodKey((code[finish + 9] << 8) | code[finish + 10]) != "java/lang/String.<init>([BLjava/nio/charset/Charset;)V") return null;
+            return key;
+        }
+
+        private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymbols symbols, MethodActions method) {
+            if (size < 4 || size > 64 || (method.EncodedLabels != null && method.EncodedLabels.Count >= 12)) return;
+            var bytes = new byte[size];
+            int at = start;
+            for (int i = 0; i < size; i++) {
+                if (at >= code.Length || code[at++] != 89) return;
+                int index, value;
+                if (!TryIntLiteral(code, ref at, out index) || index != i ||
+                    !TryIntLiteral(code, ref at, out value) || value < -128 || value > 255 ||
+                    at >= code.Length || code[at++] != 79) return;
+                bytes[i] = (byte)value;
+            }
+            if (at + 3 > code.Length || code[at] != 184) return;
+            int target = (code[at + 1] << 8) | code[at + 2];
+            string key = symbols.MethodKey(target);
+            if (!key.EndsWith("([I)Ljava/lang/String;", StringComparison.Ordinal)) return;
+            if (method.EncodedLabels == null) method.EncodedLabels = new List<KeyValuePair<string, byte[]>>();
+            method.EncodedLabels.Add(new KeyValuePair<string, byte[]>(key, bytes));
+        }
+
+        private static int PoolIndex(byte[] code, int offset) {
+            return (code[offset + 1] << 8) | code[offset + 2];
+        }
+
+        private static void ReadPayloadMethod(byte[] code, ClassSymbols symbols, string owner, string name, MethodActions method) {
+            if (code.Length > 8192) return;
+            bool readsBytes = false, definesClass = false, readsRecords = false;
+            string localReader = null, keyField = null, resource = null;
+            int previous = -1;
+            for (int at = 0; at < code.Length; at = OpcodeEnd(code, at)) {
+                int op = code[at];
+                if (OpcodeEnd(code, at) > code.Length) return;
+                if (name == "<clinit>" && op == 188 && code[at + 1] == 8 && previous >= 0) {
+                    int start = previous, size;
+                    if (TryIntLiteral(code, ref start, out size) && start == at && size >= 1 && size <= 128) {
+                        int next = at + 2;
+                        var key = new byte[size];
+                        int i = 0;
+                        while (i < size && next < code.Length && code[next++] == 89) {
+                            int index, value;
+                            if (!TryIntLiteral(code, ref next, out index) || index != i ||
+                                !TryIntLiteral(code, ref next, out value) || value < -128 || value > 255 ||
+                                next >= code.Length || code[next++] != 84) break;
+                            key[i++] = (byte)value;
+                        }
+                        if (i == size && next + 2 < code.Length && code[next] == 179) {
+                            string field = symbols.MethodKey(PoolIndex(code, next));
+                            if (field.StartsWith(owner + ".", StringComparison.Ordinal) && field.EndsWith("[B", StringComparison.Ordinal)) {
+                                if (method.LiteralByteFields == null) method.LiteralByteFields = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                                method.LiteralByteFields[field] = key;
+                            }
+                        }
+                    }
+                }
+                if (op >= 182 && op <= 184) {
+                    string call = symbols.MethodKey(PoolIndex(code, at));
+                    if (op == 184 && call.StartsWith(owner + ".", StringComparison.Ordinal) &&
+                        call.EndsWith("()[B", StringComparison.Ordinal) && keyField == null)
+                        localReader = localReader == null || localReader == call ? call : "";
+                    if (call == "java/lang/Class.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;" && previous >= 0) {
+                        int index = code[previous] == 18 ? code[previous + 1] :
+                            (code[previous] == 19 ? PoolIndex(code, previous) : 0);
+                        if (symbols.Tag[index] == 8) {
+                            string value = symbols.Text[symbols.A[index]];
+                            if (value != null && value.StartsWith("/", StringComparison.Ordinal) &&
+                                Regex.IsMatch(value, @"^/[A-Za-z0-9_./-]{1,255}$") &&
+                                !value.Split('/').Skip(1).Any(part => part.Length == 0 || part == "." || part == ".."))
+                                resource = resource == null || resource == value ? value : "";
+                        }
+                    }
+                    readsBytes |= call == "java/io/InputStream.readAllBytes()[B";
+                    readsRecords |= call == "java/io/DataInputStream.readFully([B)V";
+                    definesClass |= call == "java/lang/invoke/MethodHandles$Lookup.defineClass([B)Ljava/lang/Class;";
+                }
+                if (op == 178 && previous >= 0 && code[previous] == 51) {
+                    int load = at + 3;
+                    if (load >= code.Length || !(code[load] == 21 || code[load] >= 26 && code[load] <= 29)) continue;
+                    int second = OpcodeEnd(code, load);
+                    if (!MatchBytes(code, second, 178) || second + 7 >= code.Length ||
+                        PoolIndex(code, at) != PoolIndex(code, second) ||
+                        !MatchBytes(code, second + 3, 190, 112, 51, 130, 145, 84)) continue;
+                    string field = symbols.MethodKey(PoolIndex(code, at));
+                    if (field.StartsWith(owner + ".", StringComparison.Ordinal) && field.EndsWith("[B", StringComparison.Ordinal))
+                        keyField = keyField == null || keyField == field ? field : "";
+                }
+                previous = at;
+            }
+            if (readsBytes && !String.IsNullOrEmpty(resource)) method.PayloadResource = resource.Substring(1);
+            if (definesClass && readsRecords && !String.IsNullOrEmpty(localReader) && !String.IsNullOrEmpty(keyField)) {
+                method.PayloadReader = localReader;
+                method.PayloadKeyField = keyField;
+            }
+        }
+
         private static MethodActions ReadMethodCode(BinaryReader reader, ClassSymbols symbols, string owner, string name, string descriptor, string path) {
             Skip(reader, 4); // max_stack and max_locals
             int length = Int32BE(reader);
             if (length <= 0 || length > 65535 || length > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException("Invalid code length.");
             byte[] code = reader.ReadBytes(length);
             var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path, Owner = owner };
-            int previousOpcode = -1, previousConstant = -1;
-            var shape = symbols.FingerprintMethods && length >= 20 && length <= 8192 ? new StringBuilder() : null;
-            var actions = shape == null ? null : new HashSet<GameAction>();
-            int branches = 0, instructions = 0;
+            if (symbols.TraceEmbeddedPayload) ReadPayloadMethod(code, symbols, owner, name, method);
+            if (descriptor == "([I)Ljava/lang/String;") method.LabelDecoderKey = ReadXorLabelDecoder(code, symbols, descriptor);
+            int previousOpcode = -1, previousConstant = -1, previousOffset = -1, offhandSwapCallOffset = -1;
+            bool fingerprint = symbols.FingerprintMethods && length >= 20 && length <= 8192;
+            Dictionary<int, GameAction> fingerprintActions = null;
+            GameAction firstAction = GameAction.None;
+            bool distinctActions = false;
             bool depthDisabled = false, entityValue = false;
             var joins = symbols.TraceHitEntity || symbols.TraceClassDefinition ? GetControlFlowBoundaries(code, reader) : null;
             if (symbols.TraceClassDefinition) method.DecryptedClass = DefinesDecryptedClass(code, symbols, owner, joins);
@@ -2051,20 +2561,20 @@ namespace RainsAltChecker {
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
-                bool nextEntityValue = false;
-                if (shape != null) {
-                    instructions++;
-                    int normalized = op == 19 ? 18 : op;
-                    // Keep operation and branch structure. Ignore constant-pool and local variable indices.
-                    if (op >= 26 && op <= 45) normalized = 21 + (op - 26) / 4;
-                    if (op >= 59 && op <= 78) normalized = 54 + (op - 59) / 4;
-                    shape.Append(normalized).Append(',');
-                    if ((op >= 153 && op <= 167) || op == 198 || op == 199) {
-                        int displacement = (short)((code[i + 1] << 8) | code[i + 2]);
-                        branches++;
-                        shape.Append(displacement < 0 ? 'B' : 'F').Append(',');
-                    } else if (op == 170 || op == 171) { branches++; }
+                if (op == 18 || op == 19) {
+                    int index = op == 18 ? code[i + 1] : (code[i + 1] << 8) | code[i + 2];
+                    if (symbols.Tag[index] == 8 && (method.ModuleLabels == null || method.ModuleLabels.Count < 12)) {
+                        string label = symbols.Text[symbols.A[index]];
+                        if (NormalizeModuleLabel(label) != null) {
+                            if (method.ModuleLabels == null) method.ModuleLabels = new List<string>();
+                            if (!method.ModuleLabels.Contains(label)) method.ModuleLabels.Add(label);
+                        }
+                    }
+                } else if (op == 188 && code[i + 1] == 10 && previousOffset >= 0) {
+                    int offset = previousOffset, size;
+                    if (TryIntLiteral(code, ref offset, out size) && offset == i) ReadEncodedLabel(code, next, size, symbols, method);
                 }
+                bool nextEntityValue = false;
                 if (entityLocals != null) {
                     if (joins.Contains(i)) { entityValue = false; entityLocals.Clear(); }
                     int loadSlot = op == 25 ? code[i + 1] : (op >= 42 && op <= 45 ? op - 42 : -1);
@@ -2085,6 +2595,19 @@ namespace RainsAltChecker {
                     string type = symbols.Text[symbols.B[signature]];
                     if (targetOwner == null || target == null || type == null) throw new InvalidDataException("Invalid bytecode reference.");
                     GameAction action = IdentifyAction(targetOwner, target, op, previousOpcode, previousConstant);
+                    if (op == 178 && previousOpcode == 16 && code[previousOffset + 1] == 40 &&
+                        ((targetOwner == "net/minecraft/class_1713" && target == "field_7791") ||
+                         ((targetOwner == "net/minecraft/screen/slot/SlotActionType" || targetOwner == "net/minecraft/world/inventory/ClickType") && target == "SWAP")) &&
+                        next < code.Length && (code[next] == 25 || (code[next] >= 42 && code[next] <= 45)))
+                        offhandSwapCallOffset = OpcodeEnd(code, next);
+                    if (i == offhandSwapCallOffset && action == GameAction.Inventory &&
+                        (type.StartsWith("(IIILnet/minecraft/class_1713;Lnet/minecraft/class_1657;", StringComparison.Ordinal) ||
+                         type.StartsWith("(IIILnet/minecraft/screen/slot/SlotActionType;Lnet/minecraft/entity/player/PlayerEntity;", StringComparison.Ordinal) ||
+                         type.StartsWith("(IIILnet/minecraft/world/inventory/ClickType;Lnet/minecraft/world/entity/player/Player;", StringComparison.Ordinal))) {
+                        method.Actions |= GameAction.OffhandButton;
+                        if (Has(method.Actions, GameAction.Totem | GameAction.StackItem))
+                            method.Actions |= GameAction.TotemOffhandButton;
+                    }
                     if (action == GameAction.Inventory &&
                         Has(method.Actions, GameAction.Totem | GameAction.Offhand | GameAction.StackItem))
                         method.Actions |= GameAction.OffhandSwap;
@@ -2100,9 +2623,13 @@ namespace RainsAltChecker {
                     if (action == GameAction.WorldOutline && depthDisabled) action |= GameAction.DepthOutline;
                     if (Has(action, GameAction.PacketWrite) && name == "<init>") action = GameAction.None;
                     method.Actions |= action;
-                    if (shape != null && action != GameAction.None) {
-                        actions.Add(action);
-                        shape.Append('A').Append((long)action).Append(',');
+                    if (fingerprint && action != GameAction.None) {
+                        if (fingerprintActions == null) {
+                            fingerprintActions = new Dictionary<int, GameAction>();
+                            firstAction = action;
+                        }
+                        distinctActions |= firstAction != action;
+                        fingerprintActions.Add(i, action);
                     }
                     if ((op == 178 || op == 180) && type.Length > 2 && type[0] == 'L' && type[type.Length - 1] == ';' &&
                         IsQueue(type.Substring(1, type.Length - 2))) {
@@ -2124,23 +2651,50 @@ namespace RainsAltChecker {
                     }
                 } else if (op == 192 || op == 193) {
                     string type = symbols.Name((code[i + 1] << 8) | code[i + 2]);
+                    if (type == "net/minecraft/class_1511" || type == "net/minecraft/entity/decoration/EndCrystalEntity" ||
+                        type == "net/minecraft/world/entity/boss/enderdragon/EndCrystal") method.Actions |= GameAction.CrystalEntity;
                     if (IsGameplayPacket(type)) method.Actions |= GameAction.PacketTypeCheck;
                     if (IsVelocityPacket(type)) method.Actions |= GameAction.VelocityPacket | GameAction.PacketTypeCheck;
                     if (IsContainer(type)) method.Actions |= GameAction.Container;
                 }
                 entityValue = nextEntityValue;
+                previousOffset = i;
                 previousOpcode = op;
                 previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
                 i = next;
             }
-            if (shape != null && instructions >= 12 && branches > 0 && actions.Count >= 2 &&
+            if (distinctActions &&
                 (method.Actions & (GameAction.Attack | GameAction.Inventory | GameAction.PacketWrite | GameAction.Send |
                                    GameAction.Cancel | GameAction.BlockUse | GameAction.Slot | GameAction.DepthOutline)) != 0) {
-                using (var sha = SHA256.Create()) {
-                    method.Fingerprint = BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(shape.ToString()))).Replace("-", "");
-                }
+                method.Fingerprint = FingerprintMethod(code, fingerprintActions);
             }
             return method;
+        }
+
+        private static string FingerprintMethod(byte[] code, Dictionary<int, GameAction> actions) {
+            var shape = new StringBuilder();
+            bool hasBranch = false;
+            int instructions = 0;
+            for (int i = 0; i < code.Length; i = OpcodeEnd(code, i)) {
+                instructions++;
+                int op = code[i];
+                int normalized = op == 19 ? 18 : op;
+                // Keep operation and branch structure. Ignore constant-pool and local variable indices.
+                if (op >= 26 && op <= 45) normalized = 21 + (op - 26) / 4;
+                if (op >= 59 && op <= 78) normalized = 54 + (op - 59) / 4;
+                shape.Append(normalized).Append(',');
+                if ((op >= 153 && op <= 167) || op == 198 || op == 199) {
+                    int displacement = (short)((code[i + 1] << 8) | code[i + 2]);
+                    hasBranch = true;
+                    shape.Append(displacement < 0 ? 'B' : 'F').Append(',');
+                } else if (op == 170 || op == 171) { hasBranch = true; }
+                GameAction action;
+                if (actions.TryGetValue(i, out action)) shape.Append('A').Append((long)action).Append(',');
+            }
+            if (instructions < 12 || !hasBranch) return null;
+            using (var sha = SHA256.Create()) {
+                return BitConverter.ToString(sha.ComputeHash(Encoding.ASCII.GetBytes(shape.ToString()))).Replace("-", "");
+            }
         }
 
         private static void ReadAnnotationValue(BinaryReader reader, ClassSymbols symbols, int depth, List<string> values) {
@@ -2305,6 +2859,8 @@ namespace RainsAltChecker {
                 case "ANCHORCOMBAT": return GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use;
                 case "TICKTOTEM": return GameAction.Totem | GameAction.Inventory;
                 case "OFFHANDSWAP": return GameAction.OffhandSwap;
+                case "TOTEMOFFHANDBUTTON": return GameAction.TotemOffhandButton;
+                case "TOTEMOFFHANDLINK": return GameAction.OffhandButton | GameAction.Offhand | GameAction.Totem | GameAction.StackItem;
                 case "TICKSWAP": return GameAction.Slot | GameAction.Attack | GameAction.Use | GameAction.Input | GameAction.Target;
                 case "TICKINPUT": return GameAction.CombatKey | GameAction.Input | GameAction.Target;
                 case "AIMATTACK": return GameAction.Aim | GameAction.Target | GameAction.Attack;
@@ -2394,9 +2950,17 @@ namespace RainsAltChecker {
                 if (tick && Has(flags, GameAction.TracedEntityAttack)) signals.Add("ENTITYVALUEATTACK");
                 else if (tick && Has(flags, GameAction.TargetedAttack)) signals.Add("TARGETEDATTACK");
                 else if (tick && Has(flags, GameAction.Attack | GameAction.Target)) signals.Add("TICKATTACK");
-                if (tick && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
+                bool crystalPlace = Has(method.Actions, GameAction.Crystal | GameAction.StackItem | GameAction.Target | GameAction.BlockUse);
+                bool crystalBreak = Has(method.Actions, GameAction.CrystalEntity | GameAction.TracedEntityAttack);
+                if (tick && crystalPlace) signals.Add("CRYSTALPLACE");
+                if (tick && crystalBreak) signals.Add("CRYSTALBREAK");
+                if (tick && !crystalPlace && !crystalBreak && Has(flags, GameAction.Crystal | GameAction.Target | GameAction.Use | GameAction.Attack)) signals.Add("CRYSTALCOMBAT");
+                if (tick && Has(method.Actions, GameAction.Elytra | GameAction.ChestSlot | GameAction.StackItem | GameAction.Inventory)) signals.Add("ELYTRAINVENTORY");
                 if (tick && Has(flags, GameAction.Anchor | GameAction.Glowstone | GameAction.Target | GameAction.Slot | GameAction.Use)) signals.Add("ANCHORCOMBAT");
-                if (tick && Has(flags, GameAction.OffhandSwap)) signals.Add("OFFHANDSWAP");
+                if (tick && Has(flags, GameAction.TotemOffhandButton)) signals.Add("TOTEMOFFHANDBUTTON");
+                else if (tick && Has(flags, GameAction.OffhandButton | GameAction.Offhand | GameAction.Totem | GameAction.StackItem))
+                    signals.Add("TOTEMOFFHANDLINK");
+                else if (tick && Has(flags, GameAction.OffhandSwap)) signals.Add("OFFHANDSWAP");
                 else if (tick && Has(flags, GameAction.Totem | GameAction.Inventory)) signals.Add("TICKTOTEM");
                 if (tick && Has(flags, GameAction.Slot) && ((flags & (GameAction.Attack | GameAction.Use)) != 0) && ((flags & (GameAction.Target | GameAction.Input)) != 0)) signals.Add("TICKSWAP");
                 if (tick && Has(flags, GameAction.CombatKey | GameAction.Input | GameAction.Target)) signals.Add("TICKINPUT");
@@ -2483,9 +3047,7 @@ namespace RainsAltChecker {
             public int MethodCount { get { return Methods.Count; } }
             public long DecodedBytes { get { return ClassBytes; } }
 
-            public string[] FindLoaderBehavior(string[] entrypoints) {
-                var hits = new List<string>();
-                if (!System.Linq.Enumerable.Any(Methods.Values, method => method.DecryptedClass)) return hits.ToArray();
+            private static HashSet<string> EntrypointMethods(string[] entrypoints) {
                 var callbacks = new HashSet<string>(StringComparer.Ordinal);
                 foreach (string entry in entrypoints) {
                     if (String.IsNullOrEmpty(entry)) continue;
@@ -2496,6 +3058,151 @@ namespace RainsAltChecker {
                             callbacks.Add(parts[0] + "." + name);
                     }
                 }
+                return callbacks;
+            }
+
+            public string[] FindEntrypointModuleLabels(string[] entrypoints) {
+                var groups = new Dictionary<string, string>[ModuleLabelsByFamily.Length];
+                for (int i = 0; i < groups.Length; i++) groups[i] = new Dictionary<string, string>(StringComparer.Ordinal);
+                var entries = EntrypointMethods(entrypoints);
+                var pending = new Queue<KeyValuePair<MethodActions, int>>();
+                foreach (var method in Methods.Values) {
+                    if (method.ForgeEntry || entries.Contains(method.Name)) pending.Enqueue(new KeyValuePair<MethodActions, int>(method, 0));
+                }
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                while (pending.Count > 0 && seen.Count < 512) {
+                    var entry = pending.Dequeue();
+                    var method = entry.Key;
+                    if (!seen.Add(method.Key)) continue;
+                    if (method.ModuleLabels != null) {
+                        foreach (string label in method.ModuleLabels) AddLabelEvidence(groups, label, method, "string constant");
+                    }
+                    if (method.EncodedLabels != null) {
+                        foreach (var candidate in method.EncodedLabels) {
+                            MethodActions decoder;
+                            if (!Methods.TryGetValue(candidate.Key, out decoder) || !decoder.LabelDecoderKey.HasValue) continue;
+                            byte[] decoded = new byte[candidate.Value.Length];
+                            for (int i = 0; i < decoded.Length; i++) decoded[i] = (byte)(candidate.Value[i] ^ decoder.LabelDecoderKey.Value);
+                            AddLabelEvidence(groups, Encoding.UTF8.GetString(decoded), method, "constant XOR");
+                        }
+                    }
+                    if (entry.Value >= 4 || method.Calls == null) continue;
+                    foreach (string call in method.Calls) {
+                        MethodActions next;
+                        if (Methods.TryGetValue(call, out next)) pending.Enqueue(new KeyValuePair<MethodActions, int>(next, entry.Value + 1));
+                    }
+                }
+                var results = new List<string>();
+                foreach (var group in groups) {
+                    if (group.Count >= 2) results.Add(String.Join("; ", group.Values));
+                }
+                return results.ToArray();
+            }
+
+            private static void AddLabelEvidence(Dictionary<string, string>[] groups, string label, MethodActions method, string kind) {
+                string key = NormalizeModuleLabel(label);
+                if (key == null) return;
+                for (int i = 0; i < groups.Length; i++) {
+                    if (Array.IndexOf(ModuleLabelsByFamily[i], key) >= 0 && !groups[i].ContainsKey(key))
+                        groups[i].Add(key, label + " [" + method.Name + ", " + kind + "]");
+                }
+            }
+
+            public sealed class EmbeddedPayload {
+                public string Resource;
+                public string Route;
+                public string Digest;
+                public int ClassCount;
+                public string Failure;
+                public string[] Hits;
+            }
+
+            public EmbeddedPayload[] InspectEmbeddedPayloads(ZipArchive archive, string[] entrypoints) {
+                if (!Methods.Values.Any(method => method.PayloadReader != null)) return new EmbeddedPayload[0];
+                var entries = EntrypointMethods(entrypoints);
+                var pending = new Queue<Tuple<MethodActions, string, int>>();
+                foreach (var method in Methods.Values)
+                    if (method.ForgeEntry || entries.Contains(method.Name))
+                        pending.Enqueue(Tuple.Create(method, method.Name, 0));
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                var resources = new HashSet<string>(StringComparer.Ordinal);
+                var results = new List<EmbeddedPayload>();
+                while (pending.Count > 0 && seen.Count < 512 && results.Count < 2) {
+                    var next = pending.Dequeue();
+                    var method = next.Item1;
+                    if (!seen.Add(method.Key)) continue;
+                    MethodActions reader, initializer;
+                    byte[] key;
+                    if (method.PayloadReader != null && Methods.TryGetValue(method.PayloadReader, out reader) &&
+                        reader.PayloadResource != null && Methods.TryGetValue(method.Owner + ".<clinit>()V", out initializer) &&
+                        initializer.LiteralByteFields != null && initializer.LiteralByteFields.TryGetValue(method.PayloadKeyField, out key) &&
+                        resources.Add(reader.PayloadResource))
+                        results.Add(InspectPayloadResource(archive, reader.PayloadResource, key, next.Item2));
+                    if (next.Item3 >= 4 || method.Calls == null) continue;
+                    foreach (string call in method.Calls) {
+                        MethodActions child;
+                        if (Methods.TryGetValue(call, out child))
+                            pending.Enqueue(Tuple.Create(child, next.Item2 + " -> " + child.Name, next.Item3 + 1));
+                    }
+                }
+                return results.ToArray();
+            }
+
+            private static EmbeddedPayload InspectPayloadResource(ZipArchive archive, string resource, byte[] key, string route) {
+                var result = new EmbeddedPayload { Resource = resource, Route = route, Hits = new string[0] };
+                try {
+                    var entries = archive.Entries.Where(candidate => candidate.FullName == resource).Take(2).ToArray();
+                    if (entries.Length != 1) throw new InvalidDataException("Resource missing or ambiguous.");
+                    var entry = entries[0];
+                    if (entry.Length < 4 || entry.Length > 8 * 1024 * 1024) throw new InvalidDataException("Resource size limit.");
+                    byte[] bytes;
+                    using (var input = new BinaryReader(entry.Open())) bytes = input.ReadBytes((int)entry.Length + 1);
+                    if (bytes.Length != entry.Length) throw new InvalidDataException("Resource length mismatch.");
+                    for (int i = 0; i < bytes.Length; i++) bytes[i] ^= key[i % key.Length];
+                    using (var data = new BinaryReader(new MemoryStream(bytes, false)))
+                    using (var pack = new MemoryStream())
+                    using (var sha = SHA256.Create()) {
+                        int count = Int32BE(data);
+                        if (count < 1 || count > 256) throw new InvalidDataException("Class count limit.");
+                        var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
+                        var paths = new HashSet<string>(StringComparer.Ordinal);
+                        using (var embedded = new ZipArchive(pack, ZipArchiveMode.Create, true)) {
+                            for (int i = 0; i < count; i++) {
+                                if (data.ReadByte() > 1) throw new InvalidDataException("Invalid class stage.");
+                                int nameLength = Int32BE(data);
+                                if (nameLength < 1 || nameLength > 255) throw new InvalidDataException("Invalid class name length.");
+                                string name = Encoding.UTF8.GetString(data.ReadBytes(nameLength));
+                                if (!Regex.IsMatch(name, @"^[A-Za-z0-9_$]+(?:[./][A-Za-z0-9_$]+)*$"))
+                                    throw new InvalidDataException("Invalid embedded class name.");
+                                string path = name.Replace('.', '/') + ".class";
+                                if (!paths.Add(path)) throw new InvalidDataException("Duplicate embedded class.");
+                                int size = Int32BE(data);
+                                if (size < 8 || size > 512 * 1024) throw new InvalidDataException("Embedded class size limit.");
+                                var cls = data.ReadBytes(size);
+                                if (cls.Length != size || Int32BE(cls, 0) != unchecked((int)0xCAFEBABE))
+                                    throw new InvalidDataException("Invalid embedded class.");
+                                hashes.Add(name, BitConverter.ToString(sha.ComputeHash(cls)).Replace("-", ""));
+                                using (var target = embedded.CreateEntry(path, CompressionLevel.NoCompression).Open())
+                                    target.Write(cls, 0, cls.Length);
+                            }
+                            if (data.BaseStream.Position != data.BaseStream.Length) throw new InvalidDataException("Trailing resource bytes.");
+                        }
+                        string rows = String.Concat(hashes.Select(pair => pair.Key + "\t" + pair.Value + "\n"));
+                        result.Digest = BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(rows))).Replace("-", "");
+                        result.ClassCount = count;
+                        pack.Position = 0;
+                        using (var embedded = new ZipArchive(pack, ZipArchiveMode.Read, true))
+                            result.Hits = AnalyzeCombatCode(embedded).Hits;
+                    }
+                } catch (IOException) { result.Failure = "Resource could not be read completely."; }
+                catch (InvalidDataException ex) { result.Failure = ex.Message; }
+                return result;
+            }
+
+            public string[] FindLoaderBehavior(string[] entrypoints) {
+                var hits = new List<string>();
+                if (!System.Linq.Enumerable.Any(Methods.Values, method => method.DecryptedClass)) return hits.ToArray();
+                var callbacks = EntrypointMethods(entrypoints);
                 var visited = new Dictionary<string, int>(StringComparer.Ordinal);
                 int visits = 0;
                 foreach (var method in Methods.Values) {
@@ -2709,6 +3416,8 @@ namespace RainsAltChecker {
                             symbols.TraceHitEntity = Array.Exists(text, value => value != null &&
                                 (value == "net/minecraft/class_3966" || value.EndsWith("/EntityHitResult", StringComparison.Ordinal)));
                             symbols.TraceClassDefinition = Array.IndexOf(text, "javax/crypto/Cipher") >= 0 && Array.IndexOf(text, "defineClass") >= 0;
+                            symbols.TraceEmbeddedPayload = Array.IndexOf(text, "java/lang/invoke/MethodHandles$Lookup") >= 0 &&
+                                Array.IndexOf(text, "defineClass") >= 0 && Array.IndexOf(text, "getResourceAsStream") >= 0;
                             ReadClassMethods(reader, symbols, path, methods, tickTargets, parsedOwners);
                         }
                         else methodLimit = true;
@@ -2787,9 +3496,11 @@ namespace RainsAltChecker {
         public sealed class LaunchLogReader {
             private static readonly Regex ResourceSeparator = new Regex(@",\s*");
 
-            public static IEnumerable<string> MatchResourceIds(string list, HashSet<string> wanted) {
+            private static readonly Regex ModId = new Regex(@"^[a-z0-9_-]{1,100}$", RegexOptions.Compiled);
+
+            public static IEnumerable<string> ReadResourceIds(string list) {
                 foreach (string id in ResourceSeparator.Split(list)) {
-                    if (wanted.Contains(id)) yield return id;
+                    if (ModId.IsMatch(id)) yield return id;
                 }
             }
 
@@ -2834,12 +3545,6 @@ namespace RainsAltChecker {
                 return null;
             }
 
-            public void FinishAccountSnapshot() {
-                try {
-                    while (AccountLines != null && ReadLine() != null) { }
-                } catch (IOException) { AccountLines = null; }
-                catch (InvalidDataException) { AccountLines = null; }
-            }
         }
 
         public static int FindModuleFamilies(ZipArchive archive) {
@@ -3053,6 +3758,11 @@ namespace RainsAltChecker {
     $codeLabels = @{
         REBUILT = 'Rebuilt client behavior match (two methods, review evidence)'
         CRYSTALCOMBAT = 'Bytecode behavior: crystal targeting with automatic use and attack from a client tick'
+        CRYSTALPLACE = 'Bytecode behavior: end crystal item check and targeted block interaction from a client tick'
+        CRYSTALBREAK = 'Bytecode behavior: end crystal entity check and attack on a traced target from a client tick'
+        ELYTRAINVENTORY = 'Bytecode behavior: elytra and chest-slot checks with an inventory action from a client tick'
+        TOTEMOFFHANDBUTTON = 'Bytecode behavior: totem item check and explicit offhand swap from a client tick'
+        TOTEMOFFHANDLINK = 'Bytecode behavior: totem checks in code connected to an explicit offhand swap from a client tick'
         ANCHORCOMBAT = 'Bytecode behavior: targeted anchor and glowstone interaction with slot changes from a client tick'
         TICKATTACK = 'Target access and attack references connected to a client tick'
         TARGETEDATTACK = 'Bytecode behavior: target access before an attack in a method reachable from a client tick'
@@ -3097,7 +3807,9 @@ namespace RainsAltChecker {
     $latestLogListings = @{}
     $latestLogLimits = @{}
     $modOriginRecords = @{}
+    $modOriginsByPath = @{}
     $latestModOrigins = @{}
+    $latestOriginPathsById = @{}
     $modMetadataPaths = @('fabric.mod.json','quilt.mod.json','mcmod.info','META-INF/mods.toml','META-INF/neoforge.mods.toml','META-INF/jarjar/metadata.json')
     $configuredFolderChecks = [Collections.Generic.List[string]]::new()
     $followedModLinks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -3123,15 +3835,22 @@ namespace RainsAltChecker {
         'd6c325f080da68131508896558d5ea909b4ac4550bb963eabf411200c7f83e43' = @{ Name='Spectator Xray 1.2.1'; Bytes=43044; Source='Modrinth version uLQMkfCi' }
     }
     $packReferenceSizes = @($packReferences.Values.Bytes)
+    $embeddedReferences = @{
+        '74CF97C465C6D49AE4F99FC730C474106C1CDA3ECF3B58373B7A36E7B20C2352' = 'Disguised Clumps sample'
+    }
     $catalogRows = [string[]]@(
         @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
         foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferences[$digest].Classes,$digest,$compiledReferences[$digest].Name) -join '|' }
+        foreach ($digest in $embeddedReferences.Keys) { "Embedded classes|$digest|$($embeddedReferences[$digest])" }
         foreach ($reference in [RainsAltChecker.ArchiveIndicators]::BehaviorReferenceRows()) { "Rebuilt behavior v1|$reference" }
         foreach ($reference in $selectedClassReferences) {
             foreach ($digest in $reference.Matches.Keys) { @('Selected classes',$digest,$reference.Matches[$digest],($reference.Paths -join ',')) -join '|' }
         }
         foreach ($rule in $catalog) { @('Mod',$rule.Id,$rule.Name,$rule.Entry,$rule.Package,$rule.Class) -join '|' }
-        foreach ($digest in $signatures.Keys) { @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|' }
+        foreach ($digest in $signatures.Keys) {
+            @('Hash',$digest.ToUpperInvariant(),$signatures[$digest].Kind,$signatures[$digest].Name,$signatures[$digest].Bytes,$signatures[$digest].Source) -join '|'
+            if ($signatures[$digest].AmcacheSha1) { "Inventory SHA-1|$($digest.ToUpperInvariant())|$($signatures[$digest].AmcacheSha1)" }
+        }
         foreach ($digest in $packReferences.Keys) { @('Resource pack',$digest,$packReferences[$digest].Name,$packReferences[$digest].Bytes,$packReferences[$digest].Source) -join '|' }
         foreach ($digest in $publisherReleases.Keys) { @('Publisher',$digest,$publisherReleases[$digest].Bytes,$publisherReleases[$digest].Name,$publisherReleases[$digest].Version) -join '|' }
         foreach ($rule in $standaloneRuleset) { @('Standalone',$rule.Name,$rule.Publisher,$rule.Product,$rule.Marker) -join '|' }
@@ -3318,6 +4037,7 @@ namespace RainsAltChecker {
     }
 
     $javaAssetEvidence = [Collections.Generic.List[string]]::new()
+    $latestPackReloads = [Collections.Generic.List[object]]::new()
     $javaAssetFindingCount = 0
     $terrainBlocks = @('stone','deepslate','dirt','grass_block','cobblestone','netherrack','gravel','sand','granite','diorite','andesite','tuff','blackstone','basalt')
     $oreBlocks = @('diamond_ore','deepslate_diamond_ore','iron_ore','deepslate_iron_ore','ancient_debris')
@@ -3504,23 +4224,35 @@ namespace RainsAltChecker {
                 $log = Read-GameAssetText $root 'logs/latest.log' $null 4194304
                 if (-not $log) { continue }
                 $latestPacks = @()
+                $packReloadAt = $null
+                $packDateSource = $null
                 $scriptLoads = @{}
                 $lineNumber = 0
                 foreach ($line in ($log -split '\r?\n')) {
                     $lineNumber++
                     $clock = [regex]::Match($line,'^\[(\d{2}:\d{2}:\d{2})\]')
                     $logClock = if ($clock.Success) { " | log time $($clock.Groups[1].Value)" } else { '' }
-                    if ($line -match '\bReloading ResourceManager:\s*(?<packs>.+)$') {
+                    if ($line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<packs>.+)$') {
                         $latestPacks = @($Matches.packs -split ',\s*')
                         $packLine = $lineNumber
-                        $packClock = $logClock
+                        $date = [datetime]::MinValue
+                        $packDateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact([string]$Matches.date,$dateFormats,$dateCulture,'None',[ref]$date)) {
+                            $date = [IO.File]::GetLastWriteTime((Join-Path $root 'logs/latest.log')).Date
+                            $packDateSource = 'estimated from file date'
+                        }
+                        $packReloadAt = $date.Add([timespan]::ParseExact($Matches.time,'hh\:mm\:ss',$dateCulture))
                     }
                     if ($line -match '\b(?:Loaded script|Successfully loaded script)\s*:?\s*["'']?(?<name>[^"''\r\n|\\/]+\.(?:js|mjs))["'']?\s*$') {
                         $scriptLoads[$Matches.name.Trim()] = [pscustomobject]@{ Line=$lineNumber; Clock=$logClock }
                     }
                 }
                 foreach ($path in $packHits.Keys) {
-                    if ($packHits[$path] -cin $latestPacks) { $javaAssetEvidence.Add("Pack listed in latest resource reload | $path | latest.log line $packLine$packClock") }
+                    if ($packHits[$path] -cin $latestPacks) {
+                        $source = "$(Join-Path $root 'logs/latest.log'):$packLine"
+                        $javaAssetEvidence.Add("Pack listed in latest resource reload | $path | $(Format-LocalTimestamp $packReloadAt) ($packDateSource) | $source")
+                        $latestPackReloads.Add([pscustomobject]@{Path=$path; Root=$root; At=$packReloadAt; Source=$source})
+                    }
                 }
                 foreach ($path in $scriptHits.Keys) {
                     $name = $scriptHits[$path]
@@ -3589,8 +4321,10 @@ namespace RainsAltChecker {
             'Official hash mismatch'
         } finally { $Stream.Position = 0 }
     }
-    function Test-FabricReference($Archive) {
+    function Test-FabricReference($Archive, $Content) {
         if ($Offline) { return $false }
+        if ($Content.ContainsKey('FabricVerified')) { return $Content.FabricVerified }
+        $Content.FabricVerified = $false
         $metadata = $Archive.GetEntry('fabric.mod.json')
         if (-not $metadata -or $metadata.Length -gt 64KB) { return $false }
         $reader = [IO.StreamReader]::new($metadata.Open())
@@ -3617,7 +4351,10 @@ namespace RainsAltChecker {
             finally { if ([IO.File]::Exists($download)) { [IO.File]::Delete($download) } }
         }
         if (-not $fabricReferences[$key]) { return $false }
-        try { return [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key] }
+        try {
+            $Content.FabricVerified = [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key]
+            return $Content.FabricVerified
+        }
         catch { return $false }
     }
     function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot, [switch]$ProbeLooseJars) {
@@ -3722,6 +4459,23 @@ namespace RainsAltChecker {
             elseif ($counts[$entry.FullName] -eq 9) { $issues.Add("Duplicate metadata inspection limit reached: $Path") }
         }
     }
+    $archiveContentCache = @{}
+    $archiveContentReuse = @{ Hits = 0 }
+    function Get-ArchiveContent($Archive, [string]$Hash, [bool]$ExactMatch) {
+        if ($Hash -and $archiveContentCache.ContainsKey($Hash)) {
+            $archiveContentReuse.Hits++
+            return $archiveContentCache[$Hash]
+        }
+        $digest = if (-not $ExactMatch) { [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($Archive,$compiledClassCounts,$maxFingerprintClasses) }
+        $content = @{
+            Duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($Archive, $modMetadataPaths)
+            Digest = $digest
+            ClassSet = @(if (-not $ExactMatch -and (-not $digest -or -not $compiledReferences.ContainsKey($digest))) { Get-MatchingClassSet $Archive })
+            ClassMatches = $classPathIndex.Find($Archive)
+        }
+        if ($Hash -and $archiveContentCache.Count -lt 1024) { $archiveContentCache[$Hash] = $content }
+        return $content
+    }
     function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget, $DeclaredArchives,
         [int]$ReservedCount = 0, [long]$ReservedBytes = 0, [bool]$DeclaredChain = $true) {
         $pendingDeclared = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
@@ -3744,7 +4498,8 @@ namespace RainsAltChecker {
                 $pendingBytes -= $pendingDeclared[$entry.FullName]
                 [void]$pendingDeclared.Remove($entry.FullName)
             }
-            if ($Depth -gt 2 -or ($Budget.Count + $ReservedCount) -ge 16 -or $entry.Length -gt 16MB -or
+            $entryLimit = if ($isDeclared -and $DeclaredChain) { 24 } else { 16 }
+            if ($Depth -gt 2 -or ($Budget.Count + $ReservedCount) -ge $entryLimit -or $entry.Length -gt 16MB -or
                 ($Budget.Bytes + $entry.Length + $ReservedBytes) -gt 64MB) {
                 $issues.Add("Bundled archive skipped by inspection limits: $OuterPath > $location")
                 if ($isDeclared) {
@@ -3767,10 +4522,13 @@ namespace RainsAltChecker {
                     }
                 } finally { $inputStream.Dispose() }
                 $memory.Position = 0
+                $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
+                $memory.Position = 0
                 $nested = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
                 if ($nested.Entries.Count -gt 8000) { throw 'Nested entry limit.' }
                 $Budget.Inspected++
-                $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($nested, $modMetadataPaths)
+                $content = Get-ArchiveContent $nested $nestedHash ($signatures.ContainsKey($nestedHash))
+                $duplicate = $content.Duplicate
                 if ($duplicate) {
                     $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
                     $review.Add("Duplicate archive entries | Bundled $location > $safeName | $OuterPath")
@@ -3820,16 +4578,14 @@ namespace RainsAltChecker {
                     } catch { $issues.Add("Bundled mod metadata unreadable: $OuterPath > $location") }
                     finally { $reader.Dispose() }
                 }
-                $memory.Position = 0
-                $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
                 if ($signatures.ContainsKey($nestedHash)) {
                     $review.Add("Bundled exact hash match | $($signatures[$nestedHash].Name) in $location ($nestedHash) | $OuterPath")
                 } else {
-                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($nested,$compiledClassCounts,$maxFingerprintClasses)
+                    $digest = $content.Digest
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
                         $review.Add("Bundled class fingerprint match | $($compiledReferences[$digest].Name) in $location ($digest) | $OuterPath")
                     } else {
-                        foreach ($match in (Get-MatchingClassSet $nested)) {
+                        foreach ($match in $content.ClassSet) {
                             $review.Add("Bundled selected class match | $($match.Name) in $location | Classes SHA-256 $($match.Digest) | $($match.Paths -join ', ') | $OuterPath")
                         }
                     }
@@ -3843,7 +4599,7 @@ namespace RainsAltChecker {
                 $nestedHits = $nestedAnalysis.Hits
                 $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)')
                 $inspectGraphMember = $Budget.Graph -and $DeclaredChain -and $isDeclared
-                $verifiedFabric = ($hasNestedCodeHits -or $inspectGraphMember) -and (Test-FabricReference $nested)
+                $verifiedFabric = ($hasNestedCodeHits -or $inspectGraphMember) -and (Test-FabricReference $nested $content)
                 if ($hasNestedCodeHits -and $verifiedFabric) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $OuterPath > $location")
                 } else {
@@ -3856,7 +4612,7 @@ namespace RainsAltChecker {
                         if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
                     }
-                    $classMatches = $classPathIndex.Find($nested)
+                    $classMatches = $content.ClassMatches
                     for ($i = 0; $i -lt $classMatches.Length; $i++) {
                         if (-not $classMatches[$i]) { continue }
                         $rule = $catalog[$i]
@@ -4119,6 +4875,327 @@ namespace RainsAltChecker {
         }
     }
 
+    $logArchivePaths = @{}
+    $missingLogArchives = @{}
+    $logArchiveLimit = @{ Reached = $false }
+    function Add-LogArchive([string]$Path, [string]$Root, [string]$Source, $At, [string]$Kind) {
+        if ($files.ContainsKey($Path) -and $files[$Path].Inspect) {
+            if ($Root -and -not $files[$Path].ModRoot) { $files[$Path].ModRoot = $Root }
+            return $Path
+        }
+        if ($missingLogArchives.ContainsKey($Path)) {
+            $previous = $missingLogArchives[$Path]
+            if ($At -and (-not $previous.At -or $At -gt $previous.At)) {
+                $missingLogArchives[$Path] = [pscustomobject]@{ Path=$Path; Source=$Source; At=$At; Kind=$Kind }
+            }
+            return
+        }
+        if ($logArchivePaths.ContainsKey($Path)) { return $logArchivePaths[$Path] }
+        if ($logArchivePaths.Count + $missingLogArchives.Count -ge 512) {
+            $logArchiveLimit.Reached = $true
+            return
+        }
+        $archivePath = $Path
+        if ($windowsHost) {
+            $archivePath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($Path)
+            if ($archivePath) { $archivePath = Get-LocalJavaPath $archivePath }
+        }
+        $file = if ($archivePath) { Get-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue }
+        if (-not $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $missingLogArchives[$Path] = [pscustomobject]@{ Path=$Path; Source=$Source; At=$At; Kind=$Kind }
+            return
+        }
+        if (-not $windowsHost) {
+            for ($parent = $file.Directory; $parent; $parent = $parent.Parent) {
+                if ($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    $missingLogArchives[$Path] = [pscustomobject]@{ Path=$Path; Source=$Source; At=$At; Kind=$Kind }
+                    return
+                }
+            }
+        }
+        if (-not $files.ContainsKey($archivePath)) {
+            $files[$archivePath] = [pscustomobject]@{ File=$file; Inspect=$true; ModRoot=$Root; UnexpectedExtension=$false }
+        } else {
+            $files[$archivePath].Inspect = $true
+            if ($Root -and -not $files[$archivePath].ModRoot) { $files[$archivePath].ModRoot = $Root }
+        }
+        $logArchivePaths[$Path] = $archivePath
+        $archivePath
+    }
+    Start-ScanPhase 'Read mod launch logs'
+    if (-not $InspectJar) { Show-ScanStatus 65 'Reading Minecraft launch logs' -Stage }
+    $jvmArchiveLoads = @{}
+    $jvmLiveLoads = @{}
+    $jvmLogStatus = $null
+    $jvmInputs = @(if (-not $InspectJar) {if ($JvmClassLog) { $JvmClassLog }; $declaredJvmLogs.Keys | Sort-Object })
+    $jvmInputs = @($jvmInputs | Select-Object -Unique)
+    $legacyClassLine = [regex]::new('^\[Loaded (?<class>[\w.$/]+) from (?<source>(?:jar:)?file:/[^\r\n]+)\]$')
+    if (-not $InspectJar) { $jvmInputs += @(foreach ($root in $roots) {
+        foreach ($relative in 'launcher_log.txt','logs/latest.log','logs/fml-client-latest.log','logs/debug.log') {
+            $candidateLog = Join-Path $root $relative
+            if ($candidateLog -in $jvmInputs) { continue }
+            try {
+                $item = Get-Item -LiteralPath $candidateLog -ErrorAction SilentlyContinue
+                if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $probe = [IO.StreamReader]::new([IO.File]::Open($candidateLog,'Open','Read','ReadWrite, Delete'))
+                try {
+                    for ($i = 0; $i -lt 256 -and $null -ne ($line = $probe.ReadLine()); $i++) {
+                        if ($line.Length -le 4096 -and $line -cmatch '^\[Loaded [\w.$/]+ from .+\]$') { $candidateLog; break }
+                    }
+                } finally { $probe.Dispose() }
+            } catch {}
+        }
+    }) }
+    if ($jvmInputs.Count) {
+        $classLine = [regex]::new('^(?<decorators>(?:\[[^\]\r\n]{1,80}\]){1,10})\s+(?<class>[\w.$/]+)\s+source:\s+(?<source>(?:jar:)?file:/.*)$')
+        $readFiles = 0; $unavailable = 0; $readLines = 0; $limited = $false
+        $jvmSourcePaths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        foreach ($inputPath in ($jvmInputs | Select-Object -First 8)) {
+            try {
+                $inputLog = Get-Item -LiteralPath $inputPath -ErrorAction Stop
+                if ($inputLog.PSIsContainer -or ($inputLog.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $inputLog.Length -gt 64MB) {
+                    throw 'JVM class log exceeds inspection limits.'
+                }
+                $bindings = $declaredJvmLogs[$inputLog.FullName]
+                $instance = if ($bindings.Count -eq 1) { $liveInstances[($bindings.Keys | Select-Object -First 1)].Root }
+                $inputStream = [IO.File]::Open($inputLog.FullName,'Open','Read','ReadWrite, Delete')
+                $reader = [IO.StreamReader]::new($inputStream)
+                try {
+                    $number = 0
+                    while ($number -lt 300000 -and $null -ne ($line = $reader.ReadLine())) {
+                        $number++
+                        if ($line.Length -gt 4096) { continue }
+                        $legacy = $line.StartsWith('[Loaded ', [StringComparison]::Ordinal)
+                        $entry = if ($legacy) { $legacyClassLine.Match($line) } else { $classLine.Match($line) }
+                        if (-not $entry.Success -or (-not $legacy -and -not $entry.Groups['decorators'].Value.Contains('[class,load]'))) { continue }
+                        $archiveSource = $entry.Groups['source'].Value
+                        if ($jvmSourcePaths.ContainsKey($archiveSource)) {
+                            $path = $jvmSourcePaths[$archiveSource]
+                        } else {
+                            $path = Get-ArchiveEvidencePath $archiveSource
+                            if ($jvmSourcePaths.Count -lt 4096) { $jvmSourcePaths[$archiveSource] = $path }
+                        }
+                        if (-not $path) { continue }
+                        $at = $null
+                        $processId = 0
+                        $numericTags = 0
+                        foreach ($tag in [regex]::Matches($entry.Groups['decorators'].Value,'\[([^\]]+)\]')) {
+                            $value = $tag.Groups[1].Value
+                            $stamp = [datetimeoffset]::MinValue
+                            if ($value -match '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$' -and [datetimeoffset]::TryParse($value,$dateCulture,'None',[ref]$stamp)) { $at=$stamp.LocalDateTime }
+                            elseif ($value -match '^\d{1,10}$') { $numericTags++; [void][int]::TryParse($value,[ref]$processId) }
+                        }
+                        $declared = $false
+                        if ($legacy) { $processId = 0 }
+                        elseif ($bindings) {
+                            if ($numericTags -eq 1 -and $bindings.ContainsKey($processId)) { $declared = $true }
+                            elseif (-not $numericTags -and $bindings.Count -eq 1) {
+                                $processId = [int]($bindings.Keys | Select-Object -First 1)
+                                $declared = $true
+                            } else { $processId = 0 }
+                        } elseif ($numericTags -ne 1) { $processId = 0 }
+                        $row = [pscustomobject]@{
+                            At=$at; Pid=$processId; Class=$entry.Groups['class'].Value
+                            Source="$($inputLog.FullName):$number"; DeclaredByPid=$declared; Legacy=$legacy
+                        }
+                        $path = Add-LogArchive $path $instance $row.Source $at 'JVM class load'
+                        if (-not $path) { continue }
+                        if (-not $jvmArchiveLoads.ContainsKey($path) -or ($at -and (-not $jvmArchiveLoads[$path].At -or $at -gt $jvmArchiveLoads[$path].At))) { $jvmArchiveLoads[$path] = $row }
+                        if ($at -and $processId -and $liveInstances.ContainsKey($processId)) {
+                            $game = $liveInstances[$processId]
+                            if ($game.Invalid -or -not $game.Start -or $at -lt $game.Start -or $at -gt $game.Observed.AddSeconds(1)) { continue }
+                            $key = "$processId|$path"
+                            if (-not $jvmLiveLoads[$key] -or $at -gt $jvmLiveLoads[$key].At) { $jvmLiveLoads[$key] = $row }
+                        }
+                    }
+                    $readFiles++
+                    $readLines += $number
+                    if ($number -eq 300000 -and $reader.Peek() -ge 0) { $limited = $true }
+                } finally { $reader.Dispose() }
+            } catch { $unavailable++ }
+        }
+        $jvmLogStatus = "Read $readLines lines across $readFiles logs."
+        if ($limited -or $jvmInputs.Count -gt 8) { $jvmLogStatus += ' Log inspection limit reached.' }
+        if ($unavailable) { $jvmLogStatus += " Unavailable or outside limits: $unavailable logs." }
+    }
+    $launchLogFolders = 0
+    $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
+    $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
+    foreach ($folder in $logDirectories) {
+        if ($InspectJar) { break }
+        $launchLogFolders++
+        Show-ScanStatus 65 "Matching launch logs | $launchLogFolders/$($logDirectories.Count) folders"
+        if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+        $root = Split-Path -Parent $folder
+        try {
+            $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object {
+                $_.Name -in 'latest.log','debug.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$'
+            } | Sort-Object -Property @{Expression={$_.Name -in 'latest.log','debug.log'};Descending=$true},@{Expression={$_.Name};Descending=$true})
+        } catch { $issues.Add("Launch log directory could not be read: $folder"); continue }
+        foreach ($log in $logs) {
+            $inputFile = $null
+            $stream = $null
+            $reader = $null
+            try {
+                $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+                $stream = $inputFile
+                if ($log.Extension -eq '.gz') { $stream = [IO.Compression.GZipStream]::new($inputFile, [IO.Compression.CompressionMode]::Decompress, $true) }
+                $reader = [IO.StreamReader]::new($stream)
+                $lineNumber = 0
+                $listing = $false
+                $lunar = $false
+                $seenAt = [datetime]::MinValue
+                $dateSource = ''
+                $isLatestLog = $log.Name -ieq 'latest.log'
+                $originLog = $log.Name -in 'latest.log','debug.log' -or $log.Name -match '^\d{4}-\d{2}-\d{2}.*\.log\.gz$'
+                $completeResourceListing = $false
+                $readListings = $log.Name -ne 'debug.log'
+                $shareAccounts = $Combined -and $readListings -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768
+                $launchReader = [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
+                while ($null -ne ($line = $launchReader.ReadModLine($listing, ($readListings -and -not $completeResourceListing), $originLog, ($dynamicAgentEvidence.Count -lt 30)))) {
+                    $lineNumber = $launchReader.LineNumber
+                    if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
+                        $warning = [regex]::Match($line,'^(?:\[(?<time>\d{2}:\d{2}:\d{2})\] \[[^\]\r\n]{1,100}\]: )?WARNING: A (?<kind>Java|JVM TI) agent has been loaded dynamically \((?<path>[^|\x00-\x1f]{1,2048})\)\s*$')
+                        if ($warning.Success) {
+                            $value = $warning.Groups['path'].Value
+                            $agentPath = Get-ArchiveEvidencePath $value
+                            if (-not $agentPath) { $agentPath = Get-LocalJavaPath $value }
+                            $location = if ($agentPath) { $agentPath } else { 'Agent path unavailable' }
+                            $time = if ($warning.Groups['time'].Success) { "log time $($warning.Groups['time'].Value)" } else { 'time unavailable' }
+                            $dynamicAgentEvidence.Add("$($warning.Groups['kind'].Value) dynamic-agent warning | $location | $time | $($log.FullName):$lineNumber")
+                        }
+                    }
+
+                    if ($originLog -and $line.Contains('Found valid mod file ')) {
+                        $origin = $modOriginPattern.Match($line)
+                        if ($origin.Success) {
+                            $originPath = Get-ArchiveEvidencePath $origin.Groups['file'].Value
+                            if ($originPath) {
+                                $clock = [regex]::Match($line,'^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]')
+                                $at = $null
+                                $dateOrigin = 'date estimated from the log file'
+                                if ($clock.Success) {
+                                    $day = $log.LastWriteTime.Date
+                                    $recordedDay = [datetime]::MinValue
+                                    if ([datetime]::TryParseExact($clock.Groups['date'].Value,$dateFormats,$dateCulture,'None',[ref]$recordedDay)) {
+                                        $day = $recordedDay
+                                        $dateOrigin = 'log timestamp'
+                                    } elseif ($log.Extension -eq '.gz' -and
+                                        [datetime]::TryParseExact($log.Name.Substring(0,10),'yyyy-MM-dd',$dateCulture,'None',[ref]$recordedDay)) {
+                                        $day = $recordedDay
+                                        $dateOrigin = 'archive date'
+                                    }
+                                    $timeOfDay = [timespan]::Zero
+                                    if ([timespan]::TryParseExact($clock.Groups['time'].Value,'hh\:mm\:ss',$dateCulture,[ref]$timeOfDay)) { $at = $day.Add($timeOfDay) }
+                                }
+                                $originPath = Add-LogArchive $originPath $root "$($log.FullName):$lineNumber" $at 'Loader discovery'
+                                if (-not $originPath) { continue }
+                                foreach ($id in ($origin.Groups['ids'].Value -split ',\s*')) {
+                                    if ($id -cnotmatch '^[a-z0-9_-]{1,100}$') { continue }
+                                    $key = "$root|$id|$originPath"
+                                    $record = [pscustomobject]@{ Source="$($log.FullName):$lineNumber"; At=$at; DateSource=$dateOrigin; Path=$originPath; Id=$id }
+                                    $previous = $modOriginRecords[$key]
+                                    if (-not $previous -or ($at -and (-not $previous.At -or $at -gt $previous.At))) {
+                                        $modOriginRecords[$key] = $record
+                                    }
+                                    $pathKey = "$root|$originPath"
+                                    $priorPathRecord = $modOriginsByPath[$pathKey]
+                                    if (-not $priorPathRecord -or ($at -and (-not $priorPathRecord.At -or $at -gt $priorPathRecord.At))) {
+                                        $modOriginsByPath[$pathKey] = $record
+                                    }
+                                    if ($isLatestLog -and $at -and (-not $latestModOrigins[$key] -or $at -gt $latestModOrigins[$key].At)) {
+                                        $latestModOrigins[$key] = $record
+                                        $idKey = "$root|$id"
+                                        if (-not $latestOriginPathsById.ContainsKey($idKey)) { $latestOriginPathsById[$idKey] = @{} }
+                                        $latestOriginPathsById[$idKey][$originPath] = $record
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ($log.Name -eq 'debug.log' -or $completeResourceListing) { continue }
+                    if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
+                        $ids = $Matches['ids']
+                        $time = $Matches['time']
+                        $date = [datetime]::MinValue
+                        $dateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
+                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
+                                $dateSource = 'archive date'
+                            } else {
+                                $date = $log.LastWriteTime.Date
+                                $dateSource = 'estimated from file date'
+                            }
+                        }
+                        $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                        if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
+                        $source = "$($log.FullName):$lineNumber"
+                        foreach ($modId in [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::ReadResourceIds($ids)) {
+                            $key = "$root|$modId"
+                            $latestNeeded = $isLatestLog -and -not $latestLogRecords.ContainsKey($key)
+                            $existing = $loaderRecords[$key]
+                            $historyNeeded = -not ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName)))
+                            if (-not ($latestNeeded -or $historyNeeded)) { continue }
+                            $record = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = $source; File = $log.FullName; Kind = 'Resource manager' }
+                            if ($latestNeeded) { $latestLogRecords[$key] = $record }
+                            if ($historyNeeded) { $loaderRecords[$key] = $record }
+                        }
+                        $completeResourceListing = $true
+                        continue
+                    }
+                    if ($line.Contains(' mods:') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] (?:\[main/INFO\]: Loading \d+ mods:|\[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\] Loading \d+ external mods:)\s*$') {
+                        $lunar = $line.Contains('Ichor+Fabric/')
+                        $date = [datetime]::MinValue
+                        $time = $Matches['time']
+                        $dateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
+                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
+                                $dateSource = 'archive date'
+                            } else {
+                                $date = $log.LastWriteTime.Date
+                                $dateSource = 'estimated from file date'
+                            }
+                        }
+                        $seenAt = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                        $listing = $true
+                        continue
+                    }
+                    if (-not $listing) { continue }
+                    $entry = if ($lunar) {
+                        [regex]::Match($line, '^\[\d{2}:\d{2}:\d{2}\] \[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\]\s+[-|\\]+\s+([a-z0-9_-]+)\s+\S+')
+                    } else { [regex]::Match($line, '^\s*[-|\\]+\s+([a-z0-9_-]+)\s+\S+') }
+                    if (-not $entry.Success) { $listing = $false; continue }
+                    if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
+                    $modId = $entry.Groups[1].Value
+                    $key = "$root|$modId"
+                    $record = [pscustomobject]@{ Id = $modId; SeenAt = $seenAt; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Loader' }
+                    if ($isLatestLog) { $latestLogRecords[$key] = $record }
+                    if (-not $loaderRecords.ContainsKey($key) -or $seenAt -gt $loaderRecords[$key].SeenAt) {
+                        $loaderRecords[$key] = $record
+                    }
+                }
+                if ($isLatestLog -and -not $completeResourceListing -and $launchReader.LineNumber -ge 2000 -and $reader.Peek() -ge 0) {
+                    $latestLogLimits[$root] = $log.FullName
+                    $issues.Add("Latest launch log reached the 2,000-line inspection limit: $($log.FullName)")
+                }
+                $accountLines = $launchReader.AccountLines
+                if ($null -ne $accountLines -and $sharedAccountLogLines + $accountLines.Count -le 32768) {
+                    $snapshot = [IO.FileInfo]::new($log.FullName)
+                    if ($snapshot.Exists -and $snapshot.Length -eq $log.Length -and
+                        $snapshot.LastWriteTimeUtc -eq $log.LastWriteTimeUtc -and $snapshot.CreationTimeUtc -eq $log.CreationTimeUtc) {
+                        $sharedAccountLogs[$log.FullName] = @{ File = $log; Lines = $accountLines }
+                        $sharedAccountLogLines += $accountLines.Count
+                    }
+                }
+            } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
+            finally {
+                if ($reader) { $reader.Dispose() }
+                if ($stream -and $stream -ne $inputFile) { $stream.Dispose() }
+                if ($inputFile) { $inputFile.Dispose() }
+            }
+        }
+    }
+    if ($logArchiveLimit.Reached) { $issues.Add('Log-referenced archive inspection reached the 512-path limit.') }
     Start-ScanPhase 'Inspect mods and tools'
     $combatCache = @{}
     $combatCacheStats = @{ Bytes = [long]0; Methods = 0; Hits = 0 }
@@ -4255,12 +5332,20 @@ namespace RainsAltChecker {
                 }
                 if ($InspectJar) { $diagnosticOpened = $true }
                 $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
+                $combatHash = $id
+                if (-not $combatHash -and $candidate.Inspect -and $archiveLengths[$stream.Length] -gt 1) {
+                    $stream.Position = 0
+                    try { $combatHash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+                    catch [IO.IOException] { $combatHash = $null }
+                    finally { $stream.Position = 0 }
+                }
+                $content = Get-ArchiveContent $archive $combatHash ([bool]$exactMatch)
                 if (-not $exactMatch) {
-                    $digest = [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($archive,$compiledClassCounts,$maxFingerprintClasses)
+                    $digest = $content.Digest
                     if ($digest -and $compiledReferences.ContainsKey($digest)) {
                         $review.Add("Known compiled classes | $($compiledReferences[$digest].Name) | Classes SHA-256 $digest | $path")
                     } else {
-                        foreach ($match in (Get-MatchingClassSet $archive)) {
+                        foreach ($match in $content.ClassSet) {
                             $review.Add("Selected compiled classes | $($match.Name) | Classes SHA-256 $($match.Digest) | $($match.Paths -join ', ') | $path")
                         }
                     }
@@ -4273,7 +5358,7 @@ namespace RainsAltChecker {
                     $review.Add("Possible client archive | Filename match only | $path")
                 }
                 if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
-                $duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($archive, $modMetadataPaths)
+                $duplicate = $content.Duplicate
                 if ($duplicate) {
                     $safeName = $duplicate -replace '[\x00-\x1f|]', '_'
                     $review.Add("Duplicate archive entries | $safeName | $path")
@@ -4306,17 +5391,10 @@ namespace RainsAltChecker {
                 }
                 $bytecodeHits = @()
                 if (-not $knownLibrary) {
-                    $combatHash = $id
-                    if (-not $combatHash -and $archiveLengths[$stream.Length] -gt 1) {
-                        $stream.Position = 0
-                        try { $combatHash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
-                        catch [IO.IOException] { $combatHash = $null }
-                        finally { $stream.Position = 0 }
-                    }
                     $combatAnalysis = Get-CombatAnalysis $archive $combatHash $prepared.Analysis
                     $bytecodeHits = $combatAnalysis.Hits
                     if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and
-                        (Test-FabricReference $archive)) { $knownLibrary = $true }
+                        (Test-FabricReference $archive $content)) { $knownLibrary = $true }
                 }
                 if ($knownLibrary) {
                     $verifiedLibraries.Add("Fabric API (verified upstream content) | $path")
@@ -4421,21 +5499,51 @@ namespace RainsAltChecker {
                 }
                 $nestedInspected += $budget.Inspected
                 if (-not $knownLibrary -and -not $duplicate) {
+                    foreach ($moduleEvidence in $combatAnalysis.FindEntrypointModuleLabels([string[]]$entrypoints)) {
+                        $safeLabels = $moduleEvidence -replace '[\x00-\x1f|]', '_'
+                        $review.Add("Related module labels | $safeLabels | $path")
+                    }
                     foreach ($hit in $combatAnalysis.FindLoaderBehavior([string[]]$entrypoints)) {
                         $class,$route = $hit -split '\|',2
                         $safeEvidence = "$class [$route]" -replace '[\p{C}|]', '_'
                         $codeReview.Add("Bytecode behavior: mod entrypoint reaches decrypted class definition | $safeEvidence | $path")
                     }
+                    foreach ($payload in $combatAnalysis.InspectEmbeddedPayloads($archive,[string[]]$entrypoints)) {
+                        $resource = $payload.Resource
+                        $route = $payload.Route -replace '[\p{C}|]', '_'
+                        $codeReview.Add("Bytecode behavior: mod entrypoint loads classes from an embedded resource | $resource [$route] | $path")
+                        if ($payload.Failure) {
+                            $issues.Add("Embedded class inspection incomplete: $path > $resource ($($payload.Failure))")
+                            continue
+                        }
+                        if ($payload.Digest -and $embeddedReferences.ContainsKey($payload.Digest)) {
+                            $reference = $embeddedReferences[$payload.Digest]
+                            $review.Add("Known embedded classes | $reference | Classes SHA-256 $($payload.Digest) | $($payload.ClassCount) classes in $resource | $path")
+                        }
+                        foreach ($hit in $payload.Hits) {
+                            $kind,$class,$method = $hit.Split('|',3)
+                            if ($kind -in 'LIMIT','SKIP','METHODLIMIT') {
+                                $issues.Add("Embedded class inspection incomplete: $path > $resource ($kind)")
+                                continue
+                            }
+                            $label = $codeLabels[$kind]
+                            if ($label -notlike 'Bytecode behavior:*') { continue }
+                            $location = "$class [$method]" -replace '[\p{C}|]', '_'
+                            $codeReview.Add("$label | Embedded $resource > $location | $path")
+                        }
+                    }
                 }
                 $described = $descriptions -join ' '
                 if ($inventoryItem) { $inventoryItem.Ids = @($modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Sort-Object -Unique) }
-                if ('totemequip' -cin $modIds -or $described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
+                if ($described -match '\b(?:automatically\s+(?:re[- ]?)?(?:equips?|moves?|places?)|auto[- ]equips?)\b.{0,100}\btotems?\b.{0,80}\boff[- ]?hand\b') {
                     $review.Add("Automatic totem equip | Declared mod behavior | $path")
+                } elseif ('totemequip' -cin $modIds) {
+                    $review.Add("Automatic totem equip | Mod ID totemequip | $path")
                 }
                 if ($described -match '\bremoves?\s+(?:the\s+)?(?:hidden\s+)?shield(?:\s+blocking)?\s+delay\b') {
                     $review.Add("Shield timing change | Declared mod behavior | $path")
                 }
-                $classMatches = $classPathIndex.Find($archive)
+                $classMatches = $content.ClassMatches
                 $identified = $false
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
@@ -4490,6 +5598,7 @@ namespace RainsAltChecker {
         }
     }
     $combatCache.Clear()
+    $archiveContentCache.Clear()
     $combatAnalysis = $null
     Start-ScanPhase 'Archive follow-up and source review'
     if ($InspectJar) {
@@ -4685,6 +5794,19 @@ namespace RainsAltChecker {
         }
     }
 
+    $inventoryByFile = @{}
+    $modIdCounts = @{}
+    $enabledModIdCounts = @{}
+    $firstByModId = @{}
+    foreach ($mod in $inventory) {
+        $inventoryByFile[$mod.File] = $mod
+        foreach ($id in $mod.Ids) {
+            $key = "$($mod.Root)|$id"
+            $modIdCounts[$key]++
+            if ($modIdCounts[$key] -eq 1) { $firstByModId[$key] = $mod.File }
+            if ($mod.File -notlike '*.disabled') { $enabledModIdCounts[$key]++ }
+        }
+    }
     $modConfigEvidence = [Collections.Generic.List[string]]::new()
     $modConfigLimit = $false
     $configFeatures = @('autoTotem','aimAssist','triggerBot','killAura','autoClicker','crystalAura','autoCrystal','anchorMacro','autoAnchor','autoEquip','shieldSlamming','axeSwapping','spearSwapping','fastPlace','velocity')
@@ -4707,9 +5829,10 @@ namespace RainsAltChecker {
                     })
                     if (-not $matching.Count) { continue }
                     $file = Get-Item -LiteralPath (Join-Path $root $relative)
-                    $related = @($inventory | Where-Object { $_.Root -eq $root -and $rule.Id -cin $_.Ids })
-                    $context = if ($related.Count -eq 1) { "Matching mod ID in $([IO.Path]::GetFileName($related[0].File))" }
-                        elseif ($related.Count -gt 1) { "$($related.Count) archives declare this mod ID" }
+                    $key = "$root|$($rule.Id)"
+                    $count = $modIdCounts[$key]
+                    $context = if ($count -eq 1) { "Matching mod ID in $([IO.Path]::GetFileName($firstByModId[$key]))" }
+                        elseif ($count -gt 1) { "$count archives declare this mod ID" }
                         else { 'Config only' }
                     $modConfigEvidence.Add("$($rule.Name) | $($file.FullName) | Modified $(Format-LocalTimestamp $file.LastWriteTimeUtc) | $context | $($matching -join ', ')")
                 } catch { $issues.Add("Client configuration could not be read: $(Join-Path $root $relative)") }
@@ -4717,186 +5840,14 @@ namespace RainsAltChecker {
         }
     }
 
-    Start-ScanPhase 'Read mod launch logs'
-    Show-ScanStatus 94 'Matching files to Minecraft launch logs' -Stage
-    $launchLogFolders = 0
-    $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
-    $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
-    foreach ($folder in $logDirectories) {
-        $launchLogFolders++
-        Show-ScanStatus 94 "Matching launch logs | $launchLogFolders/$($logDirectories.Count) folders"
-        if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
-        $root = Split-Path -Parent $folder
-        $wanted = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        foreach ($mod in $inventory) {
-            if ($mod.Root -eq $root) { foreach ($id in $mod.Ids) { [void]$wanted.Add($id) } }
-        }
-        foreach ($rule in $catalog) { [void]$wanted.Add($rule.Id) }
-        try {
-            $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object { $_.Name -in 'latest.log','debug.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$' })
-        } catch { $issues.Add("Launch log directory could not be read: $folder"); continue }
-        foreach ($log in $logs) {
-            $inputFile = $null
-            $stream = $null
-            $reader = $null
-            try {
-                $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
-                $stream = $inputFile
-                if ($log.Extension -eq '.gz') { $stream = [IO.Compression.GZipStream]::new($inputFile, [IO.Compression.CompressionMode]::Decompress, $true) }
-                $reader = [IO.StreamReader]::new($stream)
-                $lineNumber = 0
-                $listing = $false
-                $lunar = $false
-                $seenAt = [datetime]::MinValue
-                $dateSource = ''
-                $isLatestLog = $log.Name -ieq 'latest.log'
-                $originLog = $log.Name -in 'latest.log','debug.log' -or $log.Name -match '^\d{4}-\d{2}-\d{2}.*\.log\.gz$'
-                $completeResourceListing = $false
-                $readListings = $log.Name -ne 'debug.log'
-                $shareAccounts = $Combined -and $readListings -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768
-                $launchReader = [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
-                while ($null -ne ($line = $launchReader.ReadModLine($listing, ($readListings -and -not $completeResourceListing), $originLog, ($dynamicAgentEvidence.Count -lt 30)))) {
-                    $lineNumber = $launchReader.LineNumber
-                    if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
-                        $warning = [regex]::Match($line,'^(?:\[(?<time>\d{2}:\d{2}:\d{2})\] \[[^\]\r\n]{1,100}\]: )?WARNING: A (?<kind>Java|JVM TI) agent has been loaded dynamically \((?<path>[^|\x00-\x1f]{1,2048})\)\s*$')
-                        if ($warning.Success) {
-                            $value = $warning.Groups['path'].Value
-                            $agentPath = Get-ArchiveEvidencePath $value
-                            if (-not $agentPath) { $agentPath = Get-LocalJavaPath $value }
-                            $location = if ($agentPath) { $agentPath } else { 'Agent path unavailable' }
-                            $time = if ($warning.Groups['time'].Success) { "log time $($warning.Groups['time'].Value)" } else { 'time unavailable' }
-                            $dynamicAgentEvidence.Add("$($warning.Groups['kind'].Value) dynamic-agent warning | $location | $time | $($log.FullName):$lineNumber")
-                        }
-                    }
-
-                    if ($originLog -and $line.Contains('Found valid mod file ')) {
-                        $origin = $modOriginPattern.Match($line)
-                        if ($origin.Success) {
-                            $originPath = Get-ArchiveEvidencePath $origin.Groups['file'].Value
-                            if ($windowsHost -and $originPath -and -not $files.ContainsKey($originPath)) {
-                                $originPath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($originPath)
-                            }
-                            if ($originPath -and $files.ContainsKey($originPath)) {
-                                $clock = [regex]::Match($line,'^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]')
-                                $at = $null
-                                $dateOrigin = 'date estimated from the log file'
-                                if ($clock.Success) {
-                                    $day = $log.LastWriteTime.Date
-                                    $recordedDay = [datetime]::MinValue
-                                    if ([datetime]::TryParseExact($clock.Groups['date'].Value,$dateFormats,$dateCulture,'None',[ref]$recordedDay)) {
-                                        $day = $recordedDay
-                                        $dateOrigin = 'log timestamp'
-                                    } elseif ($log.Extension -eq '.gz' -and
-                                        [datetime]::TryParseExact($log.Name.Substring(0,10),'yyyy-MM-dd',$dateCulture,'None',[ref]$recordedDay)) {
-                                        $day = $recordedDay
-                                        $dateOrigin = 'archive date'
-                                    }
-                                    $timeOfDay = [timespan]::Zero
-                                    if ([timespan]::TryParseExact($clock.Groups['time'].Value,'hh\:mm\:ss',$dateCulture,[ref]$timeOfDay)) { $at = $day.Add($timeOfDay) }
-                                }
-                                foreach ($id in ($origin.Groups['ids'].Value -split ',\s*')) {
-                                    if (-not $wanted.Contains($id)) { continue }
-                                    $key = "$root|$id|$originPath"
-                                    $record = [pscustomobject]@{ Source="$($log.FullName):$lineNumber"; At=$at; DateSource=$dateOrigin; Path=$originPath; Id=$id }
-                                    $previous = $modOriginRecords[$key]
-                                    if (-not $previous -or ($at -and (-not $previous.At -or $at -gt $previous.At))) {
-                                        $modOriginRecords[$key] = $record
-                                    }
-                                    if ($isLatestLog -and $at -and (-not $latestModOrigins[$key] -or $at -gt $latestModOrigins[$key].At)) {
-                                        $latestModOrigins[$key] = $record
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if ($log.Name -eq 'debug.log' -or $completeResourceListing) { continue }
-                    if ($line.Contains('Reloading ResourceManager: ') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] \[(?:main|Render thread|Client thread)/INFO\]: Reloading ResourceManager: (?<ids>.+)$') {
-                        $ids = $Matches['ids']
-                        $time = $Matches['time']
-                        $date = [datetime]::MinValue
-                        $dateSource = 'log timestamp'
-                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
-                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
-                                $dateSource = 'archive date'
-                            } else {
-                                $date = $log.LastWriteTime.Date
-                                $dateSource = 'estimated from file date'
-                            }
-                        }
-                        $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
-                        if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
-                        $source = "$($log.FullName):$lineNumber"
-                        foreach ($modId in [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::MatchResourceIds($ids, $wanted)) {
-                            $key = "$root|$modId"
-                            $latestNeeded = $isLatestLog -and -not $latestLogRecords.ContainsKey($key)
-                            $existing = $loaderRecords[$key]
-                            $historyNeeded = -not ($existing -and ($existing.SeenAt -ge $resourceTime -or ($existing.Kind -eq 'Loader' -and $existing.File -eq $log.FullName)))
-                            if (-not ($latestNeeded -or $historyNeeded)) { continue }
-                            $record = [pscustomobject]@{ Id = $modId; SeenAt = $resourceTime; DateSource = $dateSource; Source = $source; File = $log.FullName; Kind = 'Resource manager' }
-                            if ($latestNeeded) { $latestLogRecords[$key] = $record }
-                            if ($historyNeeded) { $loaderRecords[$key] = $record }
-                        }
-                        $completeResourceListing = $true
-                        if ($isLatestLog) { continue }
-                        break
-                    }
-                    if ($line.Contains(' mods:') -and $line -match '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d+)?\] (?:\[main/INFO\]: Loading \d+ mods:|\[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\] Loading \d+ external mods:)\s*$') {
-                        $lunar = $line.Contains('Ichor+Fabric/')
-                        $date = [datetime]::MinValue
-                        $time = $Matches['time']
-                        $dateSource = 'log timestamp'
-                        if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$date)) {
-                            if ($log.Extension -eq '.gz' -and [datetime]::TryParseExact($log.Name.Substring(0,10), 'yyyy-MM-dd', $dateCulture, 'None', [ref]$date)) {
-                                $dateSource = 'archive date'
-                            } else {
-                                $date = $log.LastWriteTime.Date
-                                $dateSource = 'estimated from file date'
-                            }
-                        }
-                        $seenAt = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
-                        $listing = $true
-                        continue
-                    }
-                    if (-not $listing) { continue }
-                    $entry = if ($lunar) {
-                        [regex]::Match($line, '^\[\d{2}:\d{2}:\d{2}\] \[[^]]+/INFO\]: \[STDOUT\]: \[\d{2}:\d{2}:\d{2}\] \[Ichor\+Fabric/[^]]+/INFO\]\s+[-|\\]+\s+([a-z0-9_-]+)\s+\S+')
-                    } else { [regex]::Match($line, '^\s*[-|\\]+\s+([a-z0-9_-]+)\s+\S+') }
-                    if (-not $entry.Success) { $listing = $false; continue }
-                    if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
-                    $modId = $entry.Groups[1].Value
-                    if (-not $wanted.Contains($modId)) { continue }
-                    $key = "$root|$modId"
-                    $record = [pscustomobject]@{ Id = $modId; SeenAt = $seenAt; DateSource = $dateSource; Source = "$($log.FullName):$lineNumber"; File = $log.FullName; Kind = 'Loader' }
-                    if ($isLatestLog) { $latestLogRecords[$key] = $record }
-                    if (-not $loaderRecords.ContainsKey($key) -or $seenAt -gt $loaderRecords[$key].SeenAt) {
-                        $loaderRecords[$key] = $record
-                    }
-                }
-                if ($isLatestLog -and -not $completeResourceListing -and $launchReader.LineNumber -ge 2000 -and $reader.Peek() -ge 0) {
-                    $latestLogLimits[$root] = $log.FullName
-                    $issues.Add("Latest launch log reached the 2,000-line inspection limit: $($log.FullName)")
-                }
-                if ($completeResourceListing -and -not $isLatestLog) { $launchReader.FinishAccountSnapshot() }
-                $accountLines = $launchReader.AccountLines
-                if ($null -ne $accountLines -and $sharedAccountLogLines + $accountLines.Count -le 32768) {
-                    $snapshot = [IO.FileInfo]::new($log.FullName)
-                    if ($snapshot.Exists -and $snapshot.Length -eq $log.Length -and
-                        $snapshot.LastWriteTimeUtc -eq $log.LastWriteTimeUtc -and $snapshot.CreationTimeUtc -eq $log.CreationTimeUtc) {
-                        $sharedAccountLogs[$log.FullName] = @{ File = $log; Lines = $accountLines }
-                        $sharedAccountLogLines += $accountLines.Count
-                    }
-                }
-            } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
-            finally {
-                if ($reader) { $reader.Dispose() }
-                if ($stream -and $stream -ne $inputFile) { $stream.Dispose() }
-                if ($inputFile) { $inputFile.Dispose() }
-            }
-        }
-    }
     Start-ScanPhase 'Match live game and launch evidence'
+    $launchesByModId = [Collections.Generic.Dictionary[string,Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
+    foreach ($record in $loaderRecords.Values) {
+        if (-not $launchesByModId.ContainsKey($record.Id)) { $launchesByModId[$record.Id] = [Collections.Generic.List[object]]::new() }
+        $launchesByModId[$record.Id].Add($record)
+    }
     foreach ($rule in $catalog) {
-        foreach ($record in ($loaderRecords.Values | Where-Object Id -ceq $rule.Id | Sort-Object SeenAt -Descending)) {
+        foreach ($record in ($launchesByModId[$rule.Id] | Sort-Object SeenAt -Descending)) {
             $loaded.Add("$($rule.Name) | $(Format-LocalTimestamp $record.SeenAt) ($($record.DateSource)) | $($record.Kind) | $($record.Source)")
         }
     }
@@ -4906,7 +5857,11 @@ namespace RainsAltChecker {
             '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
             '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
+            '^Bytecode behavior: totem item check and explicit offhand swap' { 'A tick method checks the totem item and calls the inventory click API with the offhand swap button. The source slot and branch conditions still need review.'; break }
+            '^Bytecode behavior: totem checks in code connected' { 'A tick method calls the offhand swap button and reaches helper code that checks totems and the offhand. The source item still needs review.'; break }
             '^Bytecode behavior: mod entrypoint reaches decrypted class definition' { 'A recognized mod entrypoint reaches a method that feeds a decrypted byte array to Java class definition. The report shows a static loader capability for review.'; break }
+            '^Bytecode behavior: mod entrypoint loads classes from an embedded resource' { 'A mod entrypoint reaches code that reads a resource and defines classes. The report lists verified behavior from recovered classes separately.'; break }
+            ' \(embedded class fingerprint\)$' { 'The recovered class names and bytes match the inspected sample. The outer JAR or its resources can differ.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
@@ -4926,6 +5881,7 @@ namespace RainsAltChecker {
             '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
             ' \(selected class match\)$' { 'Several specific compiled classes match a reference release. Other contents can differ. Use launch evidence to assess whether the file was loaded.'; break }
             ' \(class fingerprint\)$' { 'The compiled Java class bytes match a known build. The archive metadata and other resources can differ.'; break }
+            '^Related module labels$' { 'Distinct feature labels from one category are reachable from a mod entrypoint. Strings alone leave gameplay behavior unverified.'; break }
             '^Module names' { 'Class names resemble modules from multiple categories. The names do not establish what the code does.'; break }
             '^Raven B4 \(public sample\)' { 'The bytes match a public sample labeled RavenB4.jar. Its publisher and use remain unverified.'; break }
             '\(exact hash\)$' { 'The file bytes match a SHA-256 in the catalog.'; break }
@@ -4935,17 +5891,6 @@ namespace RainsAltChecker {
     }
     $suspects = @{}
     $evidenceByFile = @{}
-    $inventoryByFile = @{}
-    $modIdCounts = @{}
-    $enabledModIdCounts = @{}
-    foreach ($mod in $inventory) {
-        $inventoryByFile[$mod.File] = $mod
-        foreach ($id in $mod.Ids) {
-            $key = "$($mod.Root)|$id"
-            $modIdCounts[$key]++
-            if ($mod.File -notlike '*.disabled') { $enabledModIdCounts[$key]++ }
-        }
-    }
     function Get-LatestModLogStatus($Mod) {
         if ($Mod -and $Mod.File -like '*.disabled') { return 'Disabled on disk. See launch evidence for any earlier records.' }
         if (-not $Mod -or -not $Mod.Ids.Count) { return 'Unknown. No mod ID linked to this file.' }
@@ -4979,11 +5924,13 @@ namespace RainsAltChecker {
             if ($loadedClass -and $loadedClass.Pid -eq $gamePid -and $loadedClass.At -and $game.Start -and
                 ($loadedClass.DeclaredByPid -or $sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
                 "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
+                Get-ModifiedAfterRecord $Path $loadedClass.At
             }
         }
         if ($Mod -and $Mod.Root) {
             foreach ($id in $Mod.Ids) {
                 $key = "$($Mod.Root)|$id"
+                $exactPids = @()
                 $origin = $latestModOrigins["$key|$Path"]
                 if ($origin) {
                     $originPids = @(foreach ($candidatePid in $liveInstances.Keys) {
@@ -4993,6 +5940,7 @@ namespace RainsAltChecker {
                             $origin.At -le $candidate.Observed.AddSeconds(1)) { $candidatePid }
                     })
                     if ($originPids.Count -eq 1) {
+                        $exactPids = $originPids
                         "Loader discovered this archive for mod ID $id | PID $($originPids[0]) | $(Format-LocalTimestamp $origin.At) ($($origin.DateSource))"
                     }
                 }
@@ -5004,6 +5952,14 @@ namespace RainsAltChecker {
                         $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
                 })
                 if (-not $candidates.Count) { continue }
+                if ($candidates.Count -eq 1) {
+                    if ($candidates[0] -in $exactPids) { continue }
+                    $session = $liveInstances[$candidates[0]]
+                    $named = @($latestOriginPathsById[$key].Values | Where-Object {
+                        $_.At -ge $session.Start.AddSeconds(-1) -and $_.At -le $session.Observed.AddSeconds(1)
+                    })
+                    if ($named.Count -eq 1 -and $named[0].Path -ne $Path) { continue }
+                }
                 if ($ModEvidenceOnly -and ($candidates.Count -ne 1 -or $enabledModIdCounts[$key] -ne 1)) {
                     if ($null -ne $UnresolvedIds) {
                         $location = if ($candidates.Count -eq 1) { "PID $($candidates[0])" } else { "possible PIDs $($candidates -join ', ')" }
@@ -5028,14 +5984,26 @@ namespace RainsAltChecker {
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
         'No matching evidence for a live Minecraft instance.'
     }
+    function Get-ModifiedAfterRecord([string]$Path, $At) {
+        if (-not $At -or -not $files.ContainsKey($Path)) { return }
+        $modified = $files[$Path].File.LastWriteTimeUtc
+        if ($modified -gt $At.ToUniversalTime()) {
+            "File modified after this record | $(Format-LocalTimestamp $modified) | Previously loaded bytes unverified"
+        }
+    }
     function Get-ArchiveOriginSummary([string]$Path,$Mod) {
         if ($Mod) {
-            foreach ($id in $Mod.Ids) {
+            $origins = @(foreach ($id in $Mod.Ids) {
                 $origin = $modOriginRecords["$($Mod.Root)|$id|$Path"]
-                if ($origin) {
-                    $time = if ($origin.At) { " | $(Format-LocalTimestamp $origin.At) ($($origin.DateSource))" } else { '' }
-                    "Loader discovery named this archive for $id at $($origin.Source)$time"
-                }
+                if ($origin) { $origin }
+            })
+            if (-not $origins.Count -and $modOriginsByPath["$($Mod.Root)|$Path"]) {
+                $origins = @($modOriginsByPath["$($Mod.Root)|$Path"])
+            }
+            foreach ($origin in $origins) {
+                $time = if ($origin.At) { " | $(Format-LocalTimestamp $origin.At) ($($origin.DateSource))" } else { '' }
+                "Loader discovery named this archive for $($origin.Id) at $($origin.Source)$time"
+                Get-ModifiedAfterRecord $Path $origin.At
             }
         }
         $loadedClass = $jvmArchiveLoads[$Path]
@@ -5043,6 +6011,7 @@ namespace RainsAltChecker {
             $time = if ($loadedClass.At) { Format-LocalTimestamp $loadedClass.At } else { 'Timestamp unavailable' }
             $logLabel = if ($loadedClass.Legacy) { 'Java 8 class-load log' } else { 'JVM class-load log' }
             "$logLabel names this archive for $($loadedClass.Class) | $time | $($loadedClass.Source)"
+            Get-ModifiedAfterRecord $Path $loadedClass.At
         }
     }
     function Get-FileTimes([string]$Path) {
@@ -5074,9 +6043,11 @@ namespace RainsAltChecker {
             '^Bundled ' { "$($parts[0]) ($($parts[1]))"; break }
             '^Possible (?:standalone client|client archive)$' { 'Possible client filename'; break }
             '^Known compiled classes$' { "$($parts[1]) (class fingerprint)"; break }
+            '^Known embedded classes$' { "$($parts[1]) (embedded class fingerprint)"; break }
             '^Selected compiled classes$' { "$($parts[1]) (selected class match)"; break }
             '^Standalone publisher and product match$' { $parts[1]; break }
             '^Standalone product and embedded marker match$' { $parts[1]; break }
+            '^Related module labels$' { $parts[0]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
                 if ($parts[1] -like 'SHA-256 *') { "$($parts[0]) (exact hash)" }
@@ -5091,89 +6062,13 @@ namespace RainsAltChecker {
     }
     $genericReasonPattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
     $genericEvidencePattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
-    $jvmArchiveLoads = @{}
-    $jvmLiveLoads = @{}
-    $jvmLogStatus = $null
-    $jvmInputs = @(if ($JvmClassLog) { $JvmClassLog }; $declaredJvmLogs.Keys | Sort-Object)
-    $jvmInputs = @($jvmInputs | Sort-Object -Unique)
-    $legacyClassLine = [regex]::new('^\[Loaded (?<class>[\w.$/]+) from (?<source>(?:jar:)?file:/[^\r\n]+)\]$')
-    $jvmInputs += @(foreach ($root in $roots) {
-        foreach ($relative in 'launcher_log.txt','logs/latest.log','logs/fml-client-latest.log','logs/debug.log') {
-            $candidateLog = Join-Path $root $relative
-            if ($candidateLog -in $jvmInputs) { continue }
-            try {
-                $item = Get-Item -LiteralPath $candidateLog -ErrorAction SilentlyContinue
-                if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-                $probe = [IO.StreamReader]::new([IO.File]::Open($candidateLog,'Open','Read','ReadWrite, Delete'))
-                try {
-                    for ($i = 0; $i -lt 256 -and $null -ne ($line = $probe.ReadLine()); $i++) {
-                        if ($line.Length -le 4096 -and $line -cmatch '^\[Loaded [\w.$/]+ from .+\]$') { $candidateLog; break }
-                    }
-                } finally { $probe.Dispose() }
-            } catch {}
+    if ($jvmLogStatus) {
+        $linkedCount = 0
+        foreach ($path in @($jvmArchiveLoads.Keys)) {
+            if ($suspects.ContainsKey($path)) { $linkedCount++ }
+            else { $jvmArchiveLoads.Remove($path) }
         }
-    })
-    if ($jvmInputs.Count) {
-        $classLine = [regex]::new('^(?<decorators>(?:\[[^\]\r\n]{1,80}\]){1,10})\s+(?<class>[\w.$/]+)\s+source:\s+(?<source>(?:jar:)?file:/.*)$')
-        $readFiles = 0; $unavailable = 0; $readLines = 0; $limited = $false
-        foreach ($inputPath in ($jvmInputs | Select-Object -First 8)) {
-            try {
-                $inputLog = Get-Item -LiteralPath $inputPath -ErrorAction Stop
-                if ($inputLog.PSIsContainer -or ($inputLog.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $inputLog.Length -gt 64MB) {
-                    throw 'JVM class log exceeds inspection limits.'
-                }
-                $bindings = $declaredJvmLogs[$inputLog.FullName]
-                $inputStream = [IO.File]::Open($inputLog.FullName,'Open','Read','ReadWrite, Delete')
-                $reader = [IO.StreamReader]::new($inputStream)
-                try {
-                    $number = 0
-                    while ($number -lt 300000 -and $null -ne ($line = $reader.ReadLine())) {
-                        $number++
-                        if ($line.Length -gt 4096) { continue }
-                        $legacy = $line.StartsWith('[Loaded ', [StringComparison]::Ordinal)
-                        $entry = if ($legacy) { $legacyClassLine.Match($line) } else { $classLine.Match($line) }
-                        if (-not $entry.Success -or (-not $legacy -and -not $entry.Groups['decorators'].Value.Contains('[class,load]'))) { continue }
-                        $path = Get-ArchiveEvidencePath $entry.Groups['source'].Value
-                        if (-not $path -or -not $suspects.ContainsKey($path)) { continue }
-                        $at = $null
-                        $processId = 0
-                        $numericTags = 0
-                        foreach ($tag in [regex]::Matches($entry.Groups['decorators'].Value,'\[([^\]]+)\]')) {
-                            $value = $tag.Groups[1].Value
-                            $stamp = [datetimeoffset]::MinValue
-                            if ($value -match '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$' -and [datetimeoffset]::TryParse($value,$dateCulture,'None',[ref]$stamp)) { $at=$stamp.LocalDateTime }
-                            elseif ($value -match '^\d{1,10}$') { $numericTags++; [void][int]::TryParse($value,[ref]$processId) }
-                        }
-                        $declared = $false
-                        if ($legacy) { $processId = 0 }
-                        elseif ($bindings) {
-                            if ($numericTags -eq 1 -and $bindings.ContainsKey($processId)) { $declared = $true }
-                            elseif (-not $numericTags -and $bindings.Count -eq 1) {
-                                $processId = [int]($bindings.Keys | Select-Object -First 1)
-                                $declared = $true
-                            } else { $processId = 0 }
-                        } elseif ($numericTags -ne 1) { $processId = 0 }
-                        $row = [pscustomobject]@{
-                            At=$at; Pid=$processId; Class=$entry.Groups['class'].Value
-                            Source="$($inputLog.FullName):$number"; DeclaredByPid=$declared; Legacy=$legacy
-                        }
-                        if (-not $jvmArchiveLoads.ContainsKey($path) -or ($at -and (-not $jvmArchiveLoads[$path].At -or $at -gt $jvmArchiveLoads[$path].At))) { $jvmArchiveLoads[$path] = $row }
-                        if ($at -and $processId -and $liveInstances.ContainsKey($processId)) {
-                            $game = $liveInstances[$processId]
-                            if ($game.Invalid -or -not $game.Start -or $at -lt $game.Start -or $at -gt $game.Observed.AddSeconds(1)) { continue }
-                            $key = "$processId|$path"
-                            if (-not $jvmLiveLoads[$key] -or $at -gt $jvmLiveLoads[$key].At) { $jvmLiveLoads[$key] = $row }
-                        }
-                    }
-                    $readFiles++
-                    $readLines += $number
-                    if ($number -eq 300000 -and $reader.Peek() -ge 0) { $limited = $true }
-                } finally { $reader.Dispose() }
-            } catch { $unavailable++ }
-        }
-        $jvmLogStatus = "Read $readLines lines across $readFiles logs and linked $($jvmArchiveLoads.Count) flagged archives."
-        if ($limited -or $jvmInputs.Count -gt 8) { $jvmLogStatus += ' Log inspection limit reached.' }
-        if ($unavailable) { $jvmLogStatus += " Unavailable or outside limits: $unavailable logs." }
+        $jvmLogStatus = $jvmLogStatus -replace '^(Read \d+ lines across \d+ logs)\.', ('$1 and linked ' + $linkedCount + ' flagged archives.')
     }
     foreach ($origin in $modOriginRecords.Values) {
         if ($origin.At -and $suspects.ContainsKey($origin.Path)) { Add-Timeline $origin.At 'Loader discovered archive' "$($origin.Id) | $($origin.Path)" $origin.Source }
@@ -5327,6 +6222,8 @@ namespace RainsAltChecker {
     $deletionHistory = [Collections.Generic.List[object]]::new()
     $binRemovals = [Collections.Generic.List[object]]::new()
     $binStates = [Collections.Generic.List[string]]::new()
+    $inventoryEvidence = @{}
+    $removableHistory = [Collections.Generic.List[object]]::new()
     $since = (Get-Date).AddHours(-$HistoryHours)
     $macroPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $macroEvidence) {
@@ -5367,7 +6264,7 @@ namespace RainsAltChecker {
     $instancePrefixes = @($roots | ForEach-Object { $_.TrimEnd('\') + '\' })
     function Test-TrackedPath([string]$Path, [switch]$IncludeGameFiles) {
         if ($Path -notmatch '(?i)^[A-Z]:\\[^\r\n|]+$') { return $false }
-        if ($suspects.ContainsKey($Path)) { return $true }
+        if ($suspects.ContainsKey($Path) -or $inventoryEvidence.ContainsKey($Path)) { return $true }
         $name = [IO.Path]::GetFileNameWithoutExtension($Path)
         if ($name -match $standaloneNames -or $name -match '^(?:AutoHotkey(?:U32|U64|A32|32|64)?|TinyTask|OPAutoClicker|GS Auto Clicker|AutoClicker)$') { return $true }
         $extension = [IO.Path]::GetExtension($Path)
@@ -5387,7 +6284,148 @@ namespace RainsAltChecker {
             Add-Timeline $At $Action $Path $Source
         }
     }
+    function ConvertTo-VolumeSerial([string]$Value) {
+        if ($Value -match '^(?:0x)?([a-f0-9]{4})-?([a-f0-9]{4})$') {
+            return ($Matches[1] + $Matches[2]).ToUpperInvariant()
+        }
+    }
+    function Resolve-RemovableFinding([string]$Path, [string]$Serial) {
+        if (-not $Serial -or -not $removableRoots.ContainsKey($Serial) -or
+            $Path -notmatch '^[A-Z]:\\(?<relative>[^:\p{C}|]+)$' -or $Matches.relative -match '(?:^|\\)\.{1,2}(?:\\|$)') { return }
+        $relative = $Matches.relative
+        if ($removableRoots[$Serial].Count -ne 1) { return }
+        $current = Join-Path $removableRoots[$Serial][0] $relative
+        if ($suspects.ContainsKey($current)) { $current }
+    }
     if ($windowsHost) {
+    $amcacheStatus = 'No inventory CSV supplied'
+    if (-not $AmcacheCsv) { $AmcacheCsv = Get-CheckerConfigPath 'amcache.csv' 'Rains Cheat Finder' }
+    $inventoryReferences = @{}
+    foreach ($reference in $signatures.Values) {
+        if (-not $reference.AmcacheSha1) { continue }
+        $key = "$($reference.AmcacheSha1)|$($reference.Bytes)"
+        if ($inventoryReferences.ContainsKey($key)) { $inventoryReferences[$key] = $null }
+        else { $inventoryReferences[$key] = $reference }
+    }
+    function Add-AmcacheInventory($Row, [string]$Source) {
+        $path = if ($Row.FullPath) { $Row.FullPath } else { $Row.LowerCaseLongPath }
+        $sha1 = if ($Row.SHA1) { $Row.SHA1 } elseif ($Row.Hash) { $Row.Hash } else { $Row.FileId -replace '^0000(?=[a-f0-9]{40}$)' }
+        $size = [long]0
+        if ($path -notmatch '^[A-Z]:\\[^:\p{C}|]{1,1500}\.exe$' -or $sha1 -notmatch '^[a-f0-9]{40}$' -or
+            -not [long]::TryParse($Row.Size,[ref]$size) -or $size -lt 1 -or $size -gt 31MB) { return }
+        $previous = $inventoryEvidence[$path]
+        if ($previous -and $previous.Sha1 -ne $sha1) {
+            $previous.Conflict = $true
+            return
+        }
+        $reference = $inventoryReferences["$sha1|$size"]
+        if (-not $reference) { return }
+        $stamp = [datetimeoffset]::MinValue
+        $rawStamp = if ($Row.KeyLastWriteTimestamp) { $Row.KeyLastWriteTimestamp } else { $Row.LastModified }
+        $inventoryTime = if ([datetimeoffset]::TryParse($rawStamp,$dateCulture,'AssumeUniversal',[ref]$stamp)) { $stamp.LocalDateTime }
+        if (-not $previous -or (-not $previous.Conflict -and $inventoryTime -and $inventoryTime -gt $previous.At)) {
+            $inventoryEvidence[$path] = [pscustomobject]@{ Name=$reference.Name; Path=$path; Sha1=$sha1.ToUpperInvariant()
+                At=$inventoryTime; Conflict=$false; Source=$Source }
+        }
+    }
+    function Read-AmcacheHive([string]$SourcePath) {
+        $scratch = Join-Path $tempDirectory ('Raincake-Amcache-' + [guid]::NewGuid() + '.hve')
+        $hive = $null
+        $filesKey = $null
+        try {
+            $source = [IO.File]::Open($SourcePath,'Open','Read','ReadWrite, Delete')
+            try {
+                if ($source.Length -gt 64MB) { return 'Hive exceeds the 64 MiB read limit' }
+                $copy = [IO.File]::Open($scratch,'CreateNew','Write','None')
+                try {
+                    $buffer = [byte[]]::new(65536)
+                    while (($length = $source.Read($buffer,0,$buffer.Length)) -gt 0) {
+                        if ($copy.Length + $length -gt 64MB) { return 'Hive exceeds the 64 MiB read limit' }
+                        $copy.Write($buffer,0,$length)
+                    }
+                } finally { $copy.Dispose() }
+            } finally { $source.Dispose() }
+            $handle = [RainsAltChecker.ArchiveIndicators]::OpenAppHive($scratch)
+            try {
+                $hive = [Microsoft.Win32.RegistryKey]::FromHandle($handle)
+                $filesKey = $hive.OpenSubKey('Root\InventoryApplicationFile')
+                if (-not $filesKey) { return 'No supported file inventory in the hive snapshot' }
+                $names = $filesKey.GetSubKeyNames()
+                foreach ($name in ($names | Select-Object -First 50000)) {
+                    $key = $filesKey.OpenSubKey($name)
+                    if (-not $key) { continue }
+                    try {
+                        $fileId = [string]$key.GetValue('FileId')
+                        $size = $key.GetValue('Size')
+                        if ($fileId -notmatch '^0000(?<sha1>[a-f0-9]{40})$') { continue }
+                        $sha1 = $Matches.sha1
+                        $path = [string]$key.GetValue('LowerCaseLongPath')
+                        if (-not $inventoryReferences.ContainsKey("$sha1|$size") -and -not $inventoryEvidence.ContainsKey($path)) { continue }
+                        $lastWrite = [RainsAltChecker.ArchiveIndicators]::RegistryLastWrite($key.Handle)
+                        Add-AmcacheInventory @{ FullPath=$path; SHA1=$sha1; Size=$size; LastModified=$(if ($lastWrite) { $lastWrite.ToString('o') }) } 'Amcache hive snapshot'
+                    } finally { $key.Dispose() }
+                }
+                $status = "Read hive snapshot | $($inventoryEvidence.Count) catalog paths"
+                if ($names.Count -gt 50000) { $status += ' | Row limit reached' }
+                $status
+            } finally {
+                if ($filesKey) { $filesKey.Dispose() }
+                if ($hive) { $hive.Dispose() }
+                $handle.Dispose()
+            }
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -is [UnauthorizedAccessException] -or ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 5)) {
+                'Hive access denied | A file inventory CSV can be supplied'
+            } else { 'Hive snapshot unavailable or unreadable' }
+        } finally {
+            foreach ($suffix in '','.LOG','.LOG1','.LOG2') {
+                try { [IO.File]::Delete($scratch + $suffix) } catch {}
+            }
+        }
+    }
+    try {
+        if (Test-Path -LiteralPath $AmcacheCsv -PathType Leaf) {
+            $csv = Get-Item -LiteralPath $AmcacheCsv -ErrorAction Stop
+            if ($csv.Length -gt 16MB -or ($csv.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsupported Amcache export.' }
+            $rowCount = 0
+            foreach ($row in (Import-Csv -LiteralPath $csv.FullName)) {
+                if (++$rowCount -gt 50000) { break }
+                Add-AmcacheInventory $row 'Imported Amcache inventory'
+            }
+            $amcacheStatus = "Imported $([Math]::Min($rowCount,50000)) rows | $($inventoryEvidence.Count) catalog paths"
+            if ($rowCount -gt 50000) { $amcacheStatus += ' | Row limit reached' }
+        } elseif ($PSBoundParameters.ContainsKey('AmcacheCsv')) {
+            $amcacheStatus = 'Requested inventory export unavailable'
+        } elseif ($inventoryReferences.Count) {
+            $amcacheStatus = Read-AmcacheHive (Join-Path $env:WINDIR 'appcompat\Programs\Amcache.hve')
+        } else {
+            $amcacheStatus = 'No standalone SHA-1 catalog references configured'
+        }
+    } catch { $amcacheStatus = 'Inventory export could not be read' }
+    $removableRoots = @{}
+    $removableStatus = 'Checked mounted removable volume IDs'
+    try {
+        foreach ($volume in (Get-CimInstance -ClassName Win32_LogicalDisk -Filter 'DriveType=2' -ErrorAction Stop)) {
+            $serial = ConvertTo-VolumeSerial $volume.VolumeSerialNumber
+            if (-not $serial -or $volume.DeviceID -notmatch '^[A-Z]:$') { continue }
+            if (-not $removableRoots.ContainsKey($serial)) { $removableRoots[$serial] = [Collections.Generic.List[string]]::new() }
+            $removableRoots[$serial].Add("$($volume.DeviceID)\")
+        }
+    } catch { $removableStatus = 'Mounted removable volume IDs unavailable' }
+    try {
+        foreach ($disk in (Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType='USB' OR PNPDeviceID LIKE 'USBSTOR%'" -ErrorAction Stop | Select-Object -First 16)) {
+            foreach ($partition in (Get-CimAssociatedInstance -InputObject $disk -Association Win32_DiskDriveToDiskPartition -ErrorAction Stop)) {
+                foreach ($volume in (Get-CimAssociatedInstance -InputObject $partition -Association Win32_LogicalDiskToPartition -ErrorAction Stop)) {
+                    $serial = ConvertTo-VolumeSerial $volume.VolumeSerialNumber
+                    if (-not $serial -or $volume.DeviceID -notmatch '^[A-Z]:$') { continue }
+                    if (-not $removableRoots.ContainsKey($serial)) { $removableRoots[$serial] = [Collections.Generic.List[string]]::new() }
+                    $root = "$($volume.DeviceID)\"
+                    if ($root -notin $removableRoots[$serial]) { $removableRoots[$serial].Add($root) }
+                }
+            }
+        }
+    } catch { $removableStatus += ' | USB disk associations unavailable' }
     $usnStatus = [Collections.Generic.List[string]]::new()
     if ($FullScan) {
         try {
@@ -5724,6 +6762,29 @@ try {
         }
     }
 
+    function Add-RemovablePrefetchReference($Row) {
+        if ($Row.PathValidated -ne 'True' -or $Row.Volume1Name -or $Row.Volume1Serial -or
+            ($Row.ParsingError -and $Row.ParsingError -ne 'False')) { return }
+        $volumeName = [string]$Row.Volume0Name
+        $path = [string]$Row.FullPath
+        if ($volumeName -notmatch '^\\(?:DEVICE\\HARDDISKVOLUME\d+|VOLUME\{[a-f0-9-]{8,64}\})\\?$' -or
+            $path -notmatch '^[A-Z]:\\(?<relative>[^:\p{C}|]{1,1500}\.exe)$' -or
+            [IO.Path]::GetFileName($path) -ine $Row.ExecutableName -or
+            -not $Row.FilesLoaded -or $Row.FilesLoaded.Length -gt 2MB) { return }
+        $volumeFile = $volumeName.TrimEnd('\') + '\' + $Matches.relative
+        $filesLoaded = $Row.FilesLoaded -split ', (?=(?:[A-Z]:\\|\\(?:Device\\|Volume\{)))'
+        if ($volumeFile -notin $filesLoaded) { return }
+        $serial = ConvertTo-VolumeSerial $Row.Volume0Serial
+        $current = Resolve-RemovableFinding $path $serial
+        $lastRun = [datetimeoffset]::MinValue
+        if ($current -and $current -ne $path -and $removableHistory.Count -lt 60 -and
+            [datetimeoffset]::TryParse($Row.LastRun,$dateCulture,'AssumeUniversal',[ref]$lastRun) -and
+            $lastRun.LocalDateTime -ge $since -and $lastRun.LocalDateTime -le (Get-Date).AddMinutes(5)) {
+            $removableHistory.Add([pscustomobject]@{ At=$lastRun.LocalDateTime; Path=$path; Current=$current; Serial=$serial
+                Action='Retained executable launch'; Source='Windows Prefetch' })
+        }
+    }
+
     function Read-PrefetchCsv([string]$Exe, [string]$InputPath, [string]$Scratch, [string]$Tag) {
         $fileName = "$Tag.csv"
         $arguments = '-d "{0}" -q --csv "{1}" --csvf {2} --co false --dt "yyyy-MM-ddTHH:mm:ss.fffffffK"' -f $InputPath,$Scratch,$fileName
@@ -5829,6 +6890,7 @@ try {
             foreach ($row in $results) {
                 if ($row.ParsingError -and $row.ParsingError -ne 'False') { $errors++ }
                 Add-JavaPrefetchReferences $row
+                Add-RemovablePrefetchReference $row
                 if ($row.ExecutableName -notmatch '^[^\\/:\p{C}|]+\.exe$' -or
                     ($row.ExecutableName -notin $names -and [IO.Path]::GetFileNameWithoutExtension($row.ExecutableName) -notmatch $standaloneNames)) { continue }
                 $full = Get-LocalJavaPath ([string]$row.FullPath)
@@ -5863,17 +6925,65 @@ try {
     Show-ScanStatus 96 'Reading Windows Prefetch' -Stage:$interactive
     $prefetchStatus = Read-PrefetchLaunches
     $pca = Join-Path $env:WINDIR 'appcompat\pca\PcaAppLaunchDic.txt'
+    $pcaStatus = 'Launch dictionary unavailable'
     try {
-        if (-not (Test-Path -LiteralPath $pca -PathType Leaf)) { throw 'PCA not available.' }
-        foreach ($line in (Get-Content -LiteralPath $pca -Tail 12000)) {
+        $rows = @(Get-Content -LiteralPath $pca -Tail 12001 -ErrorAction Stop)
+        $pcaMatches = 0
+        foreach ($line in ($rows | Select-Object -Last 12000)) {
             $path,$stamp = $line -split '\|',2
             if (-not $stamp -or $path -notlike '*.exe' -or -not (Test-TrackedPath $path)) { continue }
             $time = [datetimeoffset]::MinValue
-            if ([datetimeoffset]::TryParse($stamp,$dateCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$time)) {
+            if ([datetimeoffset]::TryParse($stamp,$dateCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$time) -and
+                $time.LocalDateTime -ge $since -and $time.LocalDateTime -le (Get-Date).AddMinutes(5)) {
                 Add-History $time.LocalDateTime $path 'Recorded program launch' 'Windows PCA'
+                $pcaMatches++
             }
         }
+        $pcaStatus = "Read launch dictionary | $pcaMatches matching records in the lookback"
+        if ($rows.Count -gt 12000) { $pcaStatus += ' | Read limit reached' }
     } catch { $issues.Add('Windows PCA launch history unavailable or inaccessible.') }
+    $prefetchPolicy = 'Explicit policy unavailable'
+    try {
+        $policy = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name EnablePrefetcher -ErrorAction Stop
+        $mode = switch ($policy.EnablePrefetcher) {
+            0 { 'disabled' }
+            1 { 'applications' }
+            2 { 'boot' }
+            3 { 'applications and boot' }
+            default { 'unrecognized value' }
+        }
+        $prefetchPolicy = "EnablePrefetcher=$($policy.EnablePrefetcher) ($mode)"
+    } catch {}
+    $userAssistEvidence = [Collections.Generic.List[string]]::new()
+    $userAssistStatus = 'Executable shell activity unavailable'
+    $userAssistKey = $null
+    try {
+        $userAssistKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\Count')
+        if ($userAssistKey) {
+            $entryNames = $userAssistKey.GetValueNames()
+            $userAssistStatus = 'Checked current-user executable shell activity'
+            if ($entryNames.Count -gt 12000) { $userAssistStatus += ' | Read limit reached' }
+            foreach ($encoded in ($entryNames | Select-Object -First 12000)) {
+                if ($encoded -notmatch '^[A-Z]:\\[^:\p{C}|]{1,1500}\.rkr$') { continue }
+                $path = -join @(foreach ($character in $encoded.ToCharArray()) {
+                    $code = [int]$character
+                    if ($code -ge 65 -and $code -le 90) { [char](65 + ($code - 65 + 13) % 26) }
+                    elseif ($code -ge 97 -and $code -le 122) { [char](97 + ($code - 97 + 13) % 26) }
+                    else { $character }
+                })
+                if (-not (Test-TrackedPath $path)) { continue }
+                $value = $userAssistKey.GetValue($encoded)
+                if ($value -isnot [byte[]] -or $value.Length -ne 72) { continue }
+                $ticks = [BitConverter]::ToInt64($value,60)
+                if ($ticks -le 0 -or $ticks -gt [datetime]::MaxValue.ToFileTimeUtc()) { continue }
+                $at = [datetime]::FromFileTimeUtc($ticks).ToLocalTime()
+                if ($at -lt $since -or $at -gt (Get-Date).AddMinutes(5)) { continue }
+                $userAssistEvidence.Add("UserAssist shell activity | $(Format-LocalTimestamp $at) | $path")
+                if ($userAssistEvidence.Count -ge 20) { $userAssistStatus += ' | Display limit reached'; break }
+            }
+        }
+    } catch { $userAssistStatus = 'Executable shell activity could not be fully read' }
+    finally { if ($userAssistKey) { $userAssistKey.Dispose() } }
 
     $readBamRegistry = {
         param([string]$UserSid)
@@ -6264,12 +7374,20 @@ try {
                 if ($row.Action -notin 'Renamed','Deleted','Created' -or
                     $row.Timestamp -notmatch '^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$' -or
                     -not [datetimeoffset]::TryParse($row.Timestamp,$dateCulture,'None',[ref]$time) -or
-                    (-not (Test-TrackedPath $row.Path -IncludeGameFiles) -and -not ($row.Action -eq 'Renamed' -and (Test-TrackedPath $row.PreviousPath -IncludeGameFiles)))) { continue }
-                if ($row.Path -notmatch '^[A-Za-z]:\\[^\r\n|]+$') { continue }
-                $previous = if ($row.Action -eq 'Renamed' -and $row.PreviousPath -match '^[A-Za-z]:\\[^\r\n|]+$') { $row.PreviousPath }
+                    $row.Path -notmatch '^[A-Za-z]:\\[^:\p{C}|]+$') { continue }
+                $previous = if ($row.Action -eq 'Renamed' -and $row.PreviousPath -match '^[A-Za-z]:\\[^:\p{C}|]+$') { $row.PreviousPath }
                 if ($row.Action -eq 'Renamed' -and -not $previous) { continue }
+                $serial = ConvertTo-VolumeSerial $row.VolumeSerial
+                $current = Resolve-RemovableFinding $row.Path $serial
+                if (-not $current -and -not (Test-TrackedPath $row.Path -IncludeGameFiles) -and
+                    -not ($previous -and (Test-TrackedPath $previous -IncludeGameFiles))) { continue }
                 $action = if ($previous) { "File renamed from $previous to $($row.Path)" } else { "File $($row.Action.ToLowerInvariant())" }
                 Add-History $time.LocalDateTime $row.Path $action 'Imported file history' $previous -Deletion:($row.Action -eq 'Deleted')
+                if ($current -and $time.LocalDateTime -ge $since -and $time.LocalDateTime -le (Get-Date).AddMinutes(5) -and
+                    $removableHistory.Count -lt 60) {
+                    $removableHistory.Add([pscustomobject]@{ At=$time.LocalDateTime; Path=$row.Path; Current=$current; Serial=$serial
+                        Action=$row.Action; Source='Imported file history' })
+                }
             }
         } else { $issues.Add('Rename history unavailable. No normalized file-history CSV supplied.') }
     } catch { $issues.Add('The optional file-history CSV could not be read.') }
@@ -6308,11 +7426,13 @@ try {
     $otherIssues = @($scanIssues | Where-Object { $_ -notlike 'Bundled archive skipped by inspection limits:*' })
     $folderChecks = @($configuredFolderChecks | Sort-Object -Unique)
     $bundleIssuesByFile = @{}
-    foreach ($issue in $otherIssues) {
-        if ($issue -match '^(?<reason>Loader-declared archive [^:]+): (?<file>[^>]+) > (?<entry>.+)$') {
+    foreach ($issue in $scanIssues) {
+        if ($issue -match '^(?<reason>(?:Loader-declared|Bundled) (?:archive [^:]+|bytecode inspection incomplete)|Duplicate metadata inspection limit reached|Archive inspection skipped above [^:]+|Bytecode inspection limit reached|Method behavior inspection limit reached|Class data could not be inspected|Embedded class inspection incomplete|File could not be inspected): (?<file>[^>]+?)(?: > (?<entry>.+))?$') {
             $path = $Matches.file
+            if ($Matches.reason -eq 'File could not be inspected' -and -not ($files[$path].Inspect -or $files[$path].ProbeClasses)) { continue }
             if (-not $bundleIssuesByFile.ContainsKey($path)) { $bundleIssuesByFile[$path] = [Collections.Generic.List[string]]::new() }
-            $bundleIssuesByFile[$path].Add("$($Matches.reason): $($Matches.entry)")
+            $precedence = if ($Matches.entry) { "$($Matches.reason): $($Matches.entry)" } else { $Matches.reason }
+            $bundleIssuesByFile[$path].Add($precedence)
         }
     }
     if ($moduleWorker) {
@@ -6351,19 +7471,114 @@ try {
         if ($Row.To) { "Overlapped Minecraft | $(Format-LocalTimestamp $Row.From) to $(Format-LocalTimestamp $Row.To)" }
         else { 'Session overlap unknown (missing process endpoint)' }
     }
-    function Get-FindingHeadline([string[]]$Reasons) {
-        foreach ($pattern in '\((exact hash|class fingerprint|selected class match)\)$','^Shield timing change$',
-            '^AutoTotem indicator$','^Bytecode behavior: offhand and totem','^Bytecode behavior:','\(mod ID\)$') {
+    function Get-FindingHeadline([string[]]$Reasons, [string[]]$Evidence) {
+        foreach ($pattern in '\(exact hash\)$','\((class fingerprint|selected class match|embedded class fingerprint)\)$','^Shield timing change$',
+            '^Bytecode behavior: totem item check and explicit offhand swap','^Bytecode behavior: totem checks in code connected','^Bytecode behavior: offhand and totem','^AutoTotem indicator$','^Bytecode behavior:','\(mod ID\)$') {
             $match = $Reasons | Where-Object { $_ -match $pattern } | Select-Object -First 1
             if ($match) {
-                if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: offhand and totem)') { return 'Offhand auto-equip indicator' }
+                if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: (?:totem item check|totem checks in code connected|offhand and totem))') {
+                    $classification = Get-TotemFindingType $match $Evidence
+                    return $classification[0]
+                }
                 return ($match -replace '^Bytecode behavior: ','')
             }
         }
         $Reasons | Select-Object -First 1
     }
+    function Get-TotemFindingType([string]$Reason, [string[]]$Evidence) {
+        switch -Regex ($Reason) {
+            '^Bytecode behavior: totem item check' { 'Auto Totem (offhand swap)', 'Tick code checks the totem item and calls an inventory swap with the offhand button. Static inspection leaves the source slot and activation conditions for review.'; break }
+            '^Bytecode behavior: totem checks in code connected' { 'Auto Totem (connected swap code)', 'Tick code calls an offhand swap and reaches helper code that checks totems and the offhand. The trace leaves the source item for review.'; break }
+            '^Bytecode behavior: offhand and totem' { 'Auto Totem (code indicator)', 'A client tick reaches code that checks the offhand and the totem item before an inventory action.'; break }
+            '^AutoTotem indicator$' {
+                if ($Evidence -contains 'Automatic totem equip | Declared mod behavior') {
+                    'Auto Totem (declared)', 'The mod metadata declares automatic totem equipping.'
+                } else {
+                    'Auto Totem (identifier lead)', 'The archive declares the totemequip mod ID. A manifest can reuse that ID.'
+                }
+                break
+            }
+        }
+    }
+    function Format-SuspectedCheat([string[]]$Reasons, [string[]]$Evidence) {
+        $classified = [ordered]@{}
+        $orderedReasons = @($Reasons | Sort-Object @{Expression={
+            if ($_ -match '^Bytecode behavior: totem item check') { -2 }
+            elseif ($_ -match '^Bytecode behavior: totem checks in code connected') { -1 }
+            elseif ($_ -match '^Bytecode behavior:') { 0 }
+            elseif ($_ -match '\(mod ID\)$') { 2 }
+            else { 1 }
+        }},@{Expression={$_}})
+        foreach ($reason in $orderedReasons) {
+            $result = switch -Regex ($reason -replace '^Bytecode behavior: ') {
+                '^(?:totem item check|totem checks in code connected|offhand and totem checks|AutoTotem indicator$)' {
+                    if (-not ($classified.Keys -like 'Auto Totem*')) { Get-TotemFindingType $reason $Evidence }
+                    break
+                }
+                '^entity from a hit result flows into an attack' { 'Triggerbot-style auto-attack', 'An entity extracted from a hit result is passed to the attack call on a client tick.'; break }
+                '^target access before an attack' { 'Targeted auto-attack', 'A method reached from a client tick reads a target and then calls an attack.'; break }
+                '^attack or use key changes with targeting' { 'Targeted combat input', 'Tick code reads targeting data and changes the attack or use key state.'; break }
+                '^aim changes with target access' { 'Aim assist', 'A client tick connects aim changes, target access, and an attack call.'; break }
+                '^target-linked rotation packet send' { 'Target-linked rotation packets', 'Code sends a rotation packet on a path connected to a target and an attack or placement action.'; break }
+                '^end crystal item check and targeted block interaction' { 'Possible automatic crystal placement', 'One tick-linked method checks for the crystal item and calls a block interaction with targeting code. Review the arguments to confirm placement.'; break }
+                '^end crystal entity check and attack on a traced target' { 'Possible automatic crystal breaking', 'One tick-linked method checks for a crystal entity and passes a traced target to an attack. Review the branch to confirm which target can be attacked.'; break }
+                '^elytra and chest-slot checks' { 'Possible elytra or chest armor swap', 'One tick-linked method checks the elytra and chest slot and calls an inventory action. Review the slot arguments to identify what moves.'; break }
+                '^crystal targeting with automatic use and attack' { 'Crystal combat automation', 'A client tick connects crystal targeting to use and attack calls.'; break }
+                '^targeted anchor and glowstone interaction' { 'Anchor combat automation', 'A client tick connects anchor and glowstone interactions to slot changes.'; break }
+                '^Mace combat automation' { 'Mace combat automation', 'The same class references the mace, slot switching, and combat input alongside a tick hook or reach change.'; break }
+                '^Spear combat automation' { 'Spear combat automation', 'The same class references the spear, slot switching, and combat input alongside a tick hook or reach change.'; break }
+                '^slot switching with combat or use input' { 'Combat hotbar automation', 'Tick code combines slot switching with an attack or use action.'; break }
+                '^reach attribute and attribute write' { 'Reach modification', 'Connected gameplay code references the reach attribute and calls an attribute write.'; break }
+                '^entity hitbox expansion' { 'Hitbox expansion', 'Code expands an entity bounding box and connects it to a replacement callback or targeted attack.'; break }
+                '^Shield timing change$' { 'No Shield Delay', 'The mod metadata declares a change to shield blocking delay.'; break }
+                '^handling that can change or suppress an entity velocity update' { 'Velocity manipulation', 'Code checks a velocity update and can change or suppress it.'; break }
+                '^gameplay packet cancellation with a shared queue' { 'Packet buffering or replay (Blink-style)', 'One method cancels gameplay packets and queues them. Another drains the same queue and sends packets.'; break }
+                '^gameplay packet type check and callback cancellation' { 'Packet interception and conditional blocking', 'The same method checks a gameplay packet type and can cancel the callback.'; break }
+                '^Disguised Clumps sample \(exact hash\)$' { 'Packet interception and conditional blocking', 'The exact file matches the inspected sample with an outgoing packet hook that can block a send.'; break }
+                '^gameplay packet type check and changed callback return' { 'Packet callback modification', 'The same method checks a gameplay packet type and changes a callback return value.'; break }
+                '^write to a gameplay packet field' { 'Packet field modification', 'Code writes a gameplay packet field outside the packet constructor.'; break }
+                '^combat key release and direct attack or use' { 'Combat input replacement', 'Tick code releases a combat key and calls attack or use directly.'; break }
+                '^movement changes with targeting' { 'Combat movement automation', 'A client tick connects movement changes to target access and attack calls.'; break }
+                '^below-position and block-state checks' { 'Scaffold-style placement', 'Tick code checks the block below and combines placement with aim or slot control.'; break }
+                '^container slot read and quick transfer' { 'Container transfer automation', 'A client tick reads a container slot and reaches a quick-transfer call.'; break }
+                '^armor and item checks with an inventory action' { 'Auto Armor', 'Tick code checks armor and item state before reaching an inventory action.'; break }
+                '^item-use cooldown cleared' { 'Fast use', 'Code clears the item-use cooldown on a path connected to automatic use.'; break }
+                '^entity overlay drawn with depth testing disabled' { 'ESP-style entity overlay', 'The render path draws entity outlines with depth testing disabled.'; break }
+                '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
+                '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
+                '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }
+            }
+            if (-not $result -or $classified.Contains($result[0])) { continue }
+            $evidenceName = if ($reason -eq 'AutoTotem indicator') { 'Automatic totem equip' }
+                elseif ($reason -match '^(Mace|Spear) combat automation') { "$($Matches[1]) references with combat control" }
+                else { $reason }
+            $code = $Evidence | Where-Object { $_ -like "$evidenceName* | *" -and $_ -match '\.class(?:\s|$)' } | Select-Object -First 1
+            $classified[$result[0]] = @{ Why=$result[1]; Code=($code -replace '^.+? \| ', '') }
+        }
+        if (-not $classified.Count) {
+            $identity = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|mod ID|code indicator)\)$' } | Select-Object -First 1
+            'Suspected cheat: Type undetermined'
+            if ($identity) { "Why: $identity. $(Get-FlagExplanation $identity)" }
+            else { 'Why: The available indicators leave the cheat type unresolved. See the flagged evidence.' }
+            return
+        }
+        "Suspected cheat: $($classified.Keys -join ', ')"
+        foreach ($type in $classified.Keys) {
+            "Why ($type): $($classified[$type].Why)"
+            if ($classified[$type].Code) { "  Code: $($classified[$type].Code)" }
+        }
+    }
+
+    $suspectedCheatByPath = @{}
+    foreach ($path in $findingPaths) {
+        if ($path -match '\.(?:jar|zip)(?:\.disabled)?$' -or $inventoryByFile.ContainsKey($path) -or $files[$path].UnexpectedExtension) {
+            $suspectedCheatByPath[$path] = @(Format-SuspectedCheat @($suspects[$path]) @($evidenceByFile[$path] | Sort-Object))
+        }
+    }
     $findingEvidenceLabels = @{}
     $findingHeadlines = @{}
+    $htmlFindings = [Collections.Generic.List[object]]::new()
+    $htmlFindingsById = @{}
     $observedFlaggedArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $ticketExcerpt = @(
         'Ticket excerpt'
@@ -6392,19 +7607,36 @@ try {
             $ticketLoaded = @($loadedCandidates | Sort-Object At -Descending | Select-Object -First 1)
             $overlap = $sessionRows | Where-Object { $_.To -and $_.Tool.Path -in $block.Paths } | Sort-Object To -Descending | Select-Object -First 1
             $ran = $history | Where-Object { $_.Path -in $block.Paths -and $_.Action -like 'Recorded process start*' } | Sort-Object At -Descending | Select-Object -First 1
+            $pcaLaunch = $history | Where-Object { $_.Path -in $block.Paths -and $_.Source -eq 'Windows PCA' } | Sort-Object At -Descending | Select-Object -First 1
             $label = if ($ticketLoaded.Count) { "Loaded in Minecraft | PID $($ticketLoaded[0].Pid) | $(Format-LocalTimestamp $ticketLoaded[0].At) | $($ticketLoaded[0].Source)" }
                 elseif ($overlap) { "$(Format-Overlap $overlap) | $($overlap.Tool.Identity) | $($overlap.Tool.Source) + $($overlap.Game.Source)" }
                 elseif ($ran) {
                     $basis = if ($ran.Action -like '*Exact historical hash*') { 'recorded SHA-256 match' } else { 'recorded executable path' }
                     "Ran on this PC | $(Format-LocalTimestamp $ran.At) | $($ran.Source) ($basis)"
                 }
-                elseif (@($block.Paths | Where-Object { $suspects[$_] -match '\((?:exact hash|class fingerprint|selected class match)\)$' }).Count) { 'Found on disk | catalog file or class comparison' }
+                elseif ($pcaLaunch) { "PCA recorded launch at this path | $(Format-LocalTimestamp $pcaLaunch.At) | Windows PCA (path only)" }
+                elseif (@($block.Paths | Where-Object { $suspects[$_] -match '\((?:exact hash|class fingerprint|selected class match|embedded class fingerprint)\)$' }).Count) { 'Found on disk | catalog file or class comparison' }
                 else { 'Needs review' }
             $reasons = @($block.Paths | ForEach-Object { $suspects[$_] } | Sort-Object -Unique)
-            $headline = Get-FindingHeadline $reasons
+            $metadataEvidence = if ('AutoTotem indicator' -in $reasons) {
+                foreach ($path in $block.Paths) { $evidenceByFile[$path] | Where-Object { $_ -like 'Automatic totem equip | *' } }
+            }
+            $headline = Get-FindingHeadline $reasons $metadataEvidence
+            if ($label -eq 'Needs review' -and $headline -like 'Auto Totem*') { $label = 'Found on disk' }
             $findingHeadlines[$block.Id] = $headline
             $findingEvidenceLabels[$block.Id] = if ($headline) { "$label | $headline" } else { $label }
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
+            $status = if ($disabled -and -not $ticketLoaded.Count) { 'Disabled on disk' }
+                else { ($label -split ' \| ', 2)[0] }
+            $htmlFinding = [pscustomobject]@{
+                Id = $block.Id
+                Name = $name
+                Headline = $headline
+                Status = $status
+                Details = @()
+            }
+            $htmlFindings.Add($htmlFinding)
+            $htmlFindingsById[$block.Id] = $htmlFinding
             if ($findingEvidenceLabels.Count -le 12) { "$($block.Id) | $name$disabled | $($findingEvidenceLabels[$block.Id])" }
         }
         if ($findingBlocks.Count -gt 12) { "Additional findings in details: $($findingBlocks.Count - 12)" }
@@ -6429,7 +7661,15 @@ try {
                 if ($path -like '*.disabled' -or (-not $inventoryByFile.ContainsKey($path) -and $path -notmatch '\.(?:jar|zip)$')) { continue }
                 $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly -UnresolvedIds $unresolvedIds)
                 if ($links.Count) {
-                    "$($block.Id) | $([IO.Path]::GetFileName($path)) | $($findingHeadlines[$block.Id])"
+                    $htmlFinding = $htmlFindingsById[$block.Id]
+                    if ($links -like 'JVM loaded class*') { $htmlFinding.Status = 'Loaded in current instance' }
+                    elseif ($htmlFinding.Status -in 'Found on disk','Needs review','Disabled on disk' -and
+                        $links -match '^(?:Loader|Resource manager) (?:listed|discovered)') {
+                        $htmlFinding.Status = 'Listed in current instance'
+                    }
+                    $currentName = [IO.Path]::GetFileName($path) -replace '[\x00-\x1f|]', ' '
+                    "$($block.Id) | $currentName | $($findingHeadlines[$block.Id])"
+                    foreach ($line in $suspectedCheatByPath[$path]) { "  $line" }
                     foreach ($link in $links) { "  $link" }
                 } else {
                     $mod = $inventoryByFile[$path]
@@ -6441,7 +7681,9 @@ try {
                         -not $game.Invalid -and $game.Root -and $game.Root.TrimEnd('\') -eq $mod.Root.TrimEnd('\')
                     } | Sort-Object)
                     if ($folderPids.Count) {
-                        $folderOnly.Add("$($block.Id) | $([IO.Path]::GetFileName($path)) | $($findingHeadlines[$block.Id]) | PID $($folderPids -join ', ')")
+                        $currentName = [IO.Path]::GetFileName($path) -replace '[\x00-\x1f|]', ' '
+                        $folderOnly.Add("$($block.Id) | $currentName | $($findingHeadlines[$block.Id]) | PID $($folderPids -join ', ')")
+                        foreach ($line in $suspectedCheatByPath[$path]) { $folderOnly.Add("  $line") }
                     }
                 }
             }
@@ -6484,6 +7726,9 @@ try {
         }
         "Coverage: Live modules - $liveStatus | BAM - $bamStatus | Sysmon - $sysmonStatus | Bundled archives skipped - $($archiveLimits.Count)"
         if ($incompleteDeclaredBundles.Count) { "Loader-declared bundles incomplete in $($incompleteDeclaredBundles.Count) archives." }
+        if ($bundleIssuesByFile.Count) {
+            "Archive inspection incomplete for $($bundleIssuesByFile.Count) files. See Coverage."
+        }
         ''
         if ($javaAssetFindingCount) { "Java script or resource pack findings: $javaAssetFindingCount. See Java scripts and resource packs." }
         "Findings that need review ($($findingBlocks.Count))"
@@ -6492,7 +7737,11 @@ try {
         foreach ($block in $findingBlocks) {
             $file = $block.Paths[0]
             "$($block.Id) | $([IO.Path]::GetFileName($file))"
-            "  $($findingEvidenceLabels[$block.Id])"
+            $findingLines = @(
+            foreach ($line in $suspectedCheatByPath[$file]) { "  $line" }
+            "  Result: $($findingEvidenceLabels[$block.Id])"
+            $mod = $inventoryByFile[$file]
+            "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
             foreach ($copy in ($block.Paths | Select-Object -Skip 1)) {
                 "  Identical copy: $copy"
                 foreach ($running in $runningTools[$copy]) { "    Running executable: $running" }
@@ -6511,7 +7760,6 @@ try {
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
             if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
-            $mod = $inventoryByFile[$file]
             $latest = if ($mod) {
                 $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
                     Sort-Object SeenAt -Descending | Select-Object -First 1
@@ -6522,7 +7770,6 @@ try {
                 "  $($latest.Kind) listed ID $($latest.Id): $($latest.Source)"
             } else { '  Last launch seen: No matching record.' }
             "  Latest log: $(Get-LatestModLogStatus $mod)"
-            "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
             if ($file -like '*.exe' -and $sysmonStatus -ne 'Checked') { "  Process history coverage: $sysmonStatus" }
             foreach ($origin in (Get-ArchiveOriginSummary $file $mod)) { "  $origin" }
             foreach ($record in ($history | Where-Object { $_.Path -eq $file -or $_.PreviousPath -eq $file } | Select-Object -First 8)) {
@@ -6546,7 +7793,7 @@ try {
                     foreach ($hit in ($evidenceByFile[$file] | Where-Object { $_ -like 'Totem reference and inventory action*' } | Sort-Object)) {
                         "      Class: $($hit -replace '^.+? \| ', '')"
                     }
-                    if ($evidenceByFile[$file] -like 'Automatic totem equip*') { '      Mod metadata also declares automatic equipping.' }
+                    if ($evidenceByFile[$file] -contains 'Automatic totem equip | Declared mod behavior') { '      Mod metadata also declares automatic equipping.' }
                 }
             }
             if (-not $DetailedReport) {
@@ -6560,13 +7807,16 @@ try {
                 $bundleIssues = $bundleIssuesByFile[$file]
                 if ($bundleIssues) {
                     foreach ($issue in ($bundleIssues | Select-Object -First 5)) { "    - $issue" }
-                    if ($bundleIssues.Count -gt 5) { "    - $($bundleIssues.Count - 5) additional bundle issues. Use -ShowCoverageDetails for all entries." }
+                    if ($bundleIssues.Count -gt 5) { "    - $($bundleIssues.Count - 5) additional archive inspection notes. Use -ShowCoverageDetails for all entries." }
                 }
             }
             if ($behaviorByFile.ContainsKey($file)) {
                 '  Behavior seen in reconstructed source:'
                 foreach ($note in ($behaviorByFile[$file] | Sort-Object)) { "    - $note" }
             }
+            )
+            $htmlFindingsById[$block.Id].Details = $findingLines
+            $findingLines
             ''
         }
         if ($reviewGroups.Count -and -not $ShowGenericReviewDetails) {
@@ -6676,6 +7926,24 @@ try {
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"
         "Windows BAM: $bamStatus"
         "Windows Prefetch: $prefetchStatus"
+        "Prefetch policy: $prefetchPolicy"
+        "Windows PCA: $pcaStatus"
+        "UserAssist: $userAssistStatus"
+        $userAssistEvidence.ToArray()
+        "Amcache: $amcacheStatus"
+        foreach ($entry in ($inventoryEvidence.Values | Sort-Object @{Expression='At';Descending=$true},Path | Select-Object -First 20)) {
+            $stamp = if ($entry.At) { Format-LocalTimestamp $entry.At } else { 'Timestamp unavailable' }
+            $identity = if ($entry.Conflict) { 'Conflicting catalog identities at this path' } else { "$($entry.Name) | SHA-1 $($entry.Sha1)" }
+            "Amcache inventory match | $($entry.Path) | $identity | Inventory record time $stamp | $($entry.Source)"
+            $record = $history | Where-Object { $_.Source -eq 'Windows PCA' -and $_.Path -eq $entry.Path } | Select-Object -First 1
+            if ($record) { "  Windows PCA launch at the same path | $(Format-LocalTimestamp $record.At) | File identity at launch unverified" }
+        }
+        if ($inventoryEvidence.Count -gt 20) { "Additional Amcache catalog paths: $($inventoryEvidence.Count - 20)" }
+        "Removable history: $removableStatus"
+        foreach ($entry in ($removableHistory | Sort-Object At -Descending | Select-Object -First 15)) {
+            "Removable volume path match | $($entry.Action) | $(Format-LocalTimestamp $entry.At) | $($entry.Path) -> $($entry.Current) | Volume serial $($entry.Serial) | $($entry.Source)"
+        }
+        if ($removableHistory.Count -gt 15) { "Additional removable history records retained: $($removableHistory.Count - 15)" }
         if ($prefetchJavaStats.Rows) {
             "Java Prefetch file references | $($prefetchJavaStats.Rows) Java records with file lists"
             if ($prefetchJarLeads.Count) {
@@ -6751,6 +8019,21 @@ try {
             'Java scripts and resource packs'
             '-------------------------------'
             $javaAssetEvidence.ToArray()
+            foreach ($record in $latestPackReloads) {
+                $pids = @(foreach ($pidKey in $liveInstances.Keys) {
+                    $session = $liveInstances[$pidKey]
+                    if (-not $session.Invalid -and $session.Root -eq $record.Root -and $session.Start -and
+                        $record.At -ge $session.Start -and $record.At -le $session.Observed.AddSeconds(1)) { $pidKey }
+                })
+                if ($pids.Count -eq 1) {
+                    "Current instance pack reload | PID $($pids[0]) | $($record.Path) | $(Format-LocalTimestamp $record.At) | $($record.Source)"
+                }
+                $modified = [IO.File]::GetLastWriteTimeUtc($record.Path)
+                if ($modified -gt $record.At.ToUniversalTime()) {
+                    $label = if ([IO.Directory]::Exists($record.Path)) { 'Pack folder timestamp after reload' } else { 'Pack modified after reload' }
+                    "$label | $($record.Path) | $(Format-LocalTimestamp $modified) | Previously loaded bytes unverified"
+                }
+            }
             'A file match, options entry, or load line does not establish that a feature was used in a match.'
             ''
         }
@@ -6780,6 +8063,14 @@ try {
         '---------------------'
         $liveEvidence.ToArray()
         if ($jvmLogStatus) { "JVM class-load log: $jvmLogStatus" }
+        if ($logArchivePaths.Count -or $missingLogArchives.Count) {
+            "Archives referenced by logs: $(@($logArchivePaths.Values | Sort-Object -Unique).Count) added to inspection | $($missingLogArchives.Count) unavailable"
+            $missingShown = if ($ShowCoverageDetails) { $missingLogArchives.Count } else { 5 }
+            foreach ($entry in ($missingLogArchives.Values | Sort-Object -Property @{Expression='At';Descending=$true},Path | Select-Object -First $missingShown)) {
+                $stamp = if ($entry.At) { Format-LocalTimestamp $entry.At } else { 'Timestamp unavailable' }
+                "  Archive unavailable | $($entry.Kind) | $($entry.Path) | $stamp | $($entry.Source)"
+            }
+        }
         if ($dynamicAgentEvidence.Count) { $dynamicAgentEvidence.ToArray() }
         "Flight Recorder: $jfrStatus"
         $jfrEvidence.ToArray()
@@ -6809,6 +8100,13 @@ try {
         }
         'Coverage'
         '--------'
+        if ($bundleIssuesByFile.Count) {
+            $paths = @($bundleIssuesByFile.Keys | Sort-Object @{Expression={$bundleIssuesByFile[$_].Count};Descending=$true},@{Expression={$_}})
+            foreach ($path in ($paths | Select-Object -First 5)) {
+                "Incomplete archive | $path | $($bundleIssuesByFile[$path].Count) inspection notes"
+            }
+            if ($paths.Count -gt 5) { "Other archives with inspection limits: $($paths.Count - 5). Use -ShowCoverageDetails for paths." }
+        }
         if ($windowsHost -and $FullScan -and -not $Combined) {
             "Drives searched: $(($checkedDrives | Sort-Object) -join ', ')"
             $unsearched = @($systemDrives.Name | Where-Object { -not $checkedDrives.Contains($_) } | Sort-Object)
@@ -6903,7 +8201,9 @@ try {
     )
     if (-not $Combined) {
         $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
-        Save-ScanReport $title $completeReport $consoleDetails $liveInstances
+        Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
+            Current = $currentModSummary; Findings = $htmlFindings
+        }
         return
     }
     $issues = $accountIssues
@@ -7319,5 +8619,10 @@ if ($Combined) {
     $consoleDetails = @("Accounts   $resultSummary")
 }
 $progressSection = ''
-if ($Combined) { Save-ScanReport $title $report $consoleDetails $liveInstances }
-else { Save-ScanReport $title $report $consoleDetails }
+if ($Combined) {
+    Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
+        Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
+    }
+} else {
+    Save-ScanReport $title $report $consoleDetails -HtmlEvidence @{ Accounts = $accountReport }
+}

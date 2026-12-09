@@ -22,15 +22,24 @@ try {
         try { $writer.Write('{"id":"wurst","version":"1.0"}') } finally { $writer.Dispose() }
     } finally { $jar.Dispose() }
 
-    & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download
+    $outside = Join-Path $scratch.FullName 'portable-class-log-only.jar'
+    [IO.File]::Copy((Join-Path $mods 'renamed.jar'),$outside)
+    $classLog = Join-Path $scratch.FullName 'jvm-class.log'
+    $archiveUri = [UriBuilder]::new('file','',-1,$outside).Uri.AbsoluteUri
+    "[Loaded PortableFixture from $archiveUri]" | Set-Content -LiteralPath $classLog
+    & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download -JvmClassLog $classLog
     $path = Join-Path $download "Raincake's Checker.log"
     $report = Get-Content -LiteralPath $path -Raw
-    foreach ($expected in 'PortableIGN', 'latest.log:3', 'e81444539cb34edb8723d815c55d069a', 'Wurst (mod ID)', 'Loader listed wurst', 'Platform coverage') {
+    foreach ($expected in 'PortableIGN', 'latest.log:3', 'e81444539cb34edb8723d815c55d069a', 'Wurst (mod ID)', 'Loader listed wurst', 'Platform coverage',
+        'Archives referenced by logs: 1 added to inspection', 'Java 8 class-load log names this archive for PortableFixture', $outside) {
         if (-not $report.Contains($expected)) { throw "Missing portable evidence: $expected" }
     }
     if ($report.Contains('fixture_secret') -or $report -match '(?m)^Windows history$') { throw 'Unexpected report content.' }
     $mode = [IO.File]::GetUnixFileMode($path)
     if ($mode -ne [IO.UnixFileMode]::UserRead) { throw "Unexpected report file mode: $mode" }
+    $html = [IO.Path]::ChangeExtension($path, '.html')
+    if ([IO.File]::GetUnixFileMode($html) -ne [IO.UnixFileMode]::UserRead -or
+        [IO.File]::ReadAllText($html) -notmatch 'PortableIGN') { throw 'The HTML companion changed permissions or lost Minecraft account evidence.' }
     $launcher = Join-Path (Split-Path -Parent $scanner) 'run.sh'
     $launcherDownloads = Join-Path $scratch.FullName 'Launcher Downloads'
     & bash $launcher -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $launcherDownloads

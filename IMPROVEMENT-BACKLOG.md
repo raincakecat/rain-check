@@ -14,9 +14,48 @@ Common launcher path discovery, compact scan coverage counts, single-JAR diagnos
 4. **Extend custom-mod detection.** Normalize fullwidth forms in feature labels for matching while preserving the original evidence. Recognize tightly scoped constant XOR expressions and use recovered labels only when linked to a registry, entrypoint, or resolved game API. Trace same-category modules and bytecode through local helpers and declared bundles. Validate thin wrappers and class loaders against ordinary Forge and Fabric fixtures. Keep the shipped Raven B4 public hash, Java 8 class-load reader, and decrypted-class rule as baseline coverage. [Meow Mod Analyzer](https://github.com/MeowTonynoh/MeowModAnalyzer)
 5. **Read mod-created configs.** Expand beyond the existing MaceCore and SpearCore checks. Use verified mod IDs and known schemas to find settings, assigned macros, and saved module states. Output only matching settings and paths. A retained config can outlast its JAR, and a saved state leaves runtime use unverified.
 
+## Implemented scan follow-ups
+
+- Supported loader and JVM logs can add exact local paths to the current scan. Unavailable archives keep their source line and timestamp when available. Exact path records take priority over mod-ID-only records for a running session.
+- A file modification after a recorded load or pack reload appears next to the load evidence. Saved pack selection and a reload tied to a current process have separate labels.
+- Distinct feature labels from one group can appear as a review finding when reachable from an entrypoint. The scanner supports fullwidth labels and one bounded constant XOR decoder shape.
+- Coverage lists a compact sample of files with incomplete archive inspection. Path-specific notes appear in detailed findings. The scanner gives loader-declared bundles a higher entry limit within the existing depth and byte limits.
+- Archive identity checks are shared by SHA-256 during one scan. Bytecode fingerprints are generated only for methods that meet the existing action requirements.
+- Pass two combined logs to `-CompareReports` to compare finding paths, hashes, scan versions, and coverage.
+- The disguised Clumps sample has separate full-file and embedded-class fingerprints. The archive scanner decodes a supported embedded class resource as data and records packet behavior separately from its identity.
+- Java behavior rules distinguish possible crystal placement, crystal breaking, elytra or chest armor changes, and an explicit offhand swap combined with a totem item check.
+
+## Regression coverage
+
+| Fixture | Expected evidence |
+| --- | --- |
+| JAR outside the game folder | A supported log supplies its exact path and adds it to the scan. |
+| Unavailable historical JAR | The report gives the source and time without a disk finding. |
+| Disabled copy, shared mod ID, and stale load | Disk status, unresolved ID listings, and valid session evidence stay distinct. |
+| Custom module labels | A reachable fullwidth label and recovered XOR label form a review finding. The same code without an entrypoint does not. |
+| Declared bundle | A later declared JAR is inspected, and a missing declaration is reported against the outer JAR. |
+| Modified resource pack | The report gives saved selection, a timestamped live reload, and the later modification. |
+| Two saved reports | A changed path can be linked to the earlier finding by SHA-256. |
+
+## December 8, 2026 benchmark
+
+Two scoped offline runs of each version on the Lunar profile took about 19–20 seconds apiece. The finding paths and hashes matched. Bundled archive coverage increased from 299 inspected to 355.
+
+In one six-drive offline comparison with source reconstruction disabled, the baseline took 276 seconds and the updated scanner took 127 seconds. The baseline ran first, so Windows filesystem caching may account for some of the difference. The 14 finding groups kept the same paths and hashes. The updated run inspected 907 bundled archives, up from 763.
+
+## Windows history follow-ups
+
+- PCA launch records can appear in the ticket excerpt with the path-only qualification. Matching Amcache inventory records and PCA launches retain separate timestamps and sources.
+- The Amcache reader uses a bounded private hive snapshot or a file-inventory CSV. Matching requires a trusted catalog SHA-1 and size, with a 31 MiB file-size ceiling.
+- A removable-volume match needs a volume serial, a unique mounted volume, and a relative path that already has a finding. The report preserves the historical path and identifies the source.
+- The Windows history section also reports current-user UserAssist shell activity for tracked paths and explicit Prefetch policy when present.
+- RavenBS Fabric 1.0.0, 1.0.1, and 1.1.0 now have publisher release SHA-256 and size entries.
+
 ## Additional candidates
 
-- **Targeted Amcache.** Match known standalone tools by supported hashes or corroborated identity and keep original timestamps labeled by source. Use the current scanner’s execution records to corroborate a launch. Handle both hive and inventory database formats where supported. Treat ShimCache as inventory context on modern Windows. [AmcacheParser](https://github.com/EricZimmerman/AmcacheParser) · [Microsoft forensic guide](https://cdn-dynmedia-1.microsoft.com/is/content/microsoftcorp/microsoft/final/en-us/microsoft-brand/documents/IR-Guidebook-Final.pdf)
+- **Combat and movement evidence.** Extend argument tracing to identify the item and source slot for automatic swaps. Distinguish confirmed item transfers from a nearby inventory check. Use separate fixtures for manual crystal actions, a full place-and-break sequence, legitimate inventory helpers, camera adjustments, and outgoing rotation changes. Retain server-side movement, reach, and timing checks as a separate project that needs match telemetry.
+- **Noncombat automation and visuals.** Add behavior fixtures for fishing, inventory refills, and tool switching before making report labels for those actions. Compare freecam and entity overlays with replay, spectator, and accessibility controls. Report the observed behavior so reviewers can apply the tournament rules.
+- **Additional inventory formats.** Use AmcacheParser exports for database-backed Amcache on builds that store inventory separately. Direct database reads and ShimCache inventory correlation remain candidates. [AmcacheParser](https://github.com/EricZimmerman/AmcacheParser) · [Microsoft forensic guide](https://cdn-dynmedia-1.microsoft.com/is/content/microsoftcorp/microsoft/final/en-us/microsoft-brand/documents/IR-Guidebook-Final.pdf)
 - **Read-only collection context.** Show relevant Prefetch policy and service state alongside actual retained records and read failures. A registry key’s last-write time applies to the key. Short USN retention and Recycle Bin folder activity need independent corroboration before making a tampering finding. Use removable-device history only when a concrete path or artifact can be tied to it. [Tonynoh PowerShell tools](https://github.com/MeowTonynoh/Tonynoh-PS1) · [Meow Resolver](https://github.com/MeowTonynoh/MeowResolver) · [Service inspection source](https://github.com/Lafferrr/SSTools/blob/main/LilysServices.ps1)
 - **Legacy Java startup paths.** Review paths supplied by supported bootstrap classpath flags and link them to the JVM and instance where possible. The existing agent, classpath, and class-load checks are the baseline. A startup reference gives file context. [Meow Mod Analyzer](https://github.com/MeowTonynoh/MeowModAnalyzer) · [JVM Inspector](https://github.com/MeowTonynoh/Tonynoh-PS1/blob/main/JVM-Inspector.ps1)
 - **Download and publisher provenance.** Expose a recognized download provider when the JAR already has a finding and its Windows zone metadata contains usable provenance. Omit full download URLs and treat absent metadata as unknown. Keep any registry or publisher match tied to the relevant file bytes. A hosting service alone carries no cheat verdict. [Meow Mod Analyzer](https://github.com/MeowTonynoh/MeowModAnalyzer)

@@ -1,3 +1,5 @@
+param([string]$TestReportPath)
+
 $ErrorActionPreference = 'Stop'
 $scanner = Join-Path $PSScriptRoot '..\AccountReport.ps1'
 $workspace = Join-Path ([IO.Path]::GetTempPath()) ('CheckerSessionTest-' + [guid]::NewGuid())
@@ -21,8 +23,17 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $downloads 'Vape V4.exe'),[byte[]](77,90,0,0))
     [IO.File]::Copy((Join-Path $env:WINDIR 'System32/cmd.exe'),(Join-Path $downloads 'Slinky Client.exe'))
     $sha = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
+    $pcaOnly = Join-Path $mods 'pca-only-fixture.exe'
+    [IO.File]::WriteAllText($pcaOnly,'Harmless PCA-only fixture')
+    $pcaSha256 = (Get-FileHash -LiteralPath $pcaOnly -Algorithm SHA256).Hash
+    $pcaSha1 = (Get-FileHash -LiteralPath $pcaOnly -Algorithm SHA1).Hash
+    $pcaSize = (Get-Item -LiteralPath $pcaOnly).Length
+    $removedPath = 'X:\Checker-Fixtures\renamed-removed.exe'
+    $oldRemovablePath = 'X:' + $first.Substring(2)
     $catalog = Join-Path $workspace 'hashes.csv'
-    [IO.File]::WriteAllLines($catalog,@('Name,SHA256,Kind,Bytes', "Session test reference,$sha,Standalone,$((Get-Item -LiteralPath $first).Length)"))
+    [IO.File]::WriteAllLines($catalog,@('Name,SHA256,Kind,Bytes,SHA1',
+        "Session test reference,$sha,Standalone,$((Get-Item -LiteralPath $first).Length),",
+        "PCA fixture reference,$pcaSha256,Standalone,$pcaSize,$pcaSha1"))
     $currentUuid = 'aaaaaaaaaaaa4aaabaaaaaaaaaaaaaaa'
     $secondUuid = 'bbbbbbbbbbbb4bbbbbbbbbbbbbbbbbbb'
     $offlineUuid = 'cccccccccccc3cccbccccccccccccccc'
@@ -41,6 +52,25 @@ try {
         )
     [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),$lines)
     $clock = Get-Date
+    $pcaStamp = $clock.ToUniversalTime().AddMinutes(-6).ToString('o')
+    $amcachePath = Join-Path $workspace 'amcache.csv'
+    [IO.File]::WriteAllLines($amcachePath,@('FullPath,Hash,Size,KeyLastWriteTimestamp',
+        "$removedPath,$pcaSha1,$pcaSize,$($clock.ToUniversalTime().AddMinutes(-15).ToString('o'))",
+        "X:\Checker-Fixtures\oversized.exe,$pcaSha1,40000000,$pcaStamp"))
+    $fileHistoryPath = Join-Path $workspace 'file-history.csv'
+    [IO.File]::WriteAllLines($fileHistoryPath,@('Timestamp,Action,Path,PreviousPath,VolumeSerial',
+        "$pcaStamp,Deleted,$oldRemovablePath,,FEED-CAFE",
+        "$pcaStamp,Deleted,Y:$($first.Substring(2)),,FEED-BEEF"))
+    function Get-Content {
+        [CmdletBinding()]
+        param($LiteralPath,$Tail,$TotalCount,$ReadCount,$Encoding,$Stream,[switch]$AsByteStream,[switch]$Raw)
+        if ($LiteralPath -like '*\appcompat\pca\PcaAppLaunchDic.txt') {
+            "$pcaOnly|$pcaStamp"
+            "$removedPath|$pcaStamp"
+            return
+        }
+        Microsoft.PowerShell.Management\Get-Content @PSBoundParameters
+    }
     $java = 'C:\Fixtures\javaw.exe'
     $fixtures = @(
         @{Id=1; Offset=-30; Image=$java; ProcessGuid='{game-one}'; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
@@ -79,8 +109,13 @@ try {
         }
         throw 'Unverified fixture'
         }
-    function Get-CimInstance { param($ClassName,$Filter,$ErrorAction); return }
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog
+    function Get-CimInstance {
+        param($ClassName,$Filter,$ErrorAction)
+        if ($ClassName -eq 'Win32_LogicalDisk' -and $Filter -eq 'DriveType=2') {
+            [pscustomobject]@{ DeviceID=$first.Substring(0,2); VolumeSerialNumber='FEEDCAFE' }
+        }
+    }
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath
     $report = [IO.File]::ReadAllText((Join-Path $downloads "Raincake's Checker.log"))
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
     $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
@@ -88,6 +123,16 @@ try {
     if (-not $excerpt.Contains($value)) { throw "Missing ticket evidence $value. Fixture: $workspace" }
         }
     if ($excerpt -match '[A-Z]:\\|Loaded in Minecraft|fixture-secret') { throw 'Ticket excerpt leaked a full path or overstated the finding.' }
+    foreach ($expected in 'PCA recorded launch at this path','Windows PCA (path only)') {
+        if (-not $excerpt.Contains($expected)) { throw "Missing PCA ticket evidence: $expected" }
+    }
+    foreach ($expected in 'Windows PCA: Read launch dictionary | 2 matching records',
+        "Amcache inventory match | $removedPath", 'Windows PCA launch at the same path',
+        'File identity at launch unverified', "Removable volume path match | Deleted",
+        "$oldRemovablePath -> $first | Volume serial FEEDCAFE") {
+        if (-not $report.Contains($expected)) { throw "Missing history fixture evidence: $expected" }
+    }
+    if ($report.Contains('oversized.exe') -or $report.Contains("Y:$($first.Substring(2))")) { throw 'Uncorroborated inventory or volume evidence was reported.' }
     if ([regex]::Matches($overlap,'Overlapped Minecraft').Count -ne 2 -or $overlap -match 'TinyTask') { throw 'Session overlap was joined incorrectly.' }
     if (-not $report.Contains("Identical copy: $first") -and -not $report.Contains("Identical copy: $copy")) { throw 'Identical copies were not grouped.' }
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
@@ -104,10 +149,24 @@ try {
     }
     $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
+    if ($TestReportPath) {
+        $target = [IO.Path]::GetFullPath($TestReportPath)
+        $fixtureLines = $report -split '\r?\n' | Where-Object {
+            $_ -match '^(?:Windows PCA:|Amcache:|Amcache inventory match \| X:\\Checker-Fixtures|  Windows PCA launch at the same path|Removable history:|Removable volume path match|.* \| .*PCA recorded launch at this path)'
+        }
+        $fixtureLines = $fixtureLines.Replace($workspace,'C:\Checker-Fixtures').Replace($oldRemovablePath,'X:\Checker-Fixtures\game\mods\session-tool.exe')
+        $sample = @("Raincake's Checker - Windows history test", 'Synthetic fixture report. Paths, timestamps, and findings are test data.', '') + $fixtureLines
+        $stream = [IO.File]::Open($target,'CreateNew','Write','None')
+        try {
+            $writer = [IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false),1024,$true)
+            try { foreach ($line in $sample) { $writer.WriteLine($line) } } finally { $writer.Dispose() }
+        } finally { $stream.Dispose() }
+        (Get-Item -LiteralPath $target).IsReadOnly = $true
+    }
     $tokens = $null
     $parseErrors = $null
     $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-    foreach ($name in 'Add-JavaPrefetchReferences','Format-LocalTimestamp') {
+    foreach ($name in 'Add-JavaPrefetchReferences','Add-RemovablePrefetchReference','Resolve-RemovableFinding','ConvertTo-VolumeSerial','Format-LocalTimestamp') {
         $definition = $scannerAst.Find({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         },$true)
@@ -128,7 +187,24 @@ java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
         $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*JAVAW.EXE-1234ABCD.pf*') {
         throw "Incorrect Java Prefetch file references: $($prefetchJarLeads -join ', ')"
     }
-    'PASS: session bounds, reused PIDs, ticket excerpt, duplicate grouping, UUID evidence, AutoHotkey input parsing, and Java Prefetch references.'
+    $since = $clock.AddHours(-1)
+    $suspects = @{}
+    $suspects[$first] = $true
+    $removableRoots = @{ FEEDCAFE=@($first.Substring(0,3)) }
+    $removableHistory = [Collections.Generic.List[object]]::new()
+    $volumeRow = @{ PathValidated='True'; Volume0Name='\DEVICE\HARDDISKVOLUME9'; Volume0Serial='FEED-CAFE'
+        FullPath=$oldRemovablePath; ExecutableName='session-tool.exe'; LastRun=$pcaStamp
+        FilesLoaded=('\DEVICE\HARDDISKVOLUME9' + $first.Substring(2)); ParsingError='False' }
+    Add-RemovablePrefetchReference $volumeRow
+    $volumeRow.Volume1Name = '\DEVICE\HARDDISKVOLUME10'
+    Add-RemovablePrefetchReference $volumeRow
+    $volumeRow.Remove('Volume1Name')
+    $volumeRow.FilesLoaded = '\DEVICE\HARDDISKVOLUME9\unrelated.exe'
+    Add-RemovablePrefetchReference $volumeRow
+    if ($removableHistory.Count -ne 1 -or $removableHistory[0].Current -ne $first -or $removableHistory[0].Source -ne 'Windows Prefetch') {
+        throw "Expected one validated removable Prefetch record, got $($removableHistory.Count)."
+    }
+    'PASS: session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, macros, and Prefetch references.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
