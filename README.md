@@ -1,6 +1,6 @@
-# Raincake's Checker
+# Rain Check
 
-Raincake's Checker scans your PC for Minecraft Java accounts, suspicious mods, cheat clients, and injectors.
+Rain Check scans your PC for Minecraft Java accounts, suspicious mods, cheat clients, and injectors.
 
 ## How to run it
 
@@ -10,7 +10,7 @@ Raincake's Checker scans your PC for Minecraft Java accounts, suspicious mods, c
 2. Paste this into Command Prompt.
 
 ```cmd
-curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.cmd && call "%TEMP%\raincakes-checker.cmd"
+curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd"
 ```
 
 3. Explorer selects the report in Downloads when the scan finishes. Windows may ask for permission to read BAM or Prefetch. If you decline, check the report to see which sources it couldn't read.
@@ -21,12 +21,12 @@ curl -fsSLo "%TEMP%\raincakes-checker.cmd" https://raw.githubusercontent.com/rai
 2. Paste the command into Terminal, then look for the report in `~/Downloads`.
 
 ```bash
-( launcher=$(mktemp) && trap 'rm -f "$launcher"' EXIT && curl -fsSLo "$launcher" https://raw.githubusercontent.com/raincakecat/raincakes-checker/main/run.sh && bash "$launcher" )
+( launcher=$(mktemp) && trap 'rm -f "$launcher"' EXIT && curl -fsSLo "$launcher" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.sh && bash "$launcher" )
 ```
 
 ### Scan options
 
-If you have a copy of the repo, run `.\AccountReport.ps1 -Combined` in PowerShell and append any of these options. You can also append them to the Linux or macOS command above.
+If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell and append any of these options. You can also append them to the Linux or macOS command above.
 
 | Option | What it does |
 | --- | --- |
@@ -37,7 +37,7 @@ If you have a copy of the repo, run `.\AccountReport.ps1 -Combined` in PowerShel
 
 ## What it does
 
-The checker saves a read-only `Raincake's Checker.log` and `Raincake's Checker.html` and prints the SHA-256 of both files. Open the HTML in a browser to expand findings and read the paths, reasons, and timestamps. It works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
+The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML in a browser to expand findings and read the paths, reasons, and timestamps. It works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
 
 ## How it works
 

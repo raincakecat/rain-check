@@ -1,7 +1,7 @@
 param([string]$TestReportPath)
 
 $ErrorActionPreference = 'Stop'
-$scanner = Join-Path $PSScriptRoot '..\AccountReport.ps1'
+$scanner = Join-Path $PSScriptRoot '..\RainCheck.ps1'
 $workspace = Join-Path ([IO.Path]::GetTempPath()) ('CheckerSessionTest-' + [guid]::NewGuid())
 $game = Join-Path $workspace 'game'
 $downloads = Join-Path $workspace 'reports'
@@ -116,7 +116,7 @@ try {
         }
     }
     & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath
-    $report = [IO.File]::ReadAllText((Join-Path $downloads "Raincake's Checker.log"))
+    $report = [IO.File]::ReadAllText((Join-Path $downloads "Rain Check.log"))
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
     $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
     foreach ($value in 'F001','Overlapped Minecraft','Session overlap unknown') {
@@ -147,7 +147,7 @@ try {
     if ($report -match 'Vape (?:Lite|V4)\.exe' -or $report -notmatch 'Filename lead: .*Slinky Client\.exe') {
         throw 'Expected a filename lead only for the valid PE fixture.'
     }
-    $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Raincake's Checker.log")
+    $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Rain Check.log")
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
     if ($TestReportPath) {
         $target = [IO.Path]::GetFullPath($TestReportPath)
@@ -155,7 +155,7 @@ try {
             $_ -match '^(?:Windows PCA:|Amcache:|Amcache inventory match \| X:\\Checker-Fixtures|  Windows PCA launch at the same path|Removable history:|Removable volume path match|.* \| .*PCA recorded launch at this path)'
         }
         $fixtureLines = $fixtureLines.Replace($workspace,'C:\Checker-Fixtures').Replace($oldRemovablePath,'X:\Checker-Fixtures\game\mods\session-tool.exe')
-        $sample = @("Raincake's Checker - Windows history test", 'Synthetic fixture report. Paths, timestamps, and findings are test data.', '') + $fixtureLines
+        $sample = @("Rain Check - Windows history test", 'Synthetic fixture report. Paths, timestamps, and findings are test data.', '') + $fixtureLines
         $stream = [IO.File]::Open($target,'CreateNew','Write','None')
         try {
             $writer = [IO.StreamWriter]::new($stream,[Text.UTF8Encoding]::new($false),1024,$true)

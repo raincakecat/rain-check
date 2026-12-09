@@ -1,4 +1,4 @@
-# Raincake's Checker reference
+# Rain Check reference
 
 [Quick start](README.md) · [Client coverage](CLIENT-COVERAGE.md)
 
@@ -12,18 +12,18 @@ Use `-ArchiveWorkers 1` for serial JAR inspection or set a worker count up to fo
 
 **Suspicious mods in current instance** lists flagged archives tied to a running game by its loader or JVM records. If a mod ID has one enabled archive and disabled copies, the report shows the enabled archive as the only enabled match on disk. When multiple enabled archives share the ID, the section shows one **Mod ID seen | File unresolved** line for that session. Files ending in `.disabled` can still have disk findings and are marked disabled. Use **Ticket excerpt** for the shareable summary or **Findings that need review** for full paths and supporting records. The excerpt uses basenames, evidence labels, and the strongest reason each file was flagged. Identical file copies share a finding ID and keep separate launch and load records. Each entry gives the path, timestamps, and evidence behind the flag. Exact file matches, specific behavior in code, and verified version hash mismatches appear here. A file match shows what was on disk. A loader or process record can show a launch or load. Whether someone used a feature during a match needs separate evidence.
 
-**Generic review signals** counts routine patterns such as Mixin hooks and gives a short list of filename leads. Run `AccountReport.ps1 -Combined -FullScan -ShowGenericReviewDetails` in PowerShell for per-file details. In the expanded view, byte-identical copies share one evidence block and keep their own paths and launch records.
+**Generic review signals** counts routine patterns such as Mixin hooks and gives a short list of filename leads. Run `RainCheck.ps1 -Combined -FullScan -ShowGenericReviewDetails` in PowerShell for per-file details. In the expanded view, byte-identical copies share one evidence block and keep their own paths and launch records.
 
 Flagged mods have a **Suspected cheat** line, a **Why** line for each listed behavior, and the relevant class or method when available. A catalog match can identify a build while leaving the specific cheat type undetermined. **Result** and **Current instance** show the separate disk and launch evidence.
 
-**Coverage** shows what the scan could read. It summarizes live module, BAM, Sysmon, and bundle checks, plus skipped archives, unavailable official version references, and verified dependencies. Use `AccountReport.ps1 -Combined -ShowCoverageDetails` for paths, verified releases, and routine live module and process-event details. Use `-ShowAllSkippedArchives` for the skipped bundle list.
+**Coverage** shows what the scan could read. It summarizes live module, BAM, Sysmon, and bundle checks, plus skipped archives, unavailable official version references, and verified dependencies. Use `RainCheck.ps1 -Combined -ShowCoverageDetails` for paths, verified releases, and routine live module and process-event details. Use `-ShowAllSkippedArchives` for the skipped bundle list.
 
 ## Compare two scans
 
 Run this in PowerShell from the checkout. Put the older combined report first.
 
 ```powershell
-.\AccountReport.ps1 -CompareReports "C:\Reports\earlier.log","C:\Reports\later.log"
+.\RainCheck.ps1 -CompareReports "C:\Reports\earlier.log","C:\Reports\later.log"
 ```
 
 The comparison uses the findings and coverage recorded in the two reports. It shows changes to reported paths and hashes, along with scanner version and coverage differences.
@@ -36,7 +36,7 @@ For each account, the report gives the latest matching launch, the log path and 
 
 The checker opens the Modrinth database read-only and reads the path, username, and UUID columns. It omits Forge launch arguments from the report and lists offline-style version-3 UUIDs separately. A local launch records a name on the PC. An identity field is needed to distinguish an offline launch, and ownership of an online account or activity on a particular server needs separate evidence.
 
-To record a known rename, put an entry such as `{ "OldName": "CurrentName" }` in `%LOCALAPPDATA%\Raincake's Checker\renames.json`. The alias appears when the old name is in the logs and has no current profile, and the scan verifies the current name. The checker can still read configuration from the old tool folders when there is no copy in the new one.
+To record a known rename, put an entry such as `{ "OldName": "CurrentName" }` in `%LOCALAPPDATA%\Rain Check\renames.json`. The alias appears when the old name is in the logs and has no current profile, and the scan verifies the current name. The checker can still read configuration from the old tool folders when there is no copy in the new one.
 
 ## Mods and tools
 
@@ -97,9 +97,9 @@ Slinky, Drip Lite, Drip X, Entropy launchers, RusherHack, and Future Client can 
 
 </details>
 
-Add trusted hashes to `%LOCALAPPDATA%\Raincake's Checker\hashes.csv`. Use `Name,SHA256,Kind` and set `Kind` to `Jar` or `Standalone`. Optional `Bytes` gives the exact size for first-pass selection. Optional `Source` records where the reference came from. Older CSVs still work. A zero-match report applies to the configured catalog and readable files.
+Add trusted hashes to `%LOCALAPPDATA%\Rain Check\hashes.csv`. Use `Name,SHA256,Kind` and set `Kind` to `Jar` or `Standalone`. Optional `Bytes` gives the exact size for first-pass selection. Optional `Source` records where the reference came from. Older CSVs still work. A zero-match report applies to the configured catalog and readable files.
 
-To check renamed Windows EXEs or DLLs, use `%LOCALAPPDATA%\Raincake's Checker\standalone.csv` with `Name,Publisher,Product,Marker`. Copy the publisher and product from a trusted file. A valid Authenticode signature must match the signer and version fields for a signature match. An optional `Marker` is an ASCII string of 12 to 120 characters. A marker in the first 8 MiB with matching version fields goes to review. Use `-StandaloneRules` to supply another file.
+To check renamed Windows EXEs or DLLs, use `%LOCALAPPDATA%\Rain Check\standalone.csv` with `Name,Publisher,Product,Marker`. Copy the publisher and product from a trusted file. A valid Authenticode signature must match the signer and version fields for a signature match. An optional `Marker` is an ASCII string of 12 to 120 characters. A marker in the first 8 MiB with matching version fields goes to review. Use `-StandaloneRules` to supply another file.
 
 ### Java scripts and resource packs
 
@@ -127,7 +127,7 @@ The checker also reads existing Flight Recorder files declared in Minecraft laun
 
 When the JVM declares an absolute class-load log destination, the checker reads it automatically. An exact archive path and a timestamp during the session can establish a load if one identified JVM owns the log or its recorded PID matches. You can also read an existing log with `-JvmClassLog`. The checker also reads retained Java 8 class-load records from recognized launcher logs or a supplied log. An untimestamped record can name the archive without tying it to the current process. The checker leaves JVM options as they were. [JVM unified logging](https://docs.oracle.com/en/java/javase/22/docs/specs/man/java.html#enable-logging-with-the-jvm-unified-logging-framework)
 
-For a DLL baseline, open one verified clean game and run `AccountReport.ps1 -Combined -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline`. Compare against it with the same `-LiveBaseline` and omit `-RecordLiveBaseline`. Older baselines compare paths. Record a new one to compare file hashes.
+For a DLL baseline, open one verified clean game and run `RainCheck.ps1 -Combined -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline`. Compare against it with the same `-LiveBaseline` and omit `-RecordLiveBaseline`. Older baselines compare paths. Record a new one to compare file hashes.
 
 ### Windows history
 
@@ -135,7 +135,7 @@ The history lookback is seven days for PCA, current-user BAM, Sysmon, and retain
 
 - BAM shows the last retained activity time for each matching executable path. If access is blocked, the checker can elevate a helper for the original user's BAM key. The main scan keeps its permissions. You can decline and read the status in the report, or skip the prompt with `-NoBamPrompt`.
 - PCA shows matching Windows 11 launch records and their timestamps. The ticket excerpt labels PCA matches by path. Process overlap still needs a recorded or observed process interval. UserAssist reports matching current-user shell activity separately. [Windows 11 PCA research](https://www.sygnia.co/blog/new-windows-11-pca-artifact/) · [Microsoft UserAssist guide](https://cdn-dynmedia-1.microsoft.com/is/content/microsoftcorp/microsoft/final/en-us/microsoft-brand/documents/IR-Guidebook-Final.pdf#page=11)
-- Amcache can match a historical executable path by SHA-1 and size. The checker tries a private, read-only snapshot of the modern file-inventory hive when Windows permits it. To use a file-inventory export, pass `-AmcacheCsv` or save it as `%LOCALAPPDATA%\Raincake's Checker\amcache.csv`. AmcacheParser associated and unassociated file exports are supported. The checker reads path, hash, size, and inventory timestamp fields. To add a trusted reference, supply `SHA1` and `Bytes` on a `Standalone` hash catalog row for a file up to 31 MiB. Inventory timestamps and any PCA launch at the same path are shown separately. [AmcacheParser formats](https://github.com/EricZimmerman/AmcacheParser) · [ANSSI Amcache evidence](https://anssi-fr.github.io/dfir-ogre-documentation/built-in-plugins/services-and-applications/amcache_files/)
+- Amcache can match a historical executable path by SHA-1 and size. The checker tries a private, read-only snapshot of the modern file-inventory hive when Windows permits it. To use a file-inventory export, pass `-AmcacheCsv` or save it as `%LOCALAPPDATA%\Rain Check\amcache.csv`. AmcacheParser associated and unassociated file exports are supported. The checker reads path, hash, size, and inventory timestamp fields. To add a trusted reference, supply `SHA1` and `Bytes` on a `Standalone` hash catalog row for a file up to 31 MiB. Inventory timestamps and any PCA launch at the same path are shown separately. [AmcacheParser formats](https://github.com/EricZimmerman/AmcacheParser) · [ANSSI Amcache evidence](https://anssi-fr.github.io/dfir-ogre-documentation/built-in-plugins/services-and-applications/amcache_files/)
 - Prefetch can supply retained launch times. When downloads are enabled and there are candidates, the checker downloads and verifies the pinned parser and scans temporary copies. It can ask to elevate a read-only helper for matching files. The parser runs in the original session. `-NoPrefetchPrompt` skips the prompt. Administrator CMD can read files directly where Windows permits it. Executable names without a path appear as filename leads. The checker also looks for Doomsday archive names referenced by retained `java.exe` and `javaw.exe` Prefetch records. A path is a review lead, and the retained Java run time does not date the file reference. [PECmd](https://github.com/EricZimmerman/PECmd)
 - If Sysmon had already recorded the events, the checker can report module loads, remote threads, and process access. A historical DLL load needs process-start and module-load events with the same process GUID. A recorded SHA-256 can match the catalog. Process access can identify a source by its recorded hash or yield a filename lead. Event 25 adds a review entry when the recorded process image change matches a Minecraft process start by GUID. Event 2 records creation timestamp changes for tracked files. A missing Sysmon event channel leaves historical Sysmon checks unavailable. The checker still uses the other sources it can read. [Sysmon events](https://learn.microsoft.com/en-us/windows/security/operating-system-security/sysmon/sysmon-events)
 - Service history shows startup type and state for Event Log, SysMain, PCA, and standard Sysmon services. It lists retained startup changes from System event 7040 and clears of the System, Sysmon, and Security logs. **Disabled service review** shows the last recorded disable, whether it is still disabled, and which evidence may be affected. If the history has no date for the change, the report says **Unknown**. [Service startup changes](https://research.splunk.com/sources/91738e9e-d112-41c9-b91b-e5868d8993d9/) · [System log clear events](https://dfirhub.com/eventlogs/system/104) · [Security audit log clear events](https://learn.microsoft.com/previous-versions/windows/it-pro/windows-10/security/threat-protection/auditing/event-1102)
@@ -143,7 +143,7 @@ The history lookback is seven days for PCA, current-user BAM, Sysmon, and retain
 
 The full scan samples retained NTFS change journal records when Windows permits volume access. It reports matching rename and deletion records by filename and volume. When a parent file reference matches a currently inspected mod directory, the report includes the corresponding path. Retained rename records can be paired by file ID when they fall close together. The parent path is resolved at scan time. The sample is bounded to the last 32 MiB of each journal, 64 read batches, and 100 matches per drive. Access denied means an administrator run may be needed. These records describe file changes. [Microsoft USN journal reference](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_read_usn_journal)
 
-For imported file history, save `%LOCALAPPDATA%\Raincake's Checker\file-history.csv` or pass it with `-FileHistoryCsv`. Use `Timestamp,Action,Path,PreviousPath` and format the time as ISO 8601 with a UTC offset or `Z`. Use `Renamed`, `Deleted`, or `Created` for `Action`. For a rename, put the destination in `Path` and the original in `PreviousPath`. An optional `VolumeSerial` column accepts the eight-digit hexadecimal file-system serial. The checker can also use a validated single-volume Prefetch record with a matching executable reference. If one mounted removable volume has that serial and the same relative path has a finding, the report shows both paths.
+For imported file history, save `%LOCALAPPDATA%\Rain Check\file-history.csv` or pass it with `-FileHistoryCsv`. Use `Timestamp,Action,Path,PreviousPath` and format the time as ISO 8601 with a UTC offset or `Z`. Use `Renamed`, `Deleted`, or `Created` for `Action`. For a rename, put the destination in `Path` and the original in `PreviousPath`. An optional `VolumeSerial` column accepts the eight-digit hexadecimal file-system serial. The checker can also use a validated single-volume Prefetch record with a matching executable reference. If one mounted removable volume has that serial and the same relative path has a finding, the report shows both paths.
 
 The checker lists extra NTFS streams for up to 100 flagged files and skips the normal Windows download marker. It checks streams up to 4 MiB against the hash catalog and marks unfamiliar streams for review.
 
@@ -155,11 +155,11 @@ With Java 17 or later, the checker uses a hash-verified [Vineflower](https://vin
 
 If the source shows a condition guarding an action, the finding names the class and describes the condition. Examples include an offhand or health check before an inventory action, or a packet type check before cancellation or replacement. Obfuscation and actions split across classes can require manual review. The report also lists skipped bytecode, missing Java, and decompiler failures.
 
-The scan deletes the reconstructed source by default. Add `-KeepReviewZip` to `AccountReport.ps1 -Combined` to save it in Downloads or use `-NoDecompile` to skip this step. [CFR](https://github.com/jdc-cfr/jdc-cfr) and [`javap`](https://docs.oracle.com/en/java/javase/21/docs/specs/man/javap.html) can give a second view.
+The scan deletes the reconstructed source by default. Add `-KeepReviewZip` to `RainCheck.ps1 -Combined` to save it in Downloads or use `-NoDecompile` to skip this step. [CFR](https://github.com/jdc-cfr/jdc-cfr) and [`javap`](https://docs.oracle.com/en/java/javase/21/docs/specs/man/javap.html) can give a second view.
 
 ## Verify a report
 
-The console prints the full-file `SHA-256`, including the footer. Compare it with `certutil -hashfile "C:\path\to\Raincake's Checker.log" SHA256`. Keep the console hash from a trusted run if you need to check the shared log later. The read-only attribute prevents ordinary writes, and the file owner can remove it or save another copy.
+The console prints the full-file `SHA-256`, including the footer. Compare it with `certutil -hashfile "C:\path\to\Rain Check.log" SHA256`. Keep the console hash from a trusted run if you need to check the shared log later. The read-only attribute prevents ordinary writes, and the file owner can remove it or save another copy.
 
 The console and footer also print `SHA-256 (report content)`. It covers every byte before the last line, including the preceding line ending. Anyone who can replace the report can replace its embedded hash. A CMD run shows the pinned scanner commit, and a direct PowerShell run shows the script's SHA-256. The mods section records a hash of the catalog, reference hashes, and standalone metadata rules. The end of the report shows how long each scan phase took and how many archive analyses and log reads were reused within the run.
 

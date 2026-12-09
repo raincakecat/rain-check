@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 if (-not ($IsLinux -or $IsMacOS)) { throw 'Run this test on Linux or macOS.' }
-$scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'AccountReport.ps1'
-$scratch = [IO.Directory]::CreateTempSubdirectory('raincake-portable-')
+$scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'RainCheck.ps1'
+$scratch = [IO.Directory]::CreateTempSubdirectory('rain-check-portable-')
 try {
     $game = Join-Path $scratch.FullName 'Moved Minecraft'
     $logs = Join-Path $game 'logs'
@@ -33,7 +33,7 @@ try {
     $archiveUri = [UriBuilder]::new('file','',-1,$loggedArchive).Uri.AbsoluteUri
     "[Loaded PortableFixture from $archiveUri]" | Set-Content -LiteralPath $classLog
     & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download -JvmClassLog $classLog
-    $path = Join-Path $download "Raincake's Checker.log"
+    $path = Join-Path $download "Rain Check.log"
     $report = Get-Content -LiteralPath $path -Raw
     foreach ($expected in 'PortableIGN', 'latest.log:3', 'e81444539cb34edb8723d815c55d069a', 'Wurst (mod ID)', 'Loader listed wurst', 'Platform coverage',
         'Archives referenced by logs: 1 added to inspection', 'Java 8 class-load log names this archive for PortableFixture', $outside) {
@@ -48,7 +48,8 @@ try {
     $launcher = Join-Path (Split-Path -Parent $scanner) 'run.sh'
     $launcherDownloads = Join-Path $scratch.FullName 'Launcher Downloads'
     & bash $launcher -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $launcherDownloads
-    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath (Join-Path $launcherDownloads "Raincake's Checker.log"))) {
+    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath (Join-Path $launcherDownloads 'Rain Check.log')) -or
+        -not (Test-Path -LiteralPath (Join-Path $launcherDownloads 'Rain Check.html'))) {
         throw 'The portable launcher failed to save the report.'
     }
     'PASS: account evidence, JAR catalog, launch evidence, local report permissions, and the GitHub launcher.'

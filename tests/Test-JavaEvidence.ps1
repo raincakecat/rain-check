@@ -1,8 +1,8 @@
 # Windows PowerShell or PowerShell 7, plus a JDK with javac.
 $ErrorActionPreference = 'Stop'
-$scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'AccountReport.ps1'
+$scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'RainCheck.ps1'
 $javac = (Get-Command javac.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-$workspace = Join-Path ([IO.Path]::GetTempPath()) ('Raincake Java Evidence ' + [guid]::NewGuid().ToString('N'))
+$workspace = Join-Path ([IO.Path]::GetTempPath()) ('Rain Check Java Evidence ' + [guid]::NewGuid().ToString('N'))
 $game = Join-Path $workspace 'Moved Instance'
 $mods = Join-Path $game 'mods'
 $logs = Join-Path $game 'logs'
@@ -317,7 +317,7 @@ function Get-Process {
 }
 
 & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt | Out-Null
-$reportPath = Join-Path $downloads "Raincake's Checker.log"
+$reportPath = Join-Path $downloads "Rain Check.log"
 $report = Get-Content -LiteralPath $reportPath -Raw
 $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
 $html = Get-Content -LiteralPath $htmlPath -Raw
@@ -387,7 +387,7 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
 & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails | Out-Null
-$expandedPath = Join-Path $expandedDownloads "Raincake's Checker.log"
+$expandedPath = Join-Path $expandedDownloads "Rain Check.log"
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
 foreach ($expected in @(
     '@Inject target send(Ljava/lang/Object;)V, send at HEAD in Lnet/minecraft/network/ClientConnection;',
@@ -402,7 +402,7 @@ if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\
 }
 $movedPath = Join-Path $outside 'moved-copy.jar'
 $comparedPath = Join-Path $downloads 'comparison-fixture.log'
-[IO.File]::WriteAllText($comparedPath,$report.Replace("  Path: $jvmOnly","  Path: $movedPath"))
+[IO.File]::WriteAllText($comparedPath,($report -replace '(?m)^Rain Check(?=\r?$)',"Raincake's Checker").Replace("  Path: $jvmOnly","  Path: $movedPath"))
 $comparison = (& $scanner -CompareReports $reportPath,$comparedPath) -join [Environment]::NewLine
 if ($comparison -notmatch 'Same hash at another reported path' -or -not $comparison.Contains("$jvmOnly -> $movedPath")) {
     throw 'Report comparison did not preserve the original finding IDs and match the moved path by hash.'
@@ -410,11 +410,23 @@ if ($comparison -notmatch 'Same hash at another reported path' -or -not $compari
 $tokens = $null
 $parseErrors = $null
 $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-ReportSection','New-HtmlScanReport') {
+foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath') {
     $definition = $scannerAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     },$true)
     . ([scriptblock]::Create($definition.Extent.Text))
+}
+$configHome = Join-Path $workspace 'config'
+$productName = 'Rain Check'
+$currentConfig = Join-Path $configHome 'Rain Check/renames.json'
+$priorConfig = Join-Path $configHome "Raincake's Checker/renames.json"
+$olderConfig = Join-Path $configHome 'Rains Alt Checker/renames.json'
+foreach ($path in $olderConfig, $priorConfig, $currentConfig) {
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    [IO.File]::WriteAllText($path, '{}')
+    if ((Get-CheckerConfigPath 'renames.json' 'Rains Alt Checker') -ne $path) {
+        throw "Rain Check did not prefer the latest available configuration."
+    }
 }
 $markupFixture = '<img src="https://example.invalid/fixture" onerror="alert(1)">'
 $encodedFixture = [Net.WebUtility]::HtmlEncode($markupFixture)
@@ -454,7 +466,7 @@ foreach ($path in $launcherLogs) {
 }
 $diagnostic = Join-Path $workspace 'JAR Diagnostic'
 & $scanner -Combined -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
-$drilldown = Get-Content -LiteralPath (Join-Path $diagnostic "Raincake's Checker - JAR inspection.log") -Raw
+$drilldown = Get-Content -LiteralPath (Join-Path $diagnostic "Rain Check - JAR inspection.log") -Raw
 if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
     $drilldown -notmatch 'mod entrypoint reaches decrypted class definition' -or
     $drilldown -match 'duplicate-id\.jar|Minecraft accounts') { throw 'Single-file inspection did not stay scoped to the selected JAR.' }
@@ -462,7 +474,7 @@ if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
 $itemFixture = New-FixtureArchive 'item-behavior.jar' 'ItemBehaviorFixture' 'fixture-items'
 $itemReport = Join-Path $workspace 'Item Diagnostic'
 & $scanner -Combined -Offline -InspectJar $itemFixture -DownloadsDirectory $itemReport | Out-Null
-$itemEvidence = Get-Content -LiteralPath (Join-Path $itemReport "Raincake's Checker - JAR inspection.log") -Raw
+$itemEvidence = Get-Content -LiteralPath (Join-Path $itemReport "Rain Check - JAR inspection.log") -Raw
 foreach ($pattern in 'end crystal item check.*ItemBehaviorFixture\.place',
     'end crystal entity check.*ItemBehaviorFixture\.breakCrystal',
     'elytra and chest-slot checks.*ItemBehaviorFixture\.armor',
@@ -478,7 +490,7 @@ if ($itemEvidence -match 'elytra and chest-slot checks.*ItemBehaviorFixture\.dis
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
     if ($resolved -and $resolved.FullName -eq $workspace -and $resolved.Parent.FullName -eq $temp -and
-        $resolved.Name -match '^Raincake Java Evidence [0-9a-f]{32}$' -and
+        $resolved.Name -match '^Rain Check Java Evidence [0-9a-f]{32}$' -and
         -not ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Remove-Item -LiteralPath $resolved.FullName -Recurse -Force
     }

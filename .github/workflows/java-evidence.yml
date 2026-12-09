@@ -1,11 +1,11 @@
-name: Java evidence regression
+name: Rain Check regression
 
 on:
   workflow_dispatch:
   push:
-    paths: [AccountReport.ps1, 'tests/**', .github/workflows/java-evidence.yml]
+    paths: [RainCheck.ps1, run.cmd, run.sh, 'tests/**', .github/workflows/java-evidence.yml]
   pull_request:
-    paths: [AccountReport.ps1, 'tests/**', .github/workflows/java-evidence.yml]
+    paths: [RainCheck.ps1, run.cmd, run.sh, 'tests/**', .github/workflows/java-evidence.yml]
 
 permissions:
   contents: read

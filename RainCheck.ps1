@@ -38,7 +38,7 @@ if ($CompareReports) {
         $file = Get-Item -LiteralPath $ReportPath
         if ($file.PSIsContainer -or $file.Length -gt 32MB) { throw "Expected a checker log up to 32 MiB: $ReportPath" }
         $reportText = [IO.File]::ReadAllText($file.FullName)
-        if ($reportText -notmatch "(?m)^Raincake's Checker\r?$" -or
+        if ($reportText -notmatch "(?m)^(?:Rain Check|Raincake's Checker)\r?$" -or
             $reportText -notmatch '(?m)^Findings that need review \(\d+\)\r?$') { throw "Expected a combined checker report: $ReportPath" }
         $findings = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
         $coverage = [Collections.Generic.List[string]]::new()
@@ -137,7 +137,7 @@ $interactive = -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
 $progressSection = ''
-$productName = "Raincake's Checker"
+$productName = "Rain Check"
 $scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
 $testWindow = (Get-Date).AddMinutes(-$TestWindowMinutes)
 $timeline = @{}
@@ -350,7 +350,7 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 }
 
 Write-Host ''
-$title = if ($InspectJar) { "$productName - JAR inspection" } elseif ($Combined) { $productName } elseif ($CheatScan) { 'Rains Cheat Finder' } else { 'Rains Alt Checker' }
+$title = if ($InspectJar) { "$productName - JAR inspection" } elseif ($Combined) { $productName } elseif ($CheatScan) { "$productName - Mods and tools" } else { "$productName - Minecraft accounts" }
 $frame = '  +' + ('-' * ($title.Length + 4)) + '+'
 Write-Host $frame -ForegroundColor DarkCyan
 Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
@@ -371,8 +371,10 @@ if (-not $DownloadsDirectory) {
 function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
     $currentPath = Join-Path (Join-Path $configHome $productName) $FileName
     if (Test-Path -LiteralPath $currentPath -PathType Leaf) { return $currentPath }
-    $legacyPath = Join-Path (Join-Path $configHome $LegacyFolder) $FileName
-    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { return $legacyPath }
+    foreach ($folder in "Raincake's Checker", $LegacyFolder) {
+        $legacyPath = Join-Path (Join-Path $configHome $folder) $FileName
+        if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { return $legacyPath }
+    }
     $currentPath
 }
 
@@ -639,7 +641,7 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         if ($LASTEXITCODE) { throw 'The report was saved, but its permissions could not be set.' }
     }
     $htmlSaved = $false
-    $htmlTemp = Join-Path $DownloadsDirectory ('.raincakes-report-' + [guid]::NewGuid().ToString('N') + '.tmp')
+    $htmlTemp = Join-Path $DownloadsDirectory ('.rain-check-report-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         $html = New-HtmlScanReport $ReportName $Report $name $fingerprint $HtmlEvidence
         [IO.File]::WriteAllText($htmlTemp, $html, $encoding)
@@ -731,14 +733,14 @@ function Resolve-ConfiguredDirectory([string]$Path) {
 }
 
 function Initialize-CheckerSqlite {
-    if (-not ('RainsAltChecker.SettingsDatabase' -as [type])) {
+    if (-not ('RainCheck.SettingsDatabase' -as [type])) {
         $sqliteSource = @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace RainsAltChecker {
+namespace RainCheck {
     public static class SettingsDatabase {
         [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
@@ -823,7 +825,7 @@ if (-not $InspectJar -and -not $PSBoundParameters.ContainsKey('MinecraftDirector
                 $database = Join-Path $root 'app.db'
                 if (-not (Test-Path -LiteralPath $database -PathType Leaf)) { continue }
                 try {
-                    foreach ($customDir in [RainsAltChecker.SettingsDatabase]::Paths($database)) {
+                    foreach ($customDir in [RainCheck.SettingsDatabase]::Paths($database)) {
                         if ($customDir) {
                             $configured = Resolve-ConfiguredDirectory $customDir
                             if ($configured) { $instanceRoots.Add((Join-Path $configured 'profiles')) }
@@ -833,7 +835,7 @@ if (-not $InspectJar -and -not $PSBoundParameters.ContainsKey('MinecraftDirector
                 } catch { $issues.Add('A Modrinth custom instance path could not be read.') }
                 if ($CheatScan -and -not $Combined) { continue }
                 try {
-                    $profiles = [RainsAltChecker.SettingsDatabase]::Profiles($database)
+                    $profiles = [RainCheck.SettingsDatabase]::Profiles($database)
                     for ($index = 0; $index -lt $profiles.Length; $index += 2) {
                         $id = [guid]::Empty
                         if ($profiles[$index] -cmatch '^[A-Za-z0-9_]{1,16}$' -and [guid]::TryParse($profiles[$index + 1], [ref]$id) -and $id -ne [guid]::Empty) {
@@ -1060,7 +1062,7 @@ function Get-DriveReadLimits {
 }
 if ($FullScan -and $windowsHost) {
     $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
-    if (-not ('RainsAltChecker.DriveSearch' -as [type])) {
+    if (-not ('RainCheck.DriveSearch' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Concurrent;
@@ -1071,7 +1073,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 
-namespace RainsAltChecker {
+namespace RainCheck {
     public sealed class DriveSearch {
         private const int BasicFileInfo = 1;
         private const int MatchNames = 0;
@@ -1220,7 +1222,7 @@ namespace RainsAltChecker {
 }
 '@
     }
-    $scanner = [RainsAltChecker.DriveSearch]::new()
+    $scanner = [RainCheck.DriveSearch]::new()
     $scanner.IncludeModFolders = [bool]$CheatScan
     if ($CheatScan) {
         $candidateSizes = @($shippedSignatures.Values | Where-Object Bytes | ForEach-Object Bytes) + @($configuredSignatures.Values | Where-Object Bytes | ForEach-Object Bytes)
@@ -1254,14 +1256,14 @@ if ($CheatScan) {
         $issues = [Collections.Generic.List[string]]::new()
     }
     if ($driveMacroLimit) { $issues.Add('AutoHotkey drive discovery reached the 4,096-file limit.') }
-    if (-not ('RainsAltChecker.JavaArguments' -as [type])) {
+    if (-not ('RainCheck.JavaArguments' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace RainsAltChecker {
+namespace RainCheck {
     public static class JavaArguments {
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr CommandLineToArgvW(string command, out int count);
@@ -1390,7 +1392,7 @@ namespace RainsAltChecker {
         $unavailable = 0
         $attempts = 0
         $expand = $true
-        foreach ($arg in ([RainsAltChecker.JavaArguments]::FromCommandLine($Command) | Select-Object -Skip 1)) {
+        foreach ($arg in ([RainCheck.JavaArguments]::FromCommandLine($Command) | Select-Object -Skip 1)) {
             if ($expand -and $arg.StartsWith('@') -and -not $arg.StartsWith('@@')) {
                 $attempts++
                 $path = if ($attempts -le 8) { Get-LocalJavaPath $arg.Substring(1).Replace('/','\') }
@@ -1399,7 +1401,7 @@ namespace RainsAltChecker {
                 try {
                     $reader = [IO.StreamReader]::new([IO.File]::OpenRead($path))
                     if ($reader.BaseStream.Length -gt 256KB) { throw 'Argument file exceeds the read limit.' }
-                    $tokens = [RainsAltChecker.JavaArguments]::FromArgumentFile($reader.ReadToEnd())
+                    $tokens = [RainCheck.JavaArguments]::FromArgumentFile($reader.ReadToEnd())
                     $result.AddRange($tokens)
                     $argFiles.Add($path)
                     if ($tokens -ccontains '--disable-@files' -or $tokens -cmatch $javaOptionEndPattern) { $expand = $false }
@@ -1646,7 +1648,7 @@ namespace RainsAltChecker {
                         Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_.LastWriteTime -ge $processStart.AddSeconds(-2) }
                 }
                 $openLogs = @(foreach ($log in ($candidateLogs | Sort-Object LastWriteTime -Descending | Select-Object -First 12)) {
-                    if ([RainsAltChecker.ActiveLog]::HeldByProcess($log.FullName, $gamePid, $processStart.ToFileTimeUtc())) { $log }
+                    if ([RainCheck.ActiveLog]::HeldByProcess($log.FullName, $gamePid, $processStart.ToFileTimeUtc())) { $log }
                 })
                 if ($openLogs.Count -eq 1) {
                     $instance = $openLogs[0].Directory.Parent.FullName
@@ -1808,7 +1810,7 @@ namespace RainsAltChecker {
     }
 
     Add-Type -AssemblyName System.IO.Compression
-    if (-not ('RainsAltChecker.ArchiveIndicators' -as [type])) {
+    if (-not ('RainCheck.ArchiveIndicators' -as [type])) {
         $archiveIndicatorSource = @'
 using System;
 using System.Collections.Generic;
@@ -1822,7 +1824,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
-namespace RainsAltChecker {
+namespace RainCheck {
     public static class ArchiveIndicators {
         [DllImport("advapi32.dll", CharSet = CharSet.Unicode, EntryPoint = "RegLoadAppKeyW")]
         private static extern int RegLoadAppKey(string path, out SafeRegistryHandle key, int access, int options, int reserved);
@@ -3619,7 +3621,7 @@ namespace RainsAltChecker {
         @{ Name = 'MatHax Legacy'; Id = 'mathaxlegacy'; Entry = 'mathax.legacy.client.MatHaxLegacy'; Package = 'mathax/legacy/client/' }
     )
     $classSelectors = [string[]]@($catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } })
-    $classPathIndex = [RainsAltChecker.ArchiveIndicators+ClassPathSelectors]::new($classSelectors)
+    $classPathIndex = [RainCheck.ArchiveIndicators+ClassPathSelectors]::new($classSelectors)
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
     $compiledReferences = @{
@@ -3701,7 +3703,7 @@ namespace RainsAltChecker {
     )
     function Get-MatchingClassSet($Archive) {
         foreach ($reference in $selectedClassReferences) {
-            $digest = [RainsAltChecker.ArchiveIndicators]::SelectedClassDigest($Archive, $reference.Paths)
+            $digest = [RainCheck.ArchiveIndicators]::SelectedClassDigest($Archive, $reference.Paths)
             if ($digest -and $reference.Matches.ContainsKey($digest)) {
                 [pscustomobject]@{ Name = $reference.Matches[$digest]; Digest = $digest; Paths = $reference.Paths }
             }
@@ -3842,7 +3844,7 @@ namespace RainsAltChecker {
         @('Filename',$standaloneNames,$knownArchiveNames,$archiveLeadNames) -join '|'
         foreach ($digest in $compiledReferences.Keys) { @('Compiled classes',$compiledReferences[$digest].Classes,$digest,$compiledReferences[$digest].Name) -join '|' }
         foreach ($digest in $embeddedReferences.Keys) { "Embedded classes|$digest|$($embeddedReferences[$digest])" }
-        foreach ($reference in [RainsAltChecker.ArchiveIndicators]::BehaviorReferenceRows()) { "Rebuilt behavior v1|$reference" }
+        foreach ($reference in [RainCheck.ArchiveIndicators]::BehaviorReferenceRows()) { "Rebuilt behavior v1|$reference" }
         foreach ($reference in $selectedClassReferences) {
             foreach ($digest in $reference.Matches.Keys) { @('Selected classes',$digest,$reference.Matches[$digest],($reference.Paths -join ',')) -join '|' }
         }
@@ -4344,7 +4346,7 @@ namespace RainsAltChecker {
                 $reference = [IO.File]::OpenRead($download)
                 try {
                     $official = [IO.Compression.ZipArchive]::new($reference, 'Read', $true)
-                    try { $fabricReferences[$key] = [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($official) }
+                    try { $fabricReferences[$key] = [RainCheck.ArchiveIndicators]::FabricContentDigest($official) }
                     finally { $official.Dispose() }
                 } finally { $reference.Dispose() }
             } catch { $issues.Add("Fabric reference could not be verified: $artifact $version") }
@@ -4352,7 +4354,7 @@ namespace RainsAltChecker {
         }
         if (-not $fabricReferences[$key]) { return $false }
         try {
-            $Content.FabricVerified = [RainsAltChecker.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key]
+            $Content.FabricVerified = [RainCheck.ArchiveIndicators]::FabricContentDigest($Archive) -ceq $fabricReferences[$key]
             return $Content.FabricVerified
         }
         catch { return $false }
@@ -4378,7 +4380,7 @@ namespace RainsAltChecker {
                         $configuredFolderChecks.Add("Linked target outside local drives: $reportedPath")
                         continue
                     }
-                    $target = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($directory)
+                    $target = [RainCheck.ArchiveIndicators]::LocalDirectoryTarget($directory)
                     if (-not $target -or -not ($systemDrives | Where-Object { $_.Name -eq [IO.Path]::GetPathRoot($target) -and $_.IsReady -and $_.DriveType -in 'Fixed','Removable' })) {
                         $configuredFolderChecks.Add("Unavailable local target: $reportedPath")
                         continue
@@ -4466,9 +4468,9 @@ namespace RainsAltChecker {
             $archiveContentReuse.Hits++
             return $archiveContentCache[$Hash]
         }
-        $digest = if (-not $ExactMatch) { [RainsAltChecker.ArchiveIndicators]::ClassContentDigest($Archive,$compiledClassCounts,$maxFingerprintClasses) }
+        $digest = if (-not $ExactMatch) { [RainCheck.ArchiveIndicators]::ClassContentDigest($Archive,$compiledClassCounts,$maxFingerprintClasses) }
         $content = @{
-            Duplicate = [RainsAltChecker.ArchiveIndicators]::FindDuplicateCodeEntry($Archive, $modMetadataPaths)
+            Duplicate = [RainCheck.ArchiveIndicators]::FindDuplicateCodeEntry($Archive, $modMetadataPaths)
             Digest = $digest
             ClassSet = @(if (-not $ExactMatch -and (-not $digest -or -not $compiledReferences.ContainsKey($digest))) { Get-MatchingClassSet $Archive })
             ClassMatches = $classPathIndex.Find($Archive)
@@ -4491,7 +4493,7 @@ namespace RainsAltChecker {
                 $pendingBytes += $declaredEntry.Length
             }
         }
-        foreach ($entry in [RainsAltChecker.ArchiveIndicators]::PrioritizedBundles($Archive, $DeclaredArchives)) {
+        foreach ($entry in [RainCheck.ArchiveIndicators]::PrioritizedBundles($Archive, $DeclaredArchives)) {
             $location = $Prefix + ($entry.FullName -replace '[\x00-\x1f|]', '_')
             $isDeclared = $DeclaredArchives.Contains($entry.FullName)
             if ($pendingDeclared.ContainsKey($entry.FullName)) {
@@ -4684,7 +4686,7 @@ namespace RainsAltChecker {
                 if (-not $logitechDatabase.PSIsContainer -and -not ($logitechDatabase.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $logitechDatabase.Length -le 32MB) {
                     try {
                         Initialize-CheckerSqlite
-                        $documents = [RainsAltChecker.SettingsDatabase]::LogitechSettings($logitechDatabase.FullName)
+                        $documents = [RainCheck.SettingsDatabase]::LogitechSettings($logitechDatabase.FullName)
                         if (-not $documents.Count -or -not $documents[0]) { throw 'Settings payload is empty or exceeds the read limit.' }
                         $settings = ConvertFrom-Json -InputObject $documents[0] -ErrorAction Stop
                         if (-not $settings.cards -or $settings.cards.cards -isnot [array]) { throw 'Unsupported card format.' }
@@ -4897,7 +4899,7 @@ namespace RainsAltChecker {
         }
         $archivePath = $Path
         if ($windowsHost) {
-            $archivePath = [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($Path)
+            $archivePath = [RainCheck.ArchiveIndicators]::LocalDirectoryTarget($Path)
             if ($archivePath) { $archivePath = Get-LocalJavaPath $archivePath }
         } elseif ($IsMacOS -and $Path -cmatch '^/(var|tmp)/') {
             $alias = '/' + $Matches[1]
@@ -5058,7 +5060,7 @@ namespace RainsAltChecker {
                 $completeResourceListing = $false
                 $readListings = $log.Name -ne 'debug.log'
                 $shareAccounts = $Combined -and $readListings -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768
-                $launchReader = [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
+                $launchReader = [RainCheck.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
                 while ($null -ne ($line = $launchReader.ReadModLine($listing, ($readListings -and -not $completeResourceListing), $originLog, ($dynamicAgentEvidence.Count -lt 30)))) {
                     $lineNumber = $launchReader.LineNumber
                     if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
@@ -5137,7 +5139,7 @@ namespace RainsAltChecker {
                         $resourceTime = $date.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
                         if ($isLatestLog) { $latestLogListings[$root] = $log.FullName }
                         $source = "$($log.FullName):$lineNumber"
-                        foreach ($modId in [RainsAltChecker.ArchiveIndicators+LaunchLogReader]::ReadResourceIds($ids)) {
+                        foreach ($modId in [RainCheck.ArchiveIndicators+LaunchLogReader]::ReadResourceIds($ids)) {
                             $key = "$root|$modId"
                             $latestNeeded = $isLatestLog -and -not $latestLogRecords.ContainsKey($key)
                             $existing = $loaderRecords[$key]
@@ -5211,7 +5213,7 @@ namespace RainsAltChecker {
             $combatCacheStats.Hits++
             return $combatCache[$Hash]
         }
-        $analysis = if ($PreparedAnalysis) { $PreparedAnalysis } else { [RainsAltChecker.ArchiveIndicators]::AnalyzeCombatCode($Archive) }
+        $analysis = if ($PreparedAnalysis) { $PreparedAnalysis } else { [RainCheck.ArchiveIndicators]::AnalyzeCombatCode($Archive) }
         if ($Hash -and $combatCache.Count -lt 64 -and
             $combatCacheStats.Bytes + $analysis.DecodedBytes -le 64MB -and
             $combatCacheStats.Methods + $analysis.MethodCount -le 40000) {
@@ -5244,7 +5246,7 @@ namespace RainsAltChecker {
                     if (-not $queued.Inspect -or $queuedFile.Length -gt 512MB -or
                         $archiveLengths[$queuedFile.Length] -gt 1 -or $libraryHashes[[string]$queuedFile.Length] -or
                         $publisherSizes.Contains($queuedFile.Length) -or $queuedFile.Directory.Parent.Name -eq 'versions') { continue }
-                    $archiveJobs[$queuedFile.FullName] = [RainsAltChecker.ArchiveIndicators+PreparedArchive]::Start($queuedFile.FullName)
+                    $archiveJobs[$queuedFile.FullName] = [RainCheck.ArchiveIndicators+PreparedArchive]::Start($queuedFile.FullName)
                 }
             }
             Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
@@ -5491,7 +5493,7 @@ namespace RainsAltChecker {
                 }
                 $budget = @{ Count = 0; Bytes = [long]0; Inspected = 0; Graph = $null }
                 if ($declaredArchives.Count -and -not $knownLibrary) {
-                    $budget.Graph = [RainsAltChecker.ArchiveIndicators+CombatGraph]::new()
+                    $budget.Graph = [RainCheck.ArchiveIndicators+CombatGraph]::new()
                     $combatAnalysis.AddToGraph($archive,$budget.Graph,'Outer archive')
                 }
                 Inspect-NestedArchives $archive $path '' 1 $budget $declaredArchives
@@ -5568,7 +5570,7 @@ namespace RainsAltChecker {
                     elseif ($signals.Count) { $identified = $true; $review.Add("$($rule.Name) | $($signals -join ', ') | $path") }
                 }
                 if (-not $identified) {
-                    $families = [RainsAltChecker.ArchiveIndicators]::FindModuleFamilies($archive)
+                    $families = [RainCheck.ArchiveIndicators]::FindModuleFamilies($archive)
                     $labels = @(
                         if ($families -band 1) { 'combat' }
                         if ($families -band 2) { 'inventory' }
@@ -5611,7 +5613,7 @@ namespace RainsAltChecker {
     if ($InspectJar) {
         if ($moduleWorker) { $moduleWorker.Dispose() }
         $detail = @(
-            "Raincake's Checker | JAR inspection"
+            "$productName | JAR inspection"
             $buildDescription
             "Path: $($jarToInspect.FullName)"
             if ($diagnosticHash) { "File SHA-256: $diagnosticHash" }
@@ -5693,7 +5695,7 @@ namespace RainsAltChecker {
         $java = Get-Command $(if ($windowsHost) { 'java.exe' } else { 'java' }) -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $java) { $issues.Add('Source review unavailable. Java 17 or later is required.') }
         else {
-            $scratch = Join-Path $tempDirectory ("RainsSource-" + [guid]::NewGuid().ToString('N'))
+            $scratch = Join-Path $tempDirectory ("RainCheckSource-" + [guid]::NewGuid().ToString('N'))
             $tool = Join-Path $scratch 'vineflower.jar'
             $inputZip = Join-Path $scratch 'classes.jar'
             $outputZip = Join-Path $scratch 'source.zip'
@@ -5781,7 +5783,7 @@ namespace RainsAltChecker {
                 $sourceReviews.Insert(0, "Java source reconstructed for $javaFiles selected files.")
                 if ($KeepReviewZip) {
                     [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
-                    $reviewName = if ($Combined) { "$productName Source Review" } else { 'Rains Cheat Review' }
+                    $reviewName = "$productName Source Review"
                     $destination = Join-Path $DownloadsDirectory ("$reviewName " + [guid]::NewGuid().ToString('N').Substring(0,8) + '.zip')
                     [IO.File]::Copy($outputZip, $destination)
                     $sourceReviews.Insert(0, "Decompiled source archive: $destination")
@@ -6137,7 +6139,7 @@ namespace RainsAltChecker {
                 $programRoots = @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'))
                 $trustedRoot = $programRoots | Where-Object { $_ -and $local.StartsWith($_.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase) }
                 if (-not $trustedRoot -or [IO.Path]::GetFileName($local) -ine 'jfr.exe') { continue }
-                if ([RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($local) -ne $local) { continue }
+                if ([RainCheck.ArchiveIndicators]::LocalDirectoryTarget($local) -ne $local) { continue }
                 $version = [Diagnostics.FileVersionInfo]::GetVersionInfo($local)
                 if ($version.OriginalFilename -ine 'jfr.exe' -or $version.ProductName -notmatch '(?i)\b(?:Java|OpenJDK|JDK)\b') { continue }
                 $signature = Get-AuthenticodeSignature -LiteralPath $local -ErrorAction Stop
@@ -6153,7 +6155,7 @@ namespace RainsAltChecker {
                     $path = Get-LocalJavaPath $item.FullName
                     if (-not $path -or $item.PSIsContainer -or $item.Extension -ine '.jfr' -or $item.Length -gt 64MB -or
                         $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
-                        [RainsAltChecker.ArchiveIndicators]::LocalDirectoryTarget($path) -ne $path) { throw 'Unsupported JFR path or size.' }
+                        [RainCheck.ArchiveIndicators]::LocalDirectoryTarget($path) -ne $path) { throw 'Unsupported JFR path or size.' }
                     $events = @(Read-JfrAgentEvents $jfrTool $path)
                     $readCount++
                     $metadata = @($events | Where-Object type -eq 'jdk.JVMInformation' | ForEach-Object { "$($_.values.pid)|$($_.values.jvmStartTime)" } | Sort-Object -Unique)
@@ -6240,7 +6242,7 @@ namespace RainsAltChecker {
     $interpreterPattern = '(?:^|\\)AutoHotkey(?:U32|U64|A32|32|64|UX)?\.exe$'
     function Add-MacroLaunch([string]$Image, [string]$Command, [string]$WorkingDirectory, [datetime]$At, [string]$Source) {
         if (-not $macroPaths.Count -or $Image -notmatch $interpreterPattern -or -not $Command -or $At -gt (Get-Date).AddMinutes(5)) { return }
-        $argv = [RainsAltChecker.JavaArguments]::FromCommandLine($Command)
+        $argv = [RainCheck.JavaArguments]::FromCommandLine($Command)
         for ($index=1; $index -lt $argv.Count; $index++) {
             $arg = $argv[$index]
             if ($arg -match '^/(?:validate|iLib|launch|run)(?:$|[ =])') { return }
@@ -6336,7 +6338,7 @@ namespace RainsAltChecker {
         }
     }
     function Read-AmcacheHive([string]$SourcePath) {
-        $scratch = Join-Path $tempDirectory ('Raincake-Amcache-' + [guid]::NewGuid() + '.hve')
+        $scratch = Join-Path $tempDirectory ('RainCheck-Amcache-' + [guid]::NewGuid() + '.hve')
         $hive = $null
         $filesKey = $null
         try {
@@ -6352,7 +6354,7 @@ namespace RainsAltChecker {
                     }
                 } finally { $copy.Dispose() }
             } finally { $source.Dispose() }
-            $handle = [RainsAltChecker.ArchiveIndicators]::OpenAppHive($scratch)
+            $handle = [RainCheck.ArchiveIndicators]::OpenAppHive($scratch)
             try {
                 $hive = [Microsoft.Win32.RegistryKey]::FromHandle($handle)
                 $filesKey = $hive.OpenSubKey('Root\InventoryApplicationFile')
@@ -6368,7 +6370,7 @@ namespace RainsAltChecker {
                         $sha1 = $Matches.sha1
                         $path = [string]$key.GetValue('LowerCaseLongPath')
                         if (-not $inventoryReferences.ContainsKey("$sha1|$size") -and -not $inventoryEvidence.ContainsKey($path)) { continue }
-                        $lastWrite = [RainsAltChecker.ArchiveIndicators]::RegistryLastWrite($key.Handle)
+                        $lastWrite = [RainCheck.ArchiveIndicators]::RegistryLastWrite($key.Handle)
                         Add-AmcacheInventory @{ FullPath=$path; SHA1=$sha1; Size=$size; LastModified=$(if ($lastWrite) { $lastWrite.ToString('o') }) } 'Amcache hive snapshot'
                     } finally { $key.Dispose() }
                 }
@@ -6436,7 +6438,7 @@ namespace RainsAltChecker {
     $usnStatus = [Collections.Generic.List[string]]::new()
     if ($FullScan) {
         try {
-            if (-not ('RainsAltChecker.NtfsHistory' -as [type])) {
+            if (-not ('RainCheck.NtfsHistory' -as [type])) {
                 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -6447,7 +6449,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
-namespace RainsAltChecker {
+namespace RainCheck {
     public static class NtfsHistory {
         private const uint QueryJournal = 0x000900f4, ReadJournal = 0x000900bb;
         private const uint FileDelete = 0x200, RenameOld = 0x1000, RenameNew = 0x2000;
@@ -6600,7 +6602,7 @@ namespace RainsAltChecker {
                 if (-not $drive.IsReady -or $drive.DriveType -notin 'Fixed','Removable') { continue }
                 try {
                     if ($drive.DriveFormat -ne 'NTFS') { continue }
-                    $records = @([RainsAltChecker.NtfsHistory]::Read($drive.Name,$since.ToUniversalTime(),$knownUsnNames,$standaloneNames,$knownArchiveNames,$journalDirectories))
+                    $records = @([RainCheck.NtfsHistory]::Read($drive.Name,$since.ToUniversalTime(),$knownUsnNames,$standaloneNames,$knownArchiveNames,$journalDirectories))
                     $usnStatus.Add("$($drive.Name) sampled ($($records.Count) matches)")
                     foreach ($entry in $records) {
                         $resolution = if ($entry.Path) { 'parent matched an inspected directory' } else { 'filename lead' }
@@ -6669,7 +6671,7 @@ namespace RainsAltChecker {
     }
 
     function Read-ProtectedPrefetch([string[]]$ExeNames) {
-        $pipeName = 'RaincakePrefetch-' + [guid]::NewGuid().ToString('N')
+        $pipeName = 'RainCheckPrefetch-' + [guid]::NewGuid().ToString('N')
         $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
         try { $user = $identity.User } finally { $identity.Dispose() }
         $acl = [IO.Pipes.PipeSecurity]::new()
@@ -6840,7 +6842,7 @@ try {
             if (-not $snapshot.Candidates) { return "No matching Prefetch files found$access.$filterNote" }
             if (-not $snapshot.Records.Count) { return "Matching Prefetch files could not be read within the scan limits$access.$filterNote" }
             $stage = 'preparing temporary files'
-            $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('Raincake-Prefetch-' + [guid]::NewGuid().ToString('N')))).FullName
+            $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('RainCheck-Prefetch-' + [guid]::NewGuid().ToString('N')))).FullName
             $inputDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'input')).FullName
             $zipPath = Join-Path $scratch 'parser.zip'
             $exe = Join-Path $scratch 'PECmd.exe'
@@ -6924,7 +6926,7 @@ try {
         finally {
             $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
             if ($scratch -and $scratch.StartsWith($tempRoot,[StringComparison]::OrdinalIgnoreCase) -and
-                [IO.Path]::GetFileName($scratch) -match '^Raincake-Prefetch-[a-f0-9-]{36}$') {
+                [IO.Path]::GetFileName($scratch) -match '^RainCheck-Prefetch-[a-f0-9-]{36}$') {
                 Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue
             }
         }
@@ -7022,7 +7024,7 @@ try {
         $result
     }
     function Read-ElevatedBam([string]$UserSid) {
-        $pipeName = 'RainsBam-' + [guid]::NewGuid().ToString('N')
+        $pipeName = 'RainCheckBam-' + [guid]::NewGuid().ToString('N')
         $acl = [IO.Pipes.PipeSecurity]::new()
         foreach ($sid in $UserSid,'S-1-5-32-544') {
             $identity = [Security.Principal.SecurityIdentifier]::new($sid)
@@ -7098,7 +7100,7 @@ try {
         $driveMap = @{}
         foreach ($drive in $systemDrives | Where-Object DriveType -eq 'Fixed') {
             $letter = $drive.Name.TrimEnd('\')
-            $device = [RainsAltChecker.ArchiveIndicators]::DevicePath($letter)
+            $device = [RainCheck.ArchiveIndicators]::DevicePath($letter)
             if ($device) { $driveMap[$device] = $letter }
         }
         if ($bam.Read) {
@@ -7187,7 +7189,7 @@ try {
                 $guid = $data['ProcessGuid']
                 $recordedGame = $false
                 if ($image -match '\\javaw?\.exe$' -and $data['CommandLine']) {
-                    $recordedArgs = @([RainsAltChecker.JavaArguments]::FromCommandLine($data['CommandLine']) | Select-Object -Skip 1)
+                    $recordedArgs = @([RainCheck.JavaArguments]::FromCommandLine($data['CommandLine']) | Select-Object -Skip 1)
                     $target = [Array]::IndexOf($recordedArgs,'--launchTarget')
                     $recordedGame = [bool]($recordedArgs -cmatch $clientEntryPattern) -or
                         ($target -ge 0 -and $recordedArgs[$target + 1] -in 'forgeclient','neoforgeclient','fmlclient') -or

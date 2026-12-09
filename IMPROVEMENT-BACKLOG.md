@@ -1,4 +1,4 @@
-# Raincake’s Checker backlog
+# Rain Check backlog
 
 The checker runs from one command and writes a local report. These items are candidates for passive checks built into the scanner. Findings should name the source, what it recorded, and the time when the source supports one. Windows-only evidence should have a clear coverage status.
 
