@@ -472,7 +472,7 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
         if ($sectionLines.Count) { $sectionLines; '' }
     })
     if ($coverage.Count) { $sections.coverage = 'Coverage' }
-    if (-not $Evidence.Count) { $sections.diagnostic = 'Inspection details' }
+    if (-not ($Evidence.ContainsKey('Findings') -or $Evidence.Accounts -or $sections.Contains('bans'))) { $sections.diagnostic = 'Inspection details' }
     $style = @'
 :root {
   color-scheme: dark;
@@ -486,6 +486,8 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
   --mono: ui-monospace, Consolas, "Liberation Mono", monospace;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { scrollbar-gutter: stable; }
 body { margin: 0; background: var(--page); color: var(--text); font: 15px/1.55 system-ui, sans-serif; }
 a { color: inherit; text-underline-offset: .2em; }
 a:hover { text-decoration-thickness: 2px; }
@@ -498,9 +500,14 @@ header { grid-column: 1 / -1; display: flex; justify-content: space-between; ali
 h1, h2, p { margin: 0; }
 h1 { font-size: 1.5rem; font-weight: 650; line-height: 1.25; }
 .meta { color: var(--muted); font: .75rem/1.65 var(--mono); }
-.report-nav { align-self: start; display: grid; margin-top: 1.25rem; font-size: .8125rem; border-right: 1px solid var(--edge); padding-right: 1rem; }
-.report-nav a { color: var(--muted); padding-block: .28rem; text-decoration: none; }
-.report-nav a:hover, .report-nav a:focus-visible { color: var(--text); text-decoration: underline; }
+.report-nav { position: sticky; top: .75rem; align-self: start; margin-top: 1.25rem; font-size: .8125rem; border-right: 1px solid var(--edge); padding-right: 1rem; z-index: 1; }
+.report-nav .desktop-nav { display: grid; }
+.report-nav .section-menu { display: none; }
+.report-nav a { color: var(--muted); padding-block: .35rem; text-decoration: none; }
+.report-nav a:hover, .report-nav a:focus-visible, .report-nav a[aria-current="page"] { color: var(--text); text-decoration: underline; }
+.report-nav a[aria-current="page"] { font-weight: 650; }
+.report-nav a[href="#top"] { display: none; }
+html[data-navigation] .report-nav a[href="#top"] { display: inline-block; }
 main { min-width: 0; padding-bottom: 1.65rem; }
 section { margin-top: 1.4rem; scroll-margin-top: .85rem; }
 h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5rem; }
@@ -510,6 +517,10 @@ h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5
 .current-row .id { margin-inline-end: .35rem; }
 .current-row a { overflow-wrap: anywhere; }
 .current-row time { color: var(--muted); }
+.overview { max-width: 48rem; }
+.overview dt, .overview dd { padding-block: .35rem; border-bottom: 1px solid var(--edge); }
+.overview dd { color: var(--text); }
+.overview .note { margin-block: .55rem; }
 .status, .note { color: var(--muted); }
 .note { font-size: .875rem; }
 .ban-record { border-bottom: 1px solid var(--edge); padding-block: .8rem; overflow-wrap: anywhere; }
@@ -537,8 +548,14 @@ pre { white-space: pre-wrap; margin: .75rem 0 0; padding-top: .65rem; border-top
 footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: .75rem 1.5rem; color: var(--muted); font-size: .8125rem; }
 @media (max-width: 715px) {
   .report { display: block; }
-  .report-nav { display: flex; flex-wrap: wrap; gap: 0 .85rem; border-right: 0; border-bottom: 1px solid var(--edge); margin: 0; padding: .35rem 0; }
-  .report-nav a { padding-block: .15rem; }
+  .report-nav { top: 0; border: 0; border-bottom: 1px solid var(--edge); margin: 0; padding: .3rem 0; background: var(--page); }
+  .report-nav .desktop-nav { display: flex; flex-wrap: wrap; gap: 0 .85rem; }
+  html[data-navigation] .report-nav .desktop-nav { display: none; }
+  html[data-navigation] .report-nav .section-menu { display: block; border: 0; }
+  .section-menu summary { cursor: pointer; padding: .45rem .25rem; }
+  .section-menu summary span { color: var(--muted); margin-inline-start: .45rem; }
+  .section-menu div { display: flex; flex-wrap: wrap; gap: 0 1rem; padding-inline: .25rem; }
+  section, .finding-list details { scroll-margin-top: 3.4rem; }
 }
 @media (max-width: 480px) {
   .column-labels { display: none; }
@@ -552,39 +569,158 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
   dl { grid-template-columns: minmax(0, 1fr); gap: .1rem; }
   dd { margin-bottom: .38rem; }
 }
-.more { cursor: pointer; padding: .45rem 0; }
 .evidence > pre:only-child { border: 0; padding-top: 0; margin: 0; }
 .evidence:target { outline: 1px solid var(--strong-edge); outline-offset: -1px; }
-@supports selector(:has(*)) {
-  main:has(> section:target, > section :target) > section:not(:target):not(:has(:target)) { display: none; }
-  .report:not(:has(main > section:target, main > section :target)) .report-nav a[href="#main"],
-  .report:has(#current:target) .report-nav a[href="#current"],
-  .report:has(#findings:target, #findings :target) .report-nav a[href="#findings"],
-  .report:has(#accounts:target) .report-nav a[href="#accounts"],
-  .report:has(#bans:target) .report-nav a[href="#bans"],
-  .report:has(#history:target) .report-nav a[href="#history"],
-  .report:has(#coverage:target) .report-nav a[href="#coverage"],
-  .report:has(#diagnostic:target) .report-nav a[href="#diagnostic"],
-  .report:has(#output:target) .report-nav a[href="#output"] {
-    color: var(--text); font-weight: 650; text-decoration: underline;
-  }
-}
 '@
+    $navigationScript = @'
+(() => {
+  const main = document.getElementById('main');
+  const views = Array.from(main.children);
+  const links = document.querySelectorAll('.report-nav a');
+  const menu = document.querySelector('.section-menu');
+  const menuLabel = menu.querySelector('summary span');
+  const overview = document.getElementById('overview');
+  let renderedHash;
+  let scrollFrame;
+
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  document.documentElement.dataset.navigation = '';
+
+  function showView(moveFocus, topOnly = false) {
+    cancelAnimationFrame(scrollFrame);
+    renderedHash = location.hash;
+    let id = renderedHash.slice(1);
+    try { id = decodeURIComponent(id); } catch {}
+    const target = document.getElementById(id);
+    const finding = target && target.classList.contains('evidence') ? target.closest('details') : null;
+    const candidate = target && target.closest('section');
+    const selected = views.includes(candidate) ? candidate : overview;
+    for (const view of views) view.hidden = view !== selected;
+    for (const link of links) {
+      if (link.hash === '#' + selected.id) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    const heading = selected.querySelector('h2');
+    menuLabel.textContent = heading.textContent;
+    menu.open = false;
+    if (finding && !topOnly) {
+      finding.open = true;
+      if (moveFocus) finding.querySelector('summary').focus({ preventScroll: true });
+    } else {
+      if (moveFocus) {
+        heading.tabIndex = -1;
+        heading.focus({ preventScroll: true });
+      }
+    }
+    const scrollToView = () => {
+      if (finding && !topOnly) finding.scrollIntoView({ block: 'start', behavior: 'instant' });
+      else window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    };
+    scrollToView();
+    scrollFrame = requestAnimationFrame(scrollToView);
+  }
+
+  document.addEventListener('click', event => {
+    const link = event.target.closest('a[href^="#"]');
+    if (menu.open && !menu.contains(event.target)) menu.open = false;
+    if (!link || event.defaultPrevented || event.button !== 0 ||
+        event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    if (link.hash === '#main') {
+      event.preventDefault();
+      cancelAnimationFrame(scrollFrame);
+      main.focus();
+      return;
+    }
+    if (link.hash === '#top') {
+      event.preventDefault();
+      showView(true, true);
+      return;
+    }
+    event.preventDefault();
+    if (link.hash !== location.hash) {
+      try { history.pushState(null, '', link.hash); }
+      catch { location.hash = link.hash; }
+    }
+    showView(true);
+  });
+  menu.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && menu.open) {
+      menu.open = false;
+      menu.querySelector('summary').focus({ preventScroll: true });
+    }
+  });
+  const restore = () => {
+    if (renderedHash !== location.hash) showView(true);
+  };
+  window.addEventListener('popstate', restore);
+  window.addEventListener('hashchange', restore);
+  window.addEventListener('pageshow', () => showView(false));
+  showView(false);
+})();
+'@
+    $navigationScript = ($navigationScript -replace '\r\n', "`n")
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $scriptHash = [Convert]::ToBase64String($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($navigationScript))) }
+    finally { $sha.Dispose() }
+    $navLinks = @(
+        '<a href="#overview">Overview</a>'
+        foreach ($id in $sections.Keys) { '<a href="#{0}">{1}</a>' -f $id,$sections[$id] }
+        if (-not $sections.Contains('diagnostic')) { '<a href="#output">Full scan output</a>' }
+        '<a href="#top">Back to top</a>'
+    )
+    $currentText = if ($Evidence.CurrentStatus) { $Evidence.CurrentStatus }
+        else { $Evidence.Current | Select-Object -Skip 2 | Where-Object { $_.Trim() } | Select-Object -First 1 }
+    $priorityCoverage = @($historyLines | Where-Object {
+        $_ -match '^(?:Windows (?:BAM|Prefetch):|NTFS USN Journal:|Sysmon history|Amcache:|Storage removal history:)'
+    })
+    $limits = @((@($priorityCoverage) + @($coverage | Where-Object { $_ -notlike 'Coverage: *' })) | Where-Object {
+        $_ -match '(?i)unavailable|declined|denied|could not|missing|incomplete|[1-9]\d* skipped|not checked: (?!none\b)\S'
+    } | Select-Object -Unique -First 6)
     $markup = @(
         '<!doctype html>'
         '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
         '<meta name="color-scheme" content="dark">'
-        '<meta http-equiv="Content-Security-Policy" content="default-src ''none''; style-src ''unsafe-inline''; base-uri ''none''; form-action ''none''">'
+        ('<meta http-equiv="Content-Security-Policy" content="default-src ''none''; script-src ''sha256-{0}''; style-src ''unsafe-inline''; base-uri ''none''; form-action ''none''">' -f $scriptHash)
         ('<title>{0}</title><style>{1}</style></head><body>' -f (& $encode $Name),$style)
         '<a class="skip" href="#main">Skip to results</a>'
         '<div class="shell report"><header>'
         ('<h1>{0}</h1><p class="meta">{1}</p></header>' -f (& $encode $Name),(& $encode $scanDate))
         '<nav class="report-nav" aria-label="Report sections">'
-        '<a href="#main">Overview</a>'
-        foreach ($id in $sections.Keys) { '<a href="#{0}">{1}</a>' -f $id,$sections[$id] }
-        if (-not $sections.Contains('diagnostic')) { '<a href="#output">Full scan output</a>' }
+        '<div class="desktop-nav">'
+        $navLinks
+        '</div><details class="section-menu"><summary>Sections <span>Overview</span></summary><div>'
+        $navLinks
+        '</div></details>'
         '</nav><main id="main" tabindex="-1">'
+        '<section id="overview" class="overview"><h2>Overview</h2><dl>'
+        '<dt>Scan date</dt><dd class="mono">{0}</dd>' -f (& $encode $scanDate)
+        if ($sections.Contains('current')) {
+            '<dt><a href="#current">Current instance</a></dt><dd>{0}</dd>' -f (& $encode $currentText)
+        }
+        if ($sections.Contains('findings')) {
+            '<dt><a href="#findings">Findings</a></dt><dd>{0}</dd>' -f $findings.Count
+        }
+        if ($sections.Contains('bans')) {
+            '<dt><a href="#bans">Bans</a></dt><dd>{0}</dd>' -f (& $encode $Evidence.BanCoverage)
+        }
+        if ($sections.Contains('accounts')) {
+            $accountSummary = if ($Evidence.AccountSummary) { $Evidence.AccountSummary } else { 'View account records.' }
+            '<dt><a href="#accounts">Minecraft accounts</a></dt><dd>{0}</dd>' -f (& $encode $accountSummary)
+        }
+        if ($sections.Contains('coverage')) {
+            '<dt><a href="#coverage">Coverage</a></dt><dd>'
+            if ($Evidence.ScanPrivileges) { '<p>{0}</p>' -f (& $encode $Evidence.ScanPrivileges) }
+            if ($limits.Count) {
+                foreach ($limit in $limits) { '<p>{0}</p>' -f (& $encode $limit.Trim()) }
+            } else { 'View checked sources and scan limits.' }
+            '</dd>'
+        }
+        if ($sections.Contains('diagnostic')) {
+            $inspection = if ($Evidence.InspectionName) { $Evidence.InspectionName } else { 'View scan details.' }
+            '<dt><a href="#diagnostic">Inspection details</a></dt><dd>{0}</dd>' -f (& $encode $inspection)
+        }
+        '</dl></section>'
         if ($sections.Contains('current')) {
             '<section id="current" tabindex="-1"><h2>Current instance</h2>'
             foreach ($line in ($Evidence.Current | Select-Object -Skip 2)) {
@@ -636,7 +772,7 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
             '</section>'
         }
         if ($sections.Contains('history')) {
-            '<section id="history" tabindex="-1"><h2>Windows history</h2><pre>{0}</pre></section>' -f (& $encode ($historyLines -join "`n").Trim())
+            '<section id="history" tabindex="-1"><h2>{0}</h2><pre>{1}</pre></section>' -f (& $encode $sections.history),(& $encode ($historyLines -join "`n").Trim())
         }
         if ($sections.Contains('coverage')) {
             '<section id="coverage" tabindex="-1"><h2>Coverage</h2><pre>{0}</pre></section>' -f (& $encode ($coverage -join "`n").Trim())
@@ -644,12 +780,14 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
         if ($sections.Contains('diagnostic')) {
             '<section id="diagnostic" tabindex="-1"><h2>Inspection details</h2><pre>{0}</pre></section>' -f (& $encode ($Lines -join "`n"))
         } else {
-            '<section><details><summary class="more">Full scan output</summary><div class="evidence" id="output" tabindex="-1"><pre>{0}</pre></div></details></section>' -f (& $encode ($Lines -join "`n"))
+            '<section id="output"><h2>Full scan output</h2><pre>{0}</pre></section>' -f (& $encode ($Lines -join "`n"))
         }
         '</main><footer>'
         ('<div>{0}</div><div class="mono">Log SHA-256 {1}</div>' -f (& $encode $LogName),$LogHash)
         '<p>File and launch records describe what the scan could observe. Match use needs its own evidence.</p>'
-        '</footer></div></body></html>'
+        '</footer></div>'
+        "<script>$navigationScript</script>"
+        '</body></html>'
     )
     $markup -join "`n"
 }
