@@ -33,11 +33,12 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-Offline` | Skip internet lookups and downloaded analyzers. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
+| `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
 | `-FullScan` | Search local drives on Windows. The Windows CMD launcher already uses this option. |
 
 ## What it does
 
-The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML in a browser to expand findings and read the paths, reasons, and timestamps. It works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
+The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML to filter findings and ban messages, see the evidence behind each result, or copy a ticket excerpt with shortened paths. It works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
 
 ## How it works
 

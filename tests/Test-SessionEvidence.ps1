@@ -191,6 +191,11 @@ try {
     if ($bans -match 'chat-fixture-only|fake-chat|FakeChatIgn|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|Source: [^\r\n]+debug\.log:' -or
         $bans -notmatch 'missing-account\.example[^\r\n]*\r?\n  Account unknown' -or
         -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;') -or
+        -not $html.Contains('3 fully read | 0 partially read | 0 skipped | 0 read failures') -or
+        -not $html.Contains('aria-label="Filter bans"') -or
+        -not $html.Contains('data-accounts="ArchiveBanIgn"') -or
+        -not $html.Contains('Message and source') -or
+        $html.Contains('fixture_private_secret') -or
         -not $html.Contains('Session account: ArchiveBanIgn') -or -not $html.Contains('Account ambiguous | BanSecondIgn')) {
         throw 'The ban report leaked unrelated log content, duplicated a debug record, or missed HTML escaping.'
     }

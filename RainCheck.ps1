@@ -7,6 +7,7 @@ param(
     [switch]$Combined,
     [switch]$CheatScan,
     [string]$InspectJar,
+    [string]$TraceArchive,
     [switch]$NoDecompile,
     [ValidateRange(1,4)] [int]$ArchiveWorkers = $(if ([Environment]::ProcessorCount -ge 8) { 4 } elseif ([Environment]::ProcessorCount -ge 4) { 2 } else { 1 }),
     [switch]$KeepReviewZip,
@@ -130,6 +131,11 @@ function Start-ScanPhase([string]$Name) {
     if ($Name) { $scanPhases[$Name] = [Diagnostics.Stopwatch]::StartNew() }
 }
 Start-ScanPhase 'Find Minecraft installations'
+if ($TraceArchive) {
+    if ($InspectJar -or -not ($Combined -or $CheatScan)) { throw 'Use -TraceArchive with -Combined or -CheatScan.' }
+    $tracePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TraceArchive)
+}
+$traceStage = ''
 $sharedAccountLogs = @{}
 $sharedAccountLogLines = 0
 $reusedAccountLogs = 0
@@ -460,6 +466,18 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     $findings = @($Evidence.Findings | Where-Object { $_ })
     $byId = @{}
     foreach ($finding in $findings) { $byId[$finding.Id] = $finding }
+    $currentCount = @($findings | Where-Object { $_.Current }).Count
+    $exactCount = @($findings | Where-Object { $_.ExactMatch }).Count
+    $reviewCount = @($findings | Where-Object { -not $_.ExactMatch }).Count
+    $timingLines = @(Get-ReportSection $Lines 'Scan timings')
+    $bans = @($Evidence.Bans | Where-Object { $_ })
+    $banAccounts = @(@(foreach ($ban in $bans) { $ban.AccountSources.Keys }) | Sort-Object -Unique)
+    $banServers = @($bans | ForEach-Object { $_.Server } | Sort-Object -Unique)
+    $copyControls = '<div class="copy-actions" data-enhanced hidden><button type="button" data-copy>Copy {0}</button> <button type="button" data-copy="full">Copy with full paths</button><span class="copy-status" role="status"></span></div>'
+    $fileReference = {
+        param([string]$Value)
+        $Value -replace '^.*[\\/](?=[^\\/]+$)', ''
+    }
     $sections = [ordered]@{}
     if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
     if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Findings' }
@@ -467,11 +485,11 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
     $historyLines = @(Get-ReportSection $Lines 'Windows history')
     if ($historyLines.Count) { $sections.history = 'Windows history' }
-    $coverage = @(foreach ($heading in 'Drive coverage','Scan coverage','Coverage','Read issues') {
+    $coverage = @(foreach ($heading in 'Drive coverage','Scan coverage','Coverage','Archive trace','Read issues') {
         $sectionLines = @(Get-ReportSection $Lines $heading)
         if ($sectionLines.Count) { $sectionLines; '' }
     })
-    if ($coverage.Count) { $sections.coverage = 'Coverage' }
+    if ($coverage.Count -or $timingLines.Count) { $sections.coverage = 'Coverage' }
     if (-not ($Evidence.ContainsKey('Findings') -or $Evidence.Accounts -or $sections.Contains('bans'))) { $sections.diagnostic = 'Inspection details' }
     $style = @'
 :root {
@@ -571,6 +589,32 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
 }
 .evidence > pre:only-child { border: 0; padding-top: 0; margin: 0; }
 .evidence:target { outline: 1px solid var(--strong-edge); outline-offset: -1px; }
+.filter-bar { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: end; gap: .45rem .9rem; padding: .55rem 0; background: var(--page); border-bottom: 1px solid var(--edge); }
+.filter-bar label { display: grid; min-width: 0; gap: .2rem; color: var(--muted); font-size: .75rem; }
+.filter-bar .search { flex: 1 1 14rem; }
+input, select, button { max-width: 100%; color: var(--text); background: var(--panel); border: 1px solid var(--strong-edge); border-radius: .2rem; padding: .35rem .55rem; font: inherit; }
+button, select { cursor: pointer; }
+button:hover { background: var(--hover); }
+.filter-bar input[type="search"] { width: 100%; }
+.filter-bar select { max-width: 14rem; }
+.filter-bar button, .copy-actions { font-size: .8rem; }
+.result-count { flex-basis: 100%; color: var(--muted); font-size: .8rem; }
+.copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; margin-top: .65rem; }
+.copy-actions a { padding: .3rem; }
+.ban-record dl { margin-top: .45rem; }
+.ban-record summary { cursor: pointer; }
+.ban-record details { margin-top: .4rem; border-bottom: 0; }
+.finding-file small { overflow-wrap: anywhere; }
+@media (min-width: 716px) { .finding-record { scroll-margin-top: 5.4rem; } }
+.evidence .why { margin-bottom: .65rem; }
+.evidence .why p { margin-top: .35rem; }
+.evidence .why h3 { margin: 0; font-size: .9rem; }
+.manual-copy { width: 100%; font: .8rem/1.4 var(--mono); background: var(--panel); color: var(--text); }
+@media (max-width: 715px) {
+  .report-nav { z-index: 3; }
+  .filter-bar { position: static; }
+}
+
 '@
     $navigationScript = @'
 (() => {
@@ -585,6 +629,44 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
 
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
   document.documentElement.dataset.navigation = '';
+
+  const filters = new Map();
+  for (const bar of document.querySelectorAll('.filter-bar')) {
+    const view = bar.closest('section');
+    const inputs = Array.from(bar.querySelectorAll('input, select'));
+    const rows = Array.from(view.querySelectorAll('[data-filter-row]'), row => ({
+      row, search: row.textContent.toLowerCase()
+    }));
+    const count = bar.querySelector('.result-count');
+    const empty = view.querySelector('.no-filter-results');
+    function apply() {
+      const terms = inputs.find(input => input.type === 'search').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      let shown = 0;
+      for (const { row, search } of rows) {
+        row.hidden = !terms.every(term => search.includes(term)) || inputs.some(input => {
+          const value = input.value;
+          switch (input.name) {
+            case 'category': return value && !row.dataset.category.split(' ').includes(value);
+            case 'account': return value && !row.dataset.accounts.split(' ').includes(value);
+            case 'server': return value && value !== row.dataset.server;
+            case 'from': return value && (!row.dataset.date || row.dataset.date < value);
+            case 'to': return value && (!row.dataset.date || row.dataset.date > value);
+            default: return false;
+          }
+        });
+        if (!row.hidden) shown++;
+      }
+      count.textContent = shown + ' of ' + rows.length + ' shown';
+      empty.hidden = shown !== 0;
+    }
+    const reset = () => { for (const input of inputs) input.value = ''; };
+    filters.set(view.id, { apply, reset, inputs });
+    bar.addEventListener('input', apply);
+    bar.addEventListener('change', apply);
+    bar.querySelector('[data-clear]').addEventListener('click', () => { reset(); apply(); inputs[0].focus(); });
+    apply();
+  }
+  for (const control of document.querySelectorAll('[data-enhanced]')) control.hidden = false;
 
   function showView(moveFocus, topOnly = false) {
     cancelAnimationFrame(scrollFrame);
@@ -604,6 +686,11 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
     menuLabel.textContent = heading.textContent;
     menu.open = false;
     if (finding && !topOnly) {
+      if (finding.hidden) {
+        const filter = filters.get('findings');
+        filter.reset();
+        filter.apply();
+      }
       finding.open = true;
       if (moveFocus) finding.querySelector('summary').focus({ preventScroll: true });
     } else {
@@ -620,7 +707,49 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
     scrollFrame = requestAnimationFrame(scrollToView);
   }
 
+  function selectText(text, parent) {
+    const field = document.createElement('textarea');
+    field.className = 'manual-copy';
+    field.readOnly = true;
+    field.rows = 5;
+    field.setAttribute('aria-label', 'Evidence text to copy');
+    field.value = text;
+    parent.after(field);
+    field.focus();
+    field.select();
+    return field;
+  }
+
+  async function copyText(button) {
+    const parent = button.closest('[data-copy-scope]');
+    const source = parent.querySelector(button.dataset.copy === 'full' ? '[data-full-copy]' : '[data-short-copy]');
+    const summary = button.dataset.copy === 'full' && parent.querySelector('summary.row');
+    const lines = summary ? [
+      summary.querySelector('.id').textContent + ' | ' + summary.querySelector('.finding-file').firstChild.textContent,
+      ...Array.from(parent.querySelectorAll('[data-copy-heading]'), node => node.textContent)
+    ] : [];
+    lines.push(source.textContent.trim());
+    const text = lines.filter(Boolean).join('\n');
+    const notice = button.closest('.copy-actions').querySelector('.copy-status');
+    parent.querySelector('.manual-copy')?.remove();
+    try {
+      await navigator.clipboard.writeText(text);
+      notice.textContent = 'Copied.';
+    } catch {
+      const field = selectText(text, button.closest('.copy-actions'));
+      let copied = false;
+      try { copied = document.execCommand('copy'); } catch {}
+      if (copied) {
+        field.remove();
+        button.focus({ preventScroll: true });
+      }
+      notice.textContent = copied ? 'Copied.' : 'Text selected. Use your copy shortcut.';
+    }
+  }
+
   document.addEventListener('click', event => {
+    const copy = event.target.closest('button[data-copy]');
+    if (copy) { copyText(copy); return; }
     const link = event.target.closest('a[href^="#"]');
     if (menu.open && !menu.contains(event.target)) menu.open = false;
     if (!link || event.defaultPrevented || event.button !== 0 ||
@@ -640,6 +769,14 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
     if (link.hash !== location.hash) {
       try { history.pushState(null, '', link.hash); }
       catch { location.hash = link.hash; }
+    }
+    if (link.dataset.filter) {
+      const filter = filters.get('findings');
+      if (filter) {
+        filter.reset();
+        filter.inputs.find(input => input.name === 'category').value = link.dataset.filter;
+        filter.apply();
+      }
     }
     showView(true);
   });
@@ -693,13 +830,13 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
         $navLinks
         '</div></details>'
         '</nav><main id="main" tabindex="-1">'
-        '<section id="overview" class="overview"><h2>Overview</h2><dl>'
+        '<section id="overview" class="overview" data-copy-scope><h2>Overview</h2><dl>'
         '<dt>Scan date</dt><dd class="mono">{0}</dd>' -f (& $encode $scanDate)
         if ($sections.Contains('current')) {
-            '<dt><a href="#current">Current instance</a></dt><dd>{0}</dd>' -f (& $encode $currentText)
+            '<dt><a href="#current">Current instance</a></dt><dd>{0}<br>{1} flagged file groups linked to this session</dd>' -f (& $encode $currentText),$currentCount
         }
         if ($sections.Contains('findings')) {
-            '<dt><a href="#findings">Findings</a></dt><dd>{0}</dd>' -f $findings.Count
+            '<dt><a href="#findings">Findings</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
         }
         if ($sections.Contains('bans')) {
             '<dt><a href="#bans">Bans</a></dt><dd>{0}</dd>' -f (& $encode $Evidence.BanCoverage)
@@ -720,7 +857,19 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
             $inspection = if ($Evidence.InspectionName) { $Evidence.InspectionName } else { 'View scan details.' }
             '<dt><a href="#diagnostic">Inspection details</a></dt><dd>{0}</dd>' -f (& $encode $inspection)
         }
-        '</dl></section>'
+        '</dl>'
+        $summaryExcerpt = @(
+            $Name
+            "Scan date: $scanDate"
+            if ($sections.Contains('current')) { "$currentCount flagged file groups linked to the current session" }
+            if ($sections.Contains('findings')) { "$exactCount exact file matches | $reviewCount to review" }
+            if ($sections.Contains('accounts')) { "Minecraft accounts: $accountSummary" }
+            if ($sections.Contains('bans')) { $Evidence.BanCoverage }
+            if ($limits.Count) { 'Some sources had limited coverage. See the Coverage section.' }
+        ) -join "`n"
+        '<pre data-short-copy hidden>{0}</pre>' -f (& $encode $summaryExcerpt)
+        '<div class="copy-actions" data-enhanced hidden><button type="button" data-copy>Copy summary</button><span class="copy-status" role="status"></span></div>'
+        '</section>'
         if ($sections.Contains('current')) {
             '<section id="current" tabindex="-1"><h2>Current instance</h2>'
             foreach ($line in ($Evidence.Current | Select-Object -Skip 2)) {
@@ -741,13 +890,59 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
             if ($findings.Count) { '<p>{0} file groups</p>' -f $findings.Count }
             '</div>'
             if ($findings.Count) {
-                '<div class="column-labels row" aria-hidden="true"><span>ID</span><span>File</span><span>Evidence</span><span>Session</span></div>'
+                '<div class="filter-bar" role="group" aria-label="Filter findings" data-enhanced hidden>'
+                '<label class="search">Search findings<input type="search" placeholder="File, mod ID, path, behavior"></label>'
+                '<label>Evidence or status<select name="category"><option value="">All findings</option><option value="current">Linked to current session</option><option value="disabled">Disabled on disk</option><option value="exact">Exact file match</option><option value="review">Needs review</option></select></label>'
+                '<button type="button" data-clear>Clear filters</button><p class="result-count" role="status"></p></div>'
+                '<p class="note no-filter-results" hidden>No findings match these filters.</p>'
+                '<div class="column-labels row" aria-hidden="true"><span>ID</span><span>File and suspected behavior</span><span>Evidence</span><span>Session</span></div>'
                 '<div class="finding-list">'
                 foreach ($finding in $findings) {
-                    '<details><summary class="row"><span class="id">{0}</span><span class="finding-file">{1}</span><span class="basis">{2}</span><span class="status">{3}</span><span class="caret" aria-hidden="true"></span></summary>' -f
-                        $finding.Id,(& $encode $finding.Name),(& $encode $finding.Headline),(& $encode $finding.Status)
-                    '<div class="evidence" id="{0}" tabindex="-1"><pre>{1}</pre></div></details>' -f
-                        $finding.Id,(& $encode (($finding.Details | ForEach-Object { $_ -replace '^  ', '' }) -join "`n").TrimEnd())
+                    $categories = @(
+                        if ($finding.Current) { 'current' }
+                        if ($finding.Disabled) { 'disabled' }
+                        if ($finding.ExactMatch) { 'exact' } else { 'review' }
+                    ) -join ' '
+                    $detail = ($finding.Details | Where-Object { $_ -notmatch '^\s*(?:Suspected cheat:|Why(?: \([^)]+\))?:)' } | ForEach-Object { $_ -replace '^  ', '' }) -join "`n"
+                    $detail = $detail.TrimEnd()
+                    $detailLines = @($finding.Details | ForEach-Object { $_.Trim() })
+                    $suspected = @($detailLines | Where-Object { $_ -like 'Suspected cheat:*' } | Select-Object -First 1)
+                    $why = @($detailLines | Where-Object { $_ -match '^Why(?: \([^)]+\))?:' })
+                    $timestamp = @($detailLines | Where-Object { $_ -match '^(?:Last launch seen|Last listing for this mod ID): .*(?:log timestamp|archive date|file date)' } | Select-Object -First 1)
+                    $ambiguous = @($detailLines | Where-Object { $_ -match 'shared by \d+ enabled archives|Shared game directory, possible PIDs' }).Count
+                    $disk = if ($finding.Disabled) { '<small>Disabled on disk</small>' } else { '' }
+                    $session = if ($finding.Current) { $finding.Current }
+                        elseif ($ambiguous) { 'Session listing ambiguous' }
+                        elseif ($timestamp.Count) { 'Earlier listing recorded' }
+                        else { 'Session evidence unavailable' }
+                    '<details class="finding-record" data-filter-row data-category="{0}" data-copy-scope><summary class="row"><span class="id">{1}</span><span class="finding-file">{2}<small data-copy-heading>{3}</small>{4}</span><span class="basis">{5}</span><span class="status">{6}</span><span class="caret" aria-hidden="true"></span></summary>' -f
+                        $categories,$finding.Id,(& $encode $finding.Name),(& $encode ($suspected -join '')),$disk,(& $encode $finding.Headline),(& $encode $session)
+                    '<div class="evidence" id="{0}" tabindex="-1">' -f $finding.Id
+                    if ($why.Count) {
+                        '<div class="why"><h3>Why it matched</h3>'
+                        foreach ($line in $why) {
+                            '<p data-copy-heading>{0}</p>' -f (& $encode ($line -replace '^Why \(([^)]+)\):','$1:' -replace '^Why:\s*',''))
+                        }
+                        '</div>'
+                    }
+                    $excerpt = @(
+                        "$($finding.Id) | $($finding.Name)"
+                        $suspected
+                        $why
+                        "Evidence: $($finding.Headline)"
+                        "Session: $session"
+                        if ($finding.Disabled) { 'Disabled on disk' }
+                        $timestamp
+                        $detailLines | Where-Object { $_ -match '^Scan SHA-256: [A-Fa-f0-9]{64}$' }
+                        foreach ($line in $detailLines) {
+                            if ($line -match '^((?:Loader|Resource manager) listed ID [A-Za-z0-9_.:-]+): (.+)$') {
+                                "$($Matches[1]): $(& $fileReference $Matches[2])"
+                            }
+                        }
+                    ) -join "`n"
+                    '<pre hidden data-short-copy>{0}</pre>' -f (& $encode $excerpt)
+                    '<div class="copy-actions" data-enhanced hidden><button type="button" data-copy>Copy finding</button> <button type="button" data-copy="full">Copy with full paths</button><a href="#{0}">Link to finding</a><span class="copy-status" role="status"></span></div>' -f $finding.Id
+                    '<pre data-full-copy>{0}</pre></div></details>' -f (& $encode $detail)
                 }
                 '</div>'
             } else {
@@ -761,21 +956,53 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
         }
         if ($sections.Contains('bans')) {
             '<section id="bans" tabindex="-1"><h2>Bans</h2>'
-            foreach ($ban in $Evidence.Bans) {
-                $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
-                '<article class="ban-record"><h3>{0}</h3><p>{1}</p><p>{2}</p><p class="note">{3} | {4}</p></article>' -f
-                    (& $encode $ban.Server),(& $encode (Format-BanAccount $ban)),(& $encode $ban.Reason),
-                    (& $encode $ban.Time),(& $encode "$kind | $($ban.Source)")
-            }
             '<p class="note">{0}</p>' -f (& $encode $Evidence.BanCoverage)
-            if ($Evidence.Bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
+            if ($bans.Count) {
+                '<div class="filter-bar" role="group" aria-label="Filter bans" data-enhanced hidden>'
+                '<label class="search">Search bans<input type="search" placeholder="Reason or message"></label>'
+                '<label>Account<select name="account"><option value="">All accounts</option>'
+                foreach ($account in $banAccounts) { '<option>{0}</option>' -f (& $encode $account) }
+                if (@($bans | Where-Object { -not $_.AccountSources.Count }).Count) { '<option value="?">Account unknown</option>' }
+                '</select></label><label>Server<select name="server"><option value="">All servers</option>'
+                foreach ($server in $banServers) { '<option>{0}</option>' -f (& $encode $server) }
+                '</select></label><label>From date<input name="from" type="date"></label><label>To date<input name="to" type="date"></label>'
+                '<button type="button" data-clear>Clear filters</button><p class="result-count" role="status"></p></div>'
+                '<p class="note no-filter-results" hidden>No ban messages match these filters.</p>'
+            }
+            foreach ($ban in $bans) {
+                $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
+                $accounts = @($ban.AccountSources.Keys | Sort-Object)
+                $accountLabel = switch ($accounts.Count) {
+                    0 { 'Account unknown' }
+                    1 { $accounts[0] }
+                    default { "Account ambiguous ($($accounts -join ', '))" }
+                }
+                $accountKeys = if ($accounts.Count) { $accounts -join ' ' } else { '?' }
+                $date = if ($ban.At -and $ban.At -ne [datetime]::MinValue) { $ban.At.ToString('yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture) } else { '' }
+                '<article class="ban-record" data-copy-scope data-filter-row data-server="{0}" data-accounts="{1}" data-date="{2}"><h3>{0}</h3>' -f
+                    (& $encode $ban.Server),(& $encode $accountKeys),$date
+                '<dl><dt>Account</dt><dd>{0}</dd><dt>Time</dt><dd>{1}</dd><dt>Reason</dt><dd>{2}</dd></dl>' -f
+                    (& $encode $accountLabel),(& $encode $ban.Time),(& $encode $ban.Reason)
+                $accountSource = Format-BanAccount $ban
+                $shortBan = "$($ban.Server) | $accountLabel | $($ban.Time)`n$($ban.Reason)`n$kind | $(& $fileReference $ban.Source)"
+                $fullBan = "$($ban.Server) | $($ban.Time)`n$accountSource`n$($ban.Reason)`n$kind | $($ban.Source)"
+                '<details><summary>Message and source</summary><pre>{0}</pre><p class="note">{1}</p></details>' -f
+                    (& $encode $ban.Message),(& $encode "$kind | $($ban.Source) | $accountSource")
+                '<pre data-short-copy hidden>{0}</pre><pre data-full-copy hidden>{1}</pre>' -f (& $encode $shortBan),(& $encode $fullBan)
+                $copyControls -f 'ban'
+                '</article>'
+            }
+            if ($bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
             '</section>'
         }
         if ($sections.Contains('history')) {
             '<section id="history" tabindex="-1"><h2>{0}</h2><pre>{1}</pre></section>' -f (& $encode $sections.history),(& $encode ($historyLines -join "`n").Trim())
         }
         if ($sections.Contains('coverage')) {
-            '<section id="coverage" tabindex="-1"><h2>Coverage</h2><pre>{0}</pre></section>' -f (& $encode ($coverage -join "`n").Trim())
+            '<section id="coverage" tabindex="-1"><h2>Coverage</h2>'
+            if ($coverage.Count) { '<pre>{0}</pre>' -f (& $encode ($coverage -join "`n").Trim()) }
+            if ($timingLines.Count) { '<h3>Scan timings</h3><pre>{0}</pre>' -f (& $encode ($timingLines -join "`n").Trim()) }
+            '</section>'
         }
         if ($sections.Contains('diagnostic')) {
             '<section id="diagnostic" tabindex="-1"><h2>Inspection details</h2><pre>{0}</pre></section>' -f (& $encode ($Lines -join "`n"))
@@ -849,6 +1076,7 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         if ($LASTEXITCODE) { throw 'The report was saved, but its permissions could not be set.' }
     }
     $htmlSaved = $false
+    $htmlTimer = [Diagnostics.Stopwatch]::StartNew()
     $htmlTemp = Join-Path $DownloadsDirectory ('.rain-check-report-' + [guid]::NewGuid().ToString('N') + '.tmp')
     try {
         $html = New-HtmlScanReport $ReportName $Report $name $fingerprint $HtmlEvidence
@@ -866,6 +1094,7 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     } finally {
         if ([IO.File]::Exists($htmlTemp)) { Remove-Item -LiteralPath $htmlTemp -Force -ErrorAction SilentlyContinue }
     }
+    $htmlTimer.Stop()
     Show-ScanStatus 100 'Scan complete' -Stage
     if ($interactive) { Write-Host '' }
     Write-Host ''
@@ -877,6 +1106,7 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     if ($htmlSaved) {
         Write-Output "Saved read-only HTML report to $htmlPath"
         Write-Output "HTML SHA-256: $htmlHash"
+        Write-Output ('HTML report generated and saved in {0:0.00}s' -f $htmlTimer.Elapsed.TotalSeconds)
     }
     if ($OpenDownloads -and -not $windowsHost) {
         $opener = if ($IsMacOS) { 'open' } else { 'xdg-open' }
@@ -3783,6 +4013,7 @@ namespace RainCheck {
                 public string Host { get; internal set; }
                 public string Time { get; internal set; }
                 public string Text { get; internal set; }
+                public string Message { get; internal set; }
                 public bool ChatNotice { get; internal set; }
                 public AccountEvidence Account { get; internal set; }
             }
@@ -3838,7 +4069,7 @@ namespace RainCheck {
                     string notice = systemChat.Groups["notice"].Value;
                     if (host != null && number - connectedLine <= 30 && SystemBanNotice.IsMatch(notice) &&
                         notice.IndexOf("appeal", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        Add(number, host, header.Groups["stamp"].Value, notice, true, sessionAccount);
+                        Add(number, host, header.Groups["stamp"].Value, notice, line, true, sessionAccount);
                         continuation = null;
                     }
                     return;
@@ -3889,7 +4120,7 @@ namespace RainCheck {
                 pendingTime = header.Groups["stamp"].Value;
                 continuation = null;
                 string reason = body.Substring(disconnect.Length).Trim();
-                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, false, pendingAccount);
+                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, line, false, pendingAccount);
                 else if (reason.Length != 0) pendingUntil = 0;
             }
 
@@ -3902,16 +4133,16 @@ namespace RainCheck {
                         lastContinuation = number;
                     }
                 } else if (continuation == null && Ban.IsMatch(line) && !NotBanned.IsMatch(line)) {
-                    Add(number, pendingHost, pendingTime, line, false, pendingAccount);
+                    Add(number, pendingHost, pendingTime, line, line, false, pendingAccount);
                 }
             }
 
-            private void Add(int line, string endpoint, string time, string reason, bool chatNotice, AccountEvidence account) {
+            private void Add(int line, string endpoint, string time, string reason, string message, bool chatNotice, AccountEvidence account) {
                 if (Records.Count == 128) {
                     RecordsLimited = true;
                     Records.RemoveAt(0);
                 }
-                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason), ChatNotice = chatNotice, Account = account };
+                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason), Message = Clean(message), ChatNotice = chatNotice, Account = account };
                 lastContinuation = line;
                 Records.Add(continuation);
             }
@@ -5444,6 +5675,7 @@ namespace RainCheck {
     # The reader accounts for UTF-16 code units, so this covers about 8 GiB of typical game log text.
     $banRemaining = 16GB
     $banFiles = 0
+    $banFullFiles = 0
     $banLimitedFiles = 0
     $banSkippedFiles = 0
     $banUnreadable = 0
@@ -5624,7 +5856,10 @@ namespace RainCheck {
                         $sharedAccountLogLines += $accountLines.Count
                     }
                 }
-                if ($banReader) { $banReader.ReadRemaining($reader,$launchReader.LineNumber) }
+                if ($banReader) {
+                    $banReader.ReadRemaining($reader,$launchReader.LineNumber)
+                    if (-not $banReader.Limited) { $banFullFiles++ }
+                }
             } catch {
                 $issues.Add("Launch log could not be read: $($log.FullName)")
                 if ($banReader) { $banUnreadable++ }
@@ -5656,6 +5891,8 @@ namespace RainCheck {
                             if ($matchingBan.Debug -and $log.Name -ne 'debug.log') {
                                 $matchingBan.Debug = $false
                                 $matchingBan.Source = "$($log.FullName):$($entry.Line)"
+                                $matchingBan.Message = $entry.Message
+                                $matchingBan.ChatNotice = $entry.ChatNotice
                             }
                         } else {
                             if ($banRecords.Count -ge 2048) { $banRecordLimit = $true; break }
@@ -5663,6 +5900,7 @@ namespace RainCheck {
                             $matchingBan = [pscustomobject]@{
                                 Server = Get-BanServerLabel $entry.Host
                                 Reason = $entry.Text
+                                Message = $entry.Message
                                 Time = $stamp
                                 At = $at
                                 Source = "$($log.FullName):$($entry.Line)"
@@ -5683,18 +5921,22 @@ namespace RainCheck {
             }
         }
     }
-    $banRows = @($banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source | Select-Object -First 20)
+    $htmlBanRows = @($banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source)
+    $banRows = @($htmlBanRows | Select-Object -First 20)
     $banCoverage = if ($banRecords.Count) { "$($banRecords.Count) ban messages across $banFiles logs checked." }
         else { "No ban messages found in the $banFiles logs checked." }
-    if ($banRecords.Count -gt $banRows.Count) { $banCoverage += " Showing the latest $($banRows.Count)." }
     if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) {
         $banCoverage += " Incomplete coverage ($banLimitedFiles logs limited, $banSkippedFiles skipped, $banUnreadable read failures)."
         if ($banRecordLimit) { $banCoverage += ' Finding limit reached.' }
     }
+    $htmlBanCoverage = "$($banRecords.Count) retained ban messages. Logs: $banFullFiles fully read | $banLimitedFiles partially read | $banSkippedFiles skipped | $banUnreadable read failures."
+    if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) { $htmlBanCoverage += ' Incomplete coverage.' }
+    if ($banRecordLimit) { $htmlBanCoverage += ' Ban record limit reached.' }
+    if (-not ($banFullFiles -or $banLimitedFiles)) { $htmlBanCoverage = "No ban log was readable within scan limits. $htmlBanCoverage" }
     $banReport = @(
         'Bans'
         '----'
-        $banCoverage
+        if ($banRecords.Count -gt $banRows.Count) { "$banCoverage Showing the latest $($banRows.Count)." } else { $banCoverage }
         foreach ($ban in $banRows) {
             "$($ban.Server) | $($ban.Time)"
             "  $(Format-BanAccount $ban)"
@@ -5753,6 +5995,8 @@ namespace RainCheck {
             Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
             $file = $candidate.File
             $path = $file.FullName
+            $isTraced = $tracePath -and $path -eq $tracePath
+            if ($isTraced) { $traceStage = 'Discovered; archive inspection did not apply to this candidate.' }
             $inventoryItem = $null
             if ($candidate.ModRoot) {
                 $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @() }
@@ -5825,6 +6069,7 @@ namespace RainCheck {
                     $publisherRelease = if ($checkPublisher) { $publisherReleases[$id] }
                     if ($publisherRelease -and $publisherRelease.Bytes -eq $stream.Length) {
                         if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
+                        if ($isTraced) { $traceStage = 'Verified publisher file hash; skipped behavior heuristics for this known build.' }
                         $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $path")
                         continue
                     }
@@ -5841,6 +6086,10 @@ namespace RainCheck {
                     continue
                 }
                 if ($InspectJar) { $diagnosticOpened = $true }
+                if ($isTraced) {
+                    $traceStage = if ($candidate.Inspect) { 'Archive opened and passed to metadata and behavior checks.' }
+                        else { 'Archive opened for compiled-class comparisons only.' }
+                }
                 $archiveEvidenceStart = $review.Count + $identifiers.Count + $codeReview.Count
                 $combatHash = $id
                 if (-not $combatHash -and $candidate.Inspect -and $archiveLengths[$stream.Length] -gt 1) {
@@ -6088,6 +6337,7 @@ namespace RainCheck {
                 }
             } catch {
                 $cause = $_.Exception.GetBaseException()
+                if ($isTraced) { $traceStage = "Archive inspection failed ($($cause.GetType().Name))." }
                 if ($cause.HResult -in -2147024671,-2147024670) {
                     $issues.Add("Windows security blocked access to a file: $path")
                 } else { $issues.Add("File could not be inspected: $path") }
@@ -6417,9 +6667,10 @@ namespace RainCheck {
         if ($latestLogListings.ContainsKey($Mod.Root)) { return "Not listed in $($latestLogListings[$Mod.Root])." }
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
+    $orderedGamePids = @($liveInstances.Keys | Sort-Object)
     function Get-CurrentInstanceEvidence([string]$Path, $Mod, [switch]$ModEvidenceOnly, [hashtable]$UnresolvedIds) {
         if ($Path -like '*.disabled') { return }
-        foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+        foreach ($gamePid in $orderedGamePids) {
             $game = $liveInstances[$gamePid]
             if ($game.Invalid) { continue }
             if (-not $ModEvidenceOnly -and $liveModules.ContainsKey($Path) -and $liveModules[$Path].ContainsKey($gamePid)) {
@@ -6456,7 +6707,7 @@ namespace RainCheck {
                 }
                 $record = $latestLogRecords[$key]
                 if (-not $record) { continue }
-                $candidates = @(foreach ($gamePid in ($liveInstances.Keys | Sort-Object)) {
+                $candidates = @(foreach ($gamePid in $orderedGamePids) {
                     $game = $liveInstances[$gamePid]
                     if (-not $game.Invalid -and $game.Root -and $game.Start -and $game.Root.TrimEnd('\') -eq $Mod.Root.TrimEnd('\') -and
                         $record.SeenAt -ge $game.Start.AddSeconds(-1) -and $record.SeenAt -le $game.Observed.AddSeconds(1)) { $gamePid }
@@ -6725,7 +6976,7 @@ namespace RainCheck {
         }
         if ($macro) { $description }
     })
-    Start-ScanPhase 'History and findings'
+    Start-ScanPhase 'Windows history and platform evidence'
     if ($windowsHost) { Show-ScanStatus 96 'Checking Windows history' -Stage }
     $history = [Collections.Generic.List[object]]::new()
     $bamHistory = [Collections.Generic.List[object]]::new()
@@ -8079,6 +8330,27 @@ try {
         }
     }
 
+    Start-ScanPhase 'Assemble findings'
+    $traceReport = @(if ($tracePath) {
+        'Archive trace'
+        '-------------'
+        "Path: $tracePath"
+        if (-not $files.ContainsKey($tracePath)) { 'Discovery: Path was not selected as a candidate in this scan.' }
+        else {
+            if ($traceStage) { $traceStage }
+            else { 'Discovered; archive inspection did not run for this candidate.' }
+            $traceNotes = @($scanIssues | Where-Object { $_.Contains($tracePath) })
+            $traceNotes
+            if ($tracePath -in $findingPaths) {
+                'Result: Listed in Findings. See the current-instance and latest-log evidence on the finding.'
+            } elseif ($tracePath -in $reviewPaths) {
+                'Result: Matched generic review signals only.'
+            } elseif ($traceStage -like 'Archive opened*') {
+                'Result: No finding from the checks that completed.'
+            }
+        }
+        ''
+    })
     $suspectedCheatByPath = @{}
     foreach ($path in $findingPaths) {
         if ($path -match '\.(?:jar|zip)(?:\.disabled)?$' -or $inventoryByFile.ContainsKey($path) -or $files[$path].UnexpectedExtension) {
@@ -8103,18 +8375,19 @@ try {
                     $game = $liveInstances[$gamePid]
                     if ($game.Invalid) { continue }
                     if ($liveModules.ContainsKey($path) -and $liveModules[$path].ContainsKey($gamePid)) {
-                        [pscustomobject]@{ At=$liveModules[$path][$gamePid]; Pid=$gamePid; Source='live DLL list' }
+                        [pscustomobject]@{ At=$liveModules[$path][$gamePid]; Pid=$gamePid; Source='live DLL list'; Live=$true }
                     }
                     $class = $jvmLiveLoads["$gamePid|$path"]
                     $modInfo = $inventoryByFile[$path]
                     if ($class -and ($class.DeclaredByPid -or ($modInfo.Root -and $modInfo.Root -eq $game.Root) -or
                         ($liveReferences.ContainsKey($path) -and $liveReferences[$path].ContainsKey($gamePid)))) {
                         [void]$observedFlaggedArchives.Add($path)
-                        [pscustomobject]@{ At=$class.At; Pid=$gamePid; Source='JVM class-load log' }
+                        [pscustomobject]@{ At=$class.At; Pid=$gamePid; Source='JVM class-load log'; Live=$true }
                     }
                 }
             })
             $ticketLoaded = @($loadedCandidates | Sort-Object At -Descending | Select-Object -First 1)
+            $liveLoad = $loadedCandidates | Where-Object { $_.Live } | Sort-Object At -Descending | Select-Object -First 1
             $overlap = $sessionRows | Where-Object { $_.To -and $_.Tool.Path -in $block.Paths } | Sort-Object To -Descending | Select-Object -First 1
             $ran = $history | Where-Object { $_.Path -in $block.Paths -and $_.Action -like 'Recorded process start*' } | Sort-Object At -Descending | Select-Object -First 1
             $pcaLaunch = $history | Where-Object { $_.Path -in $block.Paths -and $_.Source -eq 'Windows PCA' } | Sort-Object At -Descending | Select-Object -First 1
@@ -8136,13 +8409,13 @@ try {
             $findingHeadlines[$block.Id] = $headline
             $findingEvidenceLabels[$block.Id] = if ($headline) { "$label | $headline" } else { $label }
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
-            $status = if ($disabled -and -not $ticketLoaded.Count) { 'Disabled on disk' }
-                else { ($label -split ' \| ', 2)[0] }
             $htmlFinding = [pscustomobject]@{
                 Id = $block.Id
                 Name = $name
                 Headline = $headline
-                Status = $status
+                ExactMatch = [bool]@($reasons -match '\(exact hash\)$').Count
+                Disabled = [bool]$disabled
+                Current = if ($liveLoad) { "Loaded in current instance ($($liveLoad.Source))" } else { '' }
                 Details = @()
             }
             $htmlFindings.Add($htmlFinding)
@@ -8172,10 +8445,14 @@ try {
                 $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly -UnresolvedIds $unresolvedIds)
                 if ($links.Count) {
                     $htmlFinding = $htmlFindingsById[$block.Id]
-                    if ($links -like 'JVM loaded class*') { $htmlFinding.Status = 'Loaded in current instance' }
-                    elseif ($htmlFinding.Status -in 'Found on disk','Needs review','Disabled on disk' -and
-                        $links -match '^(?:Loader|Resource manager) (?:listed|discovered)') {
-                        $htmlFinding.Status = 'Listed in current instance'
+                    if ($links -like 'JVM loaded class*') {
+                        $htmlFinding.Current = 'Loaded in current instance (class-load record)'
+                    }
+                    elseif (-not $htmlFinding.Current) {
+                        $htmlFinding.Current = if ($links -like 'Loader discovery*') { 'Archive named by loader this session' }
+                            elseif ($links -like 'Loader listed*') { 'Mod ID listed by loader this session' }
+                            elseif ($links -like 'Resource manager listed*') { 'Mod ID listed by resource manager this session' }
+                            else { 'Current session evidence available' }
                     }
                     $currentName = [IO.Path]::GetFileName($path) -replace '[\x00-\x1f|]', ' '
                     "$($block.Id) | $currentName | $($findingHeadlines[$block.Id])"
@@ -8710,10 +8987,10 @@ try {
         if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
     )
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + $banReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
-            Bans = $banRows; BanCoverage = $banCoverage
+            Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
         }
         return
     }
@@ -9123,7 +9400,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $modReport + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport
@@ -9133,7 +9410,7 @@ $progressSection = ''
 if ($Combined) {
     Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
         Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
-        Bans = $banRows; BanCoverage = $banCoverage
+        Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
     }
 } else {
     Save-ScanReport $title $report $consoleDetails -HtmlEvidence @{ Accounts = $accountReport }

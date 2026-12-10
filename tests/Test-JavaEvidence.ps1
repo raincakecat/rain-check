@@ -316,7 +316,7 @@ function Get-Process {
     if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
 }
 
-& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt | Out-Null
+& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt | Out-Null
 $reportPath = Join-Path $downloads "Rain Check.log"
 $report = Get-Content -LiteralPath $reportPath -Raw
 $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
@@ -326,8 +326,12 @@ if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains("Log SHA-256 $logHash") -or
     -not $html.Contains('Loaded in current instance') -or
     -not $html.Contains('JVM loaded class TracedAttack') -or
+    -not $html.Contains('aria-label="Filter findings"') -or
+    -not $html.Contains('Why it matched') -or
+    -not $html.Contains('Copy finding') -or
     -not $html.Contains('Content-Security-Policy')) { throw 'HTML report lost evidence, integrity information, or read-only permissions.' }
 foreach ($expected in @(
+    'Archive trace', 'Result: Listed in Findings.',
     'entity from a hit result flows into an attack', '1 | Declared Mixin hooks',
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
