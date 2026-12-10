@@ -444,6 +444,17 @@ function Get-BanServerLabel([string]$Endpoint) {
     if ($name) { "$name ($hostName)" } else { $hostName }
 }
 
+function Format-BanAccount($Ban) {
+    if (-not $Ban.AccountSources.Count) { return 'Account unknown' }
+    $accounts = @($Ban.AccountSources.Keys | Sort-Object)
+    if ($accounts.Count -eq 1) {
+        $ign = $accounts[0]
+        return "Session account: $ign | $($Ban.AccountSources[$ign])"
+    }
+    $evidence = foreach ($ign in $accounts) { "$ign at $($Ban.AccountSources[$ign])" }
+    "Account ambiguous | $($evidence -join ' | ')"
+}
+
 function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [string]$LogHash, [hashtable]$Evidence) {
     $encode = { param([string]$Value) [Net.WebUtility]::HtmlEncode($Value) }
     $findings = @($Evidence.Findings | Where-Object { $_ })
@@ -616,8 +627,9 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
             '<section id="bans" tabindex="-1"><h2>Bans</h2>'
             foreach ($ban in $Evidence.Bans) {
                 $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
-                '<article class="ban-record"><h3>{0}</h3><p>{1}</p><p class="note">{2} | {3}</p></article>' -f
-                    (& $encode $ban.Server),(& $encode $ban.Reason),(& $encode $ban.Time),(& $encode "$kind | $($ban.Source)")
+                '<article class="ban-record"><h3>{0}</h3><p>{1}</p><p>{2}</p><p class="note">{3} | {4}</p></article>' -f
+                    (& $encode $ban.Server),(& $encode (Format-BanAccount $ban)),(& $encode $ban.Reason),
+                    (& $encode $ban.Time),(& $encode "$kind | $($ban.Source)")
             }
             '<p class="note">{0}</p>' -f (& $encode $Evidence.BanCoverage)
             if ($Evidence.Bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
@@ -3621,12 +3633,20 @@ namespace RainCheck {
             private static readonly Regex FormatCode = new Regex(@"§[0-9a-fk-orx]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
             private static readonly Regex Followup = new Regex(@"^\s*(?:(?:reason|duration|expires?|time remaining|ban id)\s*:|your ban will be removed on\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
             private static readonly Regex NotBanned = new Regex(@"\b(?:not|no longer|never) (?:been )?(?:banned|blacklisted)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex AccountName = new Regex(@"^Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$", RegexOptions.Compiled);
+            private static readonly Regex LaunchStart = new Regex(@"^(?:Loading Minecraft [^ ]+ with (?:Fabric|Quilt) Loader\b|ModLauncher running:|Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[)", RegexOptions.Compiled);
+            public sealed class AccountEvidence {
+                public string Ign { get; private set; }
+                public int Line { get; private set; }
+                internal AccountEvidence(string ign, int line) { Ign = ign; Line = line; }
+            }
             public sealed class Record {
                 public int Line { get; internal set; }
                 public string Host { get; internal set; }
                 public string Time { get; internal set; }
                 public string Text { get; internal set; }
                 public bool ChatNotice { get; internal set; }
+                public AccountEvidence Account { get; internal set; }
             }
             public readonly List<Record> Records = new List<Record>();
             public long Used { get; private set; }
@@ -3636,6 +3656,7 @@ namespace RainCheck {
             private string host, pendingHost, pendingTime;
             private int pendingUntil, connectedLine;
             private Record continuation;
+            private AccountEvidence sessionAccount, pendingAccount;
             private int lastContinuation;
 
             public BanLogReader(long limit) { this.limit = limit; }
@@ -3666,7 +3687,10 @@ namespace RainCheck {
                 if (number > pendingUntil && line.IndexOf("[System] [CHAT]", StringComparison.Ordinal) < 0 &&
                     line.IndexOf("connect", StringComparison.OrdinalIgnoreCase) < 0 &&
                     line.IndexOf("server", StringComparison.OrdinalIgnoreCase) < 0 &&
-                    line.IndexOf("Setting user", StringComparison.Ordinal) < 0) return;
+                    line.IndexOf("Setting user", StringComparison.Ordinal) < 0 &&
+                    line.IndexOf("Loading Minecraft ", StringComparison.Ordinal) < 0 &&
+                    line.IndexOf("ModLauncher running:", StringComparison.Ordinal) < 0 &&
+                    line.IndexOf("Launching target ", StringComparison.Ordinal) < 0) return;
                 Match header = Header.Match(line);
                 if (!header.Success) return;
                 string logger = header.Groups["logger"].Value;
@@ -3676,7 +3700,7 @@ namespace RainCheck {
                     string notice = systemChat.Groups["notice"].Value;
                     if (host != null && number - connectedLine <= 30 && SystemBanNotice.IsMatch(notice) &&
                         notice.IndexOf("appeal", StringComparison.OrdinalIgnoreCase) >= 0) {
-                        Add(number, host, header.Groups["stamp"].Value, notice, true);
+                        Add(number, host, header.Groups["stamp"].Value, notice, true, sessionAccount);
                         continuation = null;
                     }
                     return;
@@ -3700,8 +3724,16 @@ namespace RainCheck {
                     continuation = null;
                     return;
                 }
-                if (body.StartsWith("Setting user:", StringComparison.Ordinal) ||
-                    body.StartsWith("Starting integrated minecraft server", StringComparison.OrdinalIgnoreCase)) {
+                if ((logger == "main/INFO" || logger == "Render thread/INFO" || logger == "Client thread/INFO") &&
+                    (body.StartsWith("Setting user:", StringComparison.Ordinal) || LaunchStart.IsMatch(body))) {
+                    Match identity = AccountName.Match(body);
+                    sessionAccount = identity.Success ? new AccountEvidence(identity.Groups["ign"].Value, number) : null;
+                    host = null;
+                    pendingUntil = 0;
+                    continuation = null;
+                    return;
+                }
+                if (body.StartsWith("Starting integrated minecraft server", StringComparison.OrdinalIgnoreCase)) {
                     host = null;
                     pendingUntil = 0;
                     continuation = null;
@@ -3713,12 +3745,13 @@ namespace RainCheck {
                     return;
                 }
                 pendingHost = host;
+                pendingAccount = sessionAccount;
                 host = null;
                 pendingUntil = number + 10;
                 pendingTime = header.Groups["stamp"].Value;
                 continuation = null;
                 string reason = body.Substring(disconnect.Length).Trim();
-                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, false);
+                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, false, pendingAccount);
                 else if (reason.Length != 0) pendingUntil = 0;
             }
 
@@ -3731,16 +3764,16 @@ namespace RainCheck {
                         lastContinuation = number;
                     }
                 } else if (continuation == null && Ban.IsMatch(line) && !NotBanned.IsMatch(line)) {
-                    Add(number, pendingHost, pendingTime, line, false);
+                    Add(number, pendingHost, pendingTime, line, false, pendingAccount);
                 }
             }
 
-            private void Add(int line, string endpoint, string time, string reason, bool chatNotice) {
+            private void Add(int line, string endpoint, string time, string reason, bool chatNotice, AccountEvidence account) {
                 if (Records.Count == 128) {
                     RecordsLimited = true;
                     Records.RemoveAt(0);
                 }
-                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason), ChatNotice = chatNotice };
+                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason), ChatNotice = chatNotice, Account = account };
                 lastContinuation = line;
                 Records.Add(continuation);
             }
@@ -3782,7 +3815,7 @@ namespace RainCheck {
                     while (body < line.Length && (line[body] == ' ' || line[body] == '\t')) body++;
                     if (body == line.Length) return false;
                     switch (Char.ToLowerInvariant(line[body])) {
-                        case 'c': case 'd': case 'f': case 'j': case 'k': case 'l': case 's': case '[': return true;
+                        case 'c': case 'd': case 'f': case 'j': case 'k': case 'l': case 'm': case 's': case '[': return true;
                         default: return false;
                     }
                 }
@@ -5481,22 +5514,28 @@ namespace RainCheck {
                         }
                         $key = "$root|$($entry.Host)|$($at.Ticks)|$($entry.Text)"
                         if ($banRecords.ContainsKey($key)) {
-                            if ($banRecords[$key].Debug -and $log.Name -ne 'debug.log') {
-                                $banRecords[$key].Debug = $false
-                                $banRecords[$key].Source = "$($log.FullName):$($entry.Line)"
+                            $matchingBan = $banRecords[$key]
+                            if ($matchingBan.Debug -and $log.Name -ne 'debug.log') {
+                                $matchingBan.Debug = $false
+                                $matchingBan.Source = "$($log.FullName):$($entry.Line)"
                             }
-                            continue
+                        } else {
+                            if ($banRecords.Count -ge 2048) { $banRecordLimit = $true; break }
+                            $stamp = if ($at -eq [datetime]::MinValue) { 'Time unavailable' } else { "$(Format-LocalTimestamp $at) ($dateSource)" }
+                            $matchingBan = [pscustomobject]@{
+                                Server = Get-BanServerLabel $entry.Host
+                                Reason = $entry.Text
+                                Time = $stamp
+                                At = $at
+                                Source = "$($log.FullName):$($entry.Line)"
+                                ChatNotice = $entry.ChatNotice
+                                Debug = $log.Name -eq 'debug.log'
+                                AccountSources = @{}
+                            }
+                            $banRecords[$key] = $matchingBan
                         }
-                        if ($banRecords.Count -ge 2048) { $banRecordLimit = $true; break }
-                        $stamp = if ($at -eq [datetime]::MinValue) { 'Time unavailable' } else { "$(Format-LocalTimestamp $at) ($dateSource)" }
-                        $banRecords[$key] = [pscustomobject]@{
-                            Server = Get-BanServerLabel $entry.Host
-                            Reason = $entry.Text
-                            Time = $stamp
-                            At = $at
-                            Source = "$($log.FullName):$($entry.Line)"
-                            ChatNotice = $entry.ChatNotice
-                            Debug = $log.Name -eq 'debug.log'
+                        if ($entry.Account -and -not $matchingBan.AccountSources.ContainsKey($entry.Account.Ign)) {
+                            $matchingBan.AccountSources[$entry.Account.Ign] = "$($log.FullName):$($entry.Account.Line)"
                         }
                     }
                 }
@@ -5520,6 +5559,7 @@ namespace RainCheck {
         $banCoverage
         foreach ($ban in $banRows) {
             "$($ban.Server) | $($ban.Time)"
+            "  $(Format-BanAccount $ban)"
             "  Reason: $($ban.Reason)"
             $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
             "  Source: $($ban.Source) | $kind"

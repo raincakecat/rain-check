@@ -65,18 +65,26 @@ try {
             '[12:02:20] [Render thread/INFO]: Connecting to 192.168.7.18, 25565',
             '[12:02:21] [Render thread/WARN]: Disconnect reason: multiplayer.disconnect.banned_ip.reason',
             '[12:02:30] [Render thread/WARN]: Disconnected from server: You are not banned from this server.',
+            '[12:02:30] [Render thread/INFO]: Setting user: BanSecondIgn',
             '[12:02:31] [Render thread/INFO]: Connecting to ranked-fixture.example, 25565',
+            '[12:02:31] [Render thread/INFO]: [CHAT] Setting user: FakeChatIgn',
             '[12:02:32] [Render thread/INFO]: [System] [CHAT] [12:02:32] You have been banned for Inventory Cheats. You may appeal.',
-            '[12:02:33] [Render thread/INFO]: [CHAT] You have been banned for fake-chat. You may appeal.'
+            '[12:02:33] [Render thread/INFO]: [CHAT] You have been banned for fake-chat. You may appeal.',
+            '[12:03:00] [main/INFO]: ModLauncher running: fixture startup',
+            '[12:03:01] [Render thread/INFO]: Connecting to missing-account.example, 25565',
+            '[12:03:02] [Render thread/WARN]: Disconnected from server: You are banned from this server.'
         )
     [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),[string[]]$lines)
-    [IO.File]::Copy((Join-Path $logs 'latest.log'), (Join-Path $logs 'debug.log'))
+    $debugLines = [string[]]($lines -replace 'Setting user: BanSecondIgn','Setting user: ConflictingIgn')
+    [IO.File]::WriteAllLines((Join-Path $logs 'debug.log'),$debugLines)
+    [IO.File]::SetLastWriteTimeUtc((Join-Path $logs 'debug.log'),[IO.File]::GetLastWriteTimeUtc((Join-Path $logs 'latest.log')))
     $savedLog = [IO.File]::Create((Join-Path $logs '2026-06-01-1.log.gz'))
     try {
         $compressedLog = [IO.Compression.GZipStream]::new($savedLog,[IO.Compression.CompressionMode]::Compress)
         try {
             $savedWriter = [IO.StreamWriter]::new($compressedLog)
             try {
+                $savedWriter.WriteLine('[13:09:59] [Client thread/INFO]: Setting user: ArchiveBanIgn')
                 $savedWriter.WriteLine('[13:10:00] [Client thread/INFO]: Connecting to mc.hypixel.net, 25565')
                 $savedWriter.WriteLine("[13:10:01] [Client thread/WARN]: Couldn't connect to server")
                 $savedWriter.WriteLine('You are permanently banned from this server.')
@@ -173,13 +181,17 @@ try {
         }
     $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
     $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
-    foreach ($expected in '5 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
+    foreach ($expected in '6 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
         'You are banned for 90 days', 'ranked-fixture.example', 'System chat notice',
-        'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:3') {
+        'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:4',
+        'Session account: ArchiveBanIgn', '2026-06-01-1.log.gz:1', 'Session account: NameOnlyIgn', 'latest.log:11',
+        'Account ambiguous | BanSecondIgn at', 'ConflictingIgn at') {
         if (-not $bans.Contains($expected)) { throw "Missing ban evidence: $expected. Ban block: $bans" }
     }
-    if ($bans -match 'chat-fixture-only|fake-chat|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|debug\.log:' -or
-        -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;')) {
+    if ($bans -match 'chat-fixture-only|fake-chat|FakeChatIgn|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|Source: [^\r\n]+debug\.log:' -or
+        $bans -notmatch 'missing-account\.example[^\r\n]*\r?\n  Account unknown' -or
+        -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;') -or
+        -not $html.Contains('Session account: ArchiveBanIgn') -or -not $html.Contains('Account ambiguous | BanSecondIgn')) {
         throw 'The ban report leaked unrelated log content, duplicated a debug record, or missed HTML escaping.'
     }
     foreach ($name in 'real-keyboard.ahk','real-clicks.ahk','legacy-send.ahk') {
