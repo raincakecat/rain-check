@@ -52,7 +52,9 @@ try {
         )
     $lines += @('[12:01:00] [Render thread/INFO]: Connecting to LATENCY-PRACTICE.example, 25565') +
         (@('[12:01:01] [Render thread/INFO]: Fixture activity') * 2010) + @(
-            '[12:02:00] [Render thread/WARN]: Disconnected from server: You are temporarily banned from this server.',
+            '[12:02:00] [Render thread/WARN]: Client disconnected with reason:',
+            'You are banned for 90 days from this server!',
+            '',
             'Reason: Combat automation <fixture>',
             'Duration: 7 days',
             'Authorization: fixture_private_secret',
@@ -62,7 +64,10 @@ try {
             '[12:02:13] [Render thread/WARN]: Could not connect to server: You have been banned for rule violations.',
             '[12:02:20] [Render thread/INFO]: Connecting to 192.168.7.18, 25565',
             '[12:02:21] [Render thread/WARN]: Disconnect reason: multiplayer.disconnect.banned_ip.reason',
-            '[12:02:30] [Render thread/WARN]: Disconnected from server: You are not banned from this server.'
+            '[12:02:30] [Render thread/WARN]: Disconnected from server: You are not banned from this server.',
+            '[12:02:31] [Render thread/INFO]: Connecting to ranked-fixture.example, 25565',
+            '[12:02:32] [Render thread/INFO]: [System] [CHAT] [12:02:32] You have been banned for Inventory Cheats. You may appeal.',
+            '[12:02:33] [Render thread/INFO]: [CHAT] You have been banned for fake-chat. You may appeal.'
         )
     [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),[string[]]$lines)
     [IO.File]::Copy((Join-Path $logs 'latest.log'), (Join-Path $logs 'debug.log'))
@@ -168,11 +173,12 @@ try {
         }
     $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
     $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
-    foreach ($expected in '4 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
+    foreach ($expected in '5 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
+        'You are banned for 90 days', 'ranked-fixture.example', 'System chat notice',
         'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:3') {
         if (-not $bans.Contains($expected)) { throw "Missing ban evidence: $expected. Ban block: $bans" }
     }
-    if ($bans -match 'chat-fixture-only|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|debug\.log:' -or
+    if ($bans -match 'chat-fixture-only|fake-chat|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|debug\.log:' -or
         -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;')) {
         throw 'The ban report leaked unrelated log content, duplicated a debug record, or missed HTML escaping.'
     }

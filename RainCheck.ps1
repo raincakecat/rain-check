@@ -615,8 +615,9 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
         if ($sections.Contains('bans')) {
             '<section id="bans" tabindex="-1"><h2>Bans</h2>'
             foreach ($ban in $Evidence.Bans) {
+                $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
                 '<article class="ban-record"><h3>{0}</h3><p>{1}</p><p class="note">{2} | {3}</p></article>' -f
-                    (& $encode $ban.Server),(& $encode $ban.Reason),(& $encode $ban.Time),(& $encode $ban.Source)
+                    (& $encode $ban.Server),(& $encode $ban.Reason),(& $encode $ban.Time),(& $encode "$kind | $($ban.Source)")
             }
             '<p class="note">{0}</p>' -f (& $encode $Evidence.BanCoverage)
             if ($Evidence.Bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
@@ -3612,7 +3613,9 @@ namespace RainCheck {
         public sealed class BanLogReader {
             private static readonly Regex Header = new Regex(@"^\[(?<stamp>(?:(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?\d{2}:\d{2}:\d{2})(?:[.,]\d{1,6})?\] \[(?<logger>[^\]\r\n]{1,120})\](?::| \[[^\]\r\n]{1,120}\]:)\s*(?<body>.*)$", RegexOptions.Compiled);
             private static readonly Regex Connection = new Regex(@"^(?:Connecting to|Joining server)\s+(?<host>\[[0-9a-f:.]+\]|[a-z0-9_.:-]{1,255})(?:,\s*(?<port>\d{1,5}))?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-            private static readonly Regex Disconnect = new Regex(@"^(?:(?:Disconnected from (?:the )?server|Connection (?:lost|closed)|Disconnect reason|(?:could not|couldn't|failed to|can't|cannot) connect to (?:the )?server|Kicked from (?:the )?server)(?:\s*:\s*|$)|(?:disconnect|login disconnect)(?: packet)? (?:received|reason)(?:\s*:\s*|$))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex Disconnect = new Regex(@"^(?:(?:Client disconnected with reason|Disconnected from (?:the )?server|Connection (?:lost|closed)|Disconnect reason|(?:could not|couldn't|failed to|can't|cannot) connect to (?:the )?server|Kicked from (?:the )?server)(?:\s*:\s*|$)|(?:disconnect|login disconnect)(?: packet)? (?:received|reason)(?:\s*:\s*|$))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex SystemChat = new Regex(@"^\[System\] \[CHAT\] (?:\[\d{2}:\d{2}:\d{2}\] )?(?<notice>.+)$", RegexOptions.Compiled);
+            private static readonly Regex SystemBanNotice = new Regex(@"^You (?:have been|are) (?:permanently |temporarily )?(?:banned|blacklisted) (?:for|from)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
             private static readonly Regex Ban = new Regex(@"(?:\b(?:multiplayer\.disconnect\.(?:banned_ip|banned|ip_banned)(?:\.[a-z_]+)?|disconnect\.banned)\b|\b(?:you(?:'ve| have| are| were|'re)? (?:been )?(?:(?:temporarily|permanently) )?(?:banned|blacklisted)|your (?:account|ip(?: address)?) (?:has been|is|was) (?:(?:temporarily|permanently) )?(?:banned|blacklisted)|(?:ip|account) ban(?:ned)?|banned (?:from|by|for|until)|ban(?:ned)? reason\s*:|(?:permanent|temporary) ban)\b|^\s*(?:banned|blacklisted)\s*[.!:]?\s*$|\b(?:gesperrt|gebannt|expulsado permanentemente|banni|baneado|забанен|заблокирован)\b|封禁|バンされ)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
             private static readonly Regex Secret = new Regex(@"(?i)(?:--?(?:access[-_]?token|password|session[-_]?id|token)\b|\b(?:access[-_ ]?token|password|authorization|bearer|session[-_ ]?id|ban[-_ ]?id)\s*[:=])\s*[^,;|\r\n]+|https?://[^\s]+", RegexOptions.Compiled);
             private static readonly Regex FormatCode = new Regex(@"§[0-9a-fk-orx]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
@@ -3623,6 +3626,7 @@ namespace RainCheck {
                 public string Host { get; internal set; }
                 public string Time { get; internal set; }
                 public string Text { get; internal set; }
+                public bool ChatNotice { get; internal set; }
             }
             public readonly List<Record> Records = new List<Record>();
             public long Used { get; private set; }
@@ -3630,7 +3634,7 @@ namespace RainCheck {
             public bool RecordsLimited { get; private set; }
             private readonly long limit;
             private string host, pendingHost, pendingTime;
-            private int pendingUntil;
+            private int pendingUntil, connectedLine;
             private Record continuation;
             private int lastContinuation;
 
@@ -3659,13 +3663,24 @@ namespace RainCheck {
                     ReadFollowup(FormatCode.Replace(line, ""), number);
                     return;
                 }
-                if (number > pendingUntil && line.IndexOf("connect", StringComparison.OrdinalIgnoreCase) < 0 &&
+                if (number > pendingUntil && line.IndexOf("[System] [CHAT]", StringComparison.Ordinal) < 0 &&
+                    line.IndexOf("connect", StringComparison.OrdinalIgnoreCase) < 0 &&
                     line.IndexOf("server", StringComparison.OrdinalIgnoreCase) < 0 &&
                     line.IndexOf("Setting user", StringComparison.Ordinal) < 0) return;
                 Match header = Header.Match(line);
                 if (!header.Success) return;
                 string logger = header.Groups["logger"].Value;
                 string body = FormatCode.Replace(header.Groups["body"].Value, "");
+                Match systemChat = SystemChat.Match(body);
+                if (systemChat.Success) {
+                    string notice = systemChat.Groups["notice"].Value;
+                    if (host != null && number - connectedLine <= 30 && SystemBanNotice.IsMatch(notice) &&
+                        notice.IndexOf("appeal", StringComparison.OrdinalIgnoreCase) >= 0) {
+                        Add(number, host, header.Groups["stamp"].Value, notice, true);
+                        continuation = null;
+                    }
+                    return;
+                }
                 if (logger.StartsWith("Server thread/", StringComparison.OrdinalIgnoreCase) ||
                     body.StartsWith("[CHAT]", StringComparison.OrdinalIgnoreCase) ||
                     body.StartsWith("[System]", StringComparison.OrdinalIgnoreCase)) return;
@@ -3673,6 +3688,7 @@ namespace RainCheck {
                 if (connecting.Success) {
                     host = connecting.Groups["host"].Value;
                     if (connecting.Groups["port"].Success) host += ":" + connecting.Groups["port"].Value;
+                    connectedLine = number;
                     pendingUntil = 0;
                     continuation = null;
                     return;
@@ -3698,30 +3714,33 @@ namespace RainCheck {
                 }
                 pendingHost = host;
                 host = null;
-                pendingUntil = number + 6;
+                pendingUntil = number + 10;
                 pendingTime = header.Groups["stamp"].Value;
                 continuation = null;
                 string reason = body.Substring(disconnect.Length).Trim();
-                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason);
+                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, false);
                 else if (reason.Length != 0) pendingUntil = 0;
             }
 
             private void ReadFollowup(string line, int number) {
                 if (number > pendingUntil) return;
-                if (continuation != null && number == lastContinuation + 1 && Followup.IsMatch(line)) {
-                    continuation.Text = Clean(continuation.Text + " | " + line.Trim());
-                    lastContinuation = number;
+                if (continuation != null && number == lastContinuation + 1) {
+                    if (line.Trim().Length == 0) lastContinuation = number;
+                    else if (Followup.IsMatch(line)) {
+                        continuation.Text = Clean(continuation.Text + " | " + line.Trim());
+                        lastContinuation = number;
+                    }
                 } else if (continuation == null && Ban.IsMatch(line) && !NotBanned.IsMatch(line)) {
-                    Add(number, pendingHost, pendingTime, line);
+                    Add(number, pendingHost, pendingTime, line, false);
                 }
             }
 
-            private void Add(int line, string endpoint, string time, string reason) {
+            private void Add(int line, string endpoint, string time, string reason, bool chatNotice) {
                 if (Records.Count == 128) {
                     RecordsLimited = true;
                     Records.RemoveAt(0);
                 }
-                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason) };
+                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason), ChatNotice = chatNotice };
                 lastContinuation = line;
                 Records.Add(continuation);
             }
@@ -3744,7 +3763,7 @@ namespace RainCheck {
                         else longLine = true;
                         if (newline < 0) break;
                         line++;
-                        if (!longLine) Parse(text.ToString().TrimEnd('\r'), line);
+                        if (!longLine && (line <= pendingUntil || MightBeEvent(text))) Parse(text.ToString().TrimEnd('\r'), line);
                         text.Clear();
                         longLine = false;
                         offset = newline + 1;
@@ -3753,6 +3772,21 @@ namespace RainCheck {
                     if (Used >= limit - 1) break;
                 }
                 if (!Limited && !longLine && text.Length != 0) Parse(text.ToString().TrimEnd('\r'), line + 1);
+            }
+
+            private static bool MightBeEvent(StringBuilder line) {
+                if (line.Length < 15 || line[0] != '[') return false;
+                for (int i = 10; i + 2 < line.Length && i < 280; i++) {
+                    if (line[i] != ']' || line[i + 1] != ':') continue;
+                    int body = i + 2;
+                    while (body < line.Length && (line[body] == ' ' || line[body] == '\t')) body++;
+                    if (body == line.Length) return false;
+                    switch (Char.ToLowerInvariant(line[body])) {
+                        case 'c': case 'd': case 'f': case 'j': case 'k': case 'l': case 's': case '[': return true;
+                        default: return false;
+                    }
+                }
+                return false;
             }
         }
 
@@ -5236,7 +5270,8 @@ namespace RainCheck {
     }
     $launchLogFolders = 0
     $banRecords = @{}
-    $banRemaining = 512MB
+    # The reader accounts for UTF-16 code units, so this covers about 8 GiB of typical game log text.
+    $banRemaining = 16GB
     $banFiles = 0
     $banLimitedFiles = 0
     $banSkippedFiles = 0
@@ -5266,7 +5301,7 @@ namespace RainCheck {
             $banReader = $null
             try {
                 if ($banRemaining -gt 0) {
-                    $banReader = [RainCheck.ArchiveIndicators+BanLogReader]::new([Math]::Min(32MB,$banRemaining))
+                    $banReader = [RainCheck.ArchiveIndicators+BanLogReader]::new([Math]::Min(2GB,$banRemaining))
                 } else { $banSkippedFiles++ }
                 $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
                 $stream = $inputFile
@@ -5460,6 +5495,7 @@ namespace RainCheck {
                             Time = $stamp
                             At = $at
                             Source = "$($log.FullName):$($entry.Line)"
+                            ChatNotice = $entry.ChatNotice
                             Debug = $log.Name -eq 'debug.log'
                         }
                     }
@@ -5471,7 +5507,8 @@ namespace RainCheck {
         }
     }
     $banRows = @($banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source | Select-Object -First 20)
-    $banCoverage = "$($banRecords.Count) ban messages across $banFiles logs checked."
+    $banCoverage = if ($banRecords.Count) { "$($banRecords.Count) ban messages across $banFiles logs checked." }
+        else { "No ban messages found in the $banFiles logs checked." }
     if ($banRecords.Count -gt $banRows.Count) { $banCoverage += " Showing the latest $($banRows.Count)." }
     if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) {
         $banCoverage += " Incomplete coverage ($banLimitedFiles logs limited, $banSkippedFiles skipped, $banUnreadable read failures)."
@@ -5484,7 +5521,8 @@ namespace RainCheck {
         foreach ($ban in $banRows) {
             "$($ban.Server) | $($ban.Time)"
             "  Reason: $($ban.Reason)"
-            "  Source: $($ban.Source)"
+            $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
+            "  Source: $($ban.Source) | $kind"
         }
         if ($banRows.Count) { 'Messages describe past log records. Current ban status is unknown.' }
         ''
