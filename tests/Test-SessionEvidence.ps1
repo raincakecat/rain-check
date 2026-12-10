@@ -50,7 +50,35 @@ try {
         '[12:00:09] [main/INFO]: Setting user: OfflineIgn',
         '[12:00:10] [main/INFO]: Setting user: NameOnlyIgn'
         )
-    [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),$lines)
+    $lines += @('[12:01:00] [Render thread/INFO]: Connecting to LATENCY-PRACTICE.example, 25565') +
+        (@('[12:01:01] [Render thread/INFO]: Fixture activity') * 2010) + @(
+            '[12:02:00] [Render thread/WARN]: Disconnected from server: You are temporarily banned from this server.',
+            'Reason: Combat automation <fixture>',
+            'Duration: 7 days',
+            'Authorization: fixture_private_secret',
+            '[12:02:10] [Render thread/INFO]: Connecting to lobby.example, 25565',
+            '[12:02:11] [Render thread/INFO]: [CHAT] You were banned from this server. chat-fixture-only',
+            '[12:02:12] [Render thread/WARN]: Disconnected from server: Timed out.',
+            '[12:02:13] [Render thread/WARN]: Could not connect to server: You have been banned for rule violations.',
+            '[12:02:20] [Render thread/INFO]: Connecting to 192.168.7.18, 25565',
+            '[12:02:21] [Render thread/WARN]: Disconnect reason: multiplayer.disconnect.banned_ip.reason',
+            '[12:02:30] [Render thread/WARN]: Disconnected from server: You are not banned from this server.'
+        )
+    [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),[string[]]$lines)
+    [IO.File]::Copy((Join-Path $logs 'latest.log'), (Join-Path $logs 'debug.log'))
+    $savedLog = [IO.File]::Create((Join-Path $logs '2026-06-01-1.log.gz'))
+    try {
+        $compressedLog = [IO.Compression.GZipStream]::new($savedLog,[IO.Compression.CompressionMode]::Compress)
+        try {
+            $savedWriter = [IO.StreamWriter]::new($compressedLog)
+            try {
+                $savedWriter.WriteLine('[13:10:00] [Client thread/INFO]: Connecting to mc.hypixel.net, 25565')
+                $savedWriter.WriteLine("[13:10:01] [Client thread/WARN]: Couldn't connect to server")
+                $savedWriter.WriteLine('You are permanently banned from this server.')
+                $savedWriter.WriteLine('Reason: sample archive reason')
+            } finally { $savedWriter.Dispose() }
+        } finally { $compressedLog.Dispose() }
+    } finally { $savedLog.Dispose() }
     $clock = Get-Date
     $pcaStamp = $clock.ToUniversalTime().AddMinutes(-6).ToString('o')
     $amcachePath = Join-Path $workspace 'amcache.csv'
@@ -138,6 +166,16 @@ try {
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
     if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
         }
+    $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
+    $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
+    foreach ($expected in '4 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
+        'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:3') {
+        if (-not $bans.Contains($expected)) { throw "Missing ban evidence: $expected. Ban block: $bans" }
+    }
+    if ($bans -match 'chat-fixture-only|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|debug\.log:' -or
+        -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;')) {
+        throw 'The ban report leaked unrelated log content, duplicated a debug record, or missed HTML escaping.'
+    }
     foreach ($name in 'real-keyboard.ahk','real-clicks.ahk','legacy-send.ahk') {
         if (-not $report.Contains($name)) { throw "Expected AutoHotkey evidence for $name." }
     }
@@ -204,7 +242,7 @@ java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
     if ($removableHistory.Count -ne 1 -or $removableHistory[0].Current -ne $first -or $removableHistory[0].Source -ne 'Windows Prefetch') {
         throw "Expected one validated removable Prefetch record, got $($removableHistory.Count)."
     }
-    'PASS: session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, macros, and Prefetch references.'
+    'PASS: session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, bans, macros, and Prefetch references.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

@@ -401,6 +401,49 @@ function Get-ReportSection([string[]]$Lines, [string]$Heading) {
     }
 }
 
+function Get-BanServerLabel([string]$Endpoint) {
+    if (-not $Endpoint) { return 'Server unknown' }
+    $hostName = $Endpoint
+    $port = $null
+    if ($Endpoint -match '^\[(?<host>[a-f0-9:.]+)\](?::(?<port>\d{1,5}))?$' -or
+        $Endpoint -match '^(?<host>[^:]+):(?<port>\d{1,5})$') {
+        $hostName = $Matches.host
+        $port = $Matches.port
+        if ($port -and ([int]$port -lt 1 -or [int]$port -gt 65535)) { return 'Server unknown' }
+    }
+    $hostName = $hostName.TrimEnd('.').ToLowerInvariant()
+    $address = $null
+    if ([Net.IPAddress]::TryParse($hostName,[ref]$address)) {
+        if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+        $octets = $address.GetAddressBytes()
+        if ([Net.IPAddress]::IsLoopback($address) -or $address.IsIPv6LinkLocal -or
+            ($octets.Length -eq 16 -and ($octets[0] -band 254) -eq 252) -or
+            ($octets.Length -eq 4 -and ($octets[0] -in 0,10,127 -or
+                ($octets[0] -eq 192 -and $octets[1] -eq 168) -or
+                ($octets[0] -eq 172 -and $octets[1] -in 16..31) -or
+                ($octets[0] -eq 169 -and $octets[1] -eq 254) -or
+                ($octets[0] -eq 100 -and $octets[1] -in 64..127)))) { return 'Private server' }
+        $hostName = $address.ToString()
+    } elseif ($hostName -notmatch '^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$' -or
+        $hostName -match '\.(?:local|lan|internal|home|localhost|home\.arpa)$') { return 'Private server' }
+    if ($port -and $port -ne '25565') {
+        if ($hostName.Contains(':')) { return ('[{0}]:{1}' -f $hostName,$port) }
+        return ('{0}:{1}' -f $hostName,$port)
+    }
+    $name = switch ($hostName) {
+        'mc.hypixel.net' { 'Hypixel' }
+        'play.pvplegacy.net' { 'PvP Legacy' }
+        'mcpvp.club' { 'PvP Club' }
+        { $_ -in 'stray.gg','eu.stray.gg','as.stray.gg' } { 'Stray PvP' }
+        { $_ -in 'minemen.club','na.minemen.club','eu.minemen.club','as.minemen.club' } { 'Minemen Club' }
+        'donutsmp.net' { 'DonutSMP' }
+        'hoplite.gg' { 'Hoplite' }
+        'play.mccisland.net' { 'MCC Island' }
+        'play.cubecraft.net' { 'CubeCraft' }
+    }
+    if ($name) { "$name ($hostName)" } else { $hostName }
+}
+
 function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [string]$LogHash, [hashtable]$Evidence) {
     $encode = { param([string]$Value) [Net.WebUtility]::HtmlEncode($Value) }
     $findings = @($Evidence.Findings | Where-Object { $_ })
@@ -410,6 +453,7 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
     if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Findings' }
     if ($Evidence.Accounts) { $sections.accounts = 'Minecraft accounts' }
+    if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
     $historyLines = @(Get-ReportSection $Lines 'Windows history')
     if ($historyLines.Count) { $sections.history = 'Windows history' }
     $coverage = @(foreach ($heading in 'Drive coverage','Scan coverage','Coverage','Read issues') {
@@ -457,6 +501,8 @@ h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5
 .current-row time { color: var(--muted); }
 .status, .note { color: var(--muted); }
 .note { font-size: .875rem; }
+.ban-record { border-bottom: 1px solid var(--edge); padding-block: .8rem; overflow-wrap: anywhere; }
+.ban-record h3, .ban-record p { margin: 0 0 .3rem; }
 .mono, time, pre, .id { font-family: var(--mono); overflow-wrap: anywhere; }
 time, .mono { font-size: .8125rem; }
 .id { color: var(--muted); font-size: .75rem; }
@@ -504,6 +550,7 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
   .report:has(#current:target) .report-nav a[href="#current"],
   .report:has(#findings:target, #findings :target) .report-nav a[href="#findings"],
   .report:has(#accounts:target) .report-nav a[href="#accounts"],
+  .report:has(#bans:target) .report-nav a[href="#bans"],
   .report:has(#history:target) .report-nav a[href="#history"],
   .report:has(#coverage:target) .report-nav a[href="#coverage"],
   .report:has(#diagnostic:target) .report-nav a[href="#diagnostic"],
@@ -564,6 +611,16 @@ footer { grid-column: 1 / -1; border-top: 1px solid var(--edge); padding-block: 
         if ($sections.Contains('accounts')) {
             '<section id="accounts" tabindex="-1"><h2>Minecraft accounts</h2><pre>{0}</pre></section>' -f
                 (& $encode (($Evidence.Accounts | Select-Object -Skip 2) -join "`n").Trim())
+        }
+        if ($sections.Contains('bans')) {
+            '<section id="bans" tabindex="-1"><h2>Bans</h2>'
+            foreach ($ban in $Evidence.Bans) {
+                '<article class="ban-record"><h3>{0}</h3><p>{1}</p><p class="note">{2} | {3}</p></article>' -f
+                    (& $encode $ban.Server),(& $encode $ban.Reason),(& $encode $ban.Time),(& $encode $ban.Source)
+            }
+            '<p class="note">{0}</p>' -f (& $encode $Evidence.BanCoverage)
+            if ($Evidence.Bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
+            '</section>'
         }
         if ($sections.Contains('history')) {
             '<section id="history" tabindex="-1"><h2>Windows history</h2><pre>{0}</pre></section>' -f (& $encode ($historyLines -join "`n").Trim())
@@ -3513,11 +3570,13 @@ namespace RainCheck {
             }
 
             private readonly StreamReader reader;
+            private readonly BanLogReader bans;
             public int LineNumber { get; private set; }
             public List<AccountLine> AccountLines { get; private set; }
 
-            public LaunchLogReader(StreamReader reader, bool shareAccounts) {
+            public LaunchLogReader(StreamReader reader, bool shareAccounts, BanLogReader bans) {
                 this.reader = reader;
+                this.bans = bans;
                 if (shareAccounts) AccountLines = new List<AccountLine>();
             }
 
@@ -3526,6 +3585,7 @@ namespace RainCheck {
                 string line = reader.ReadLine();
                 if (line == null) return null;
                 LineNumber++;
+                if (bans != null) bans.Observe(line, LineNumber);
                 if (AccountLines != null) {
                     // Forge launch arguments can contain credentials. Leave those logs to the account reader.
                     if (line.Contains("/MODLAUNCHER]: Launching target ")) AccountLines = null;
@@ -3547,6 +3607,153 @@ namespace RainCheck {
                 return null;
             }
 
+        }
+
+        public sealed class BanLogReader {
+            private static readonly Regex Header = new Regex(@"^\[(?<stamp>(?:(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?\d{2}:\d{2}:\d{2})(?:[.,]\d{1,6})?\] \[(?<logger>[^\]\r\n]{1,120})\](?::| \[[^\]\r\n]{1,120}\]:)\s*(?<body>.*)$", RegexOptions.Compiled);
+            private static readonly Regex Connection = new Regex(@"^(?:Connecting to|Joining server)\s+(?<host>\[[0-9a-f:.]+\]|[a-z0-9_.:-]{1,255})(?:,\s*(?<port>\d{1,5}))?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex Disconnect = new Regex(@"^(?:(?:Disconnected from (?:the )?server|Connection (?:lost|closed)|Disconnect reason|(?:could not|couldn't|failed to|can't|cannot) connect to (?:the )?server|Kicked from (?:the )?server)(?:\s*:\s*|$)|(?:disconnect|login disconnect)(?: packet)? (?:received|reason)(?:\s*:\s*|$))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex Ban = new Regex(@"(?:\b(?:multiplayer\.disconnect\.(?:banned_ip|banned|ip_banned)(?:\.[a-z_]+)?|disconnect\.banned)\b|\b(?:you(?:'ve| have| are| were|'re)? (?:been )?(?:(?:temporarily|permanently) )?(?:banned|blacklisted)|your (?:account|ip(?: address)?) (?:has been|is|was) (?:(?:temporarily|permanently) )?(?:banned|blacklisted)|(?:ip|account) ban(?:ned)?|banned (?:from|by|for|until)|ban(?:ned)? reason\s*:|(?:permanent|temporary) ban)\b|^\s*(?:banned|blacklisted)\s*[.!:]?\s*$|\b(?:gesperrt|gebannt|expulsado permanentemente|banni|baneado|забанен|заблокирован)\b|封禁|バンされ)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex Secret = new Regex(@"(?i)(?:--?(?:access[-_]?token|password|session[-_]?id|token)\b|\b(?:access[-_ ]?token|password|authorization|bearer|session[-_ ]?id|ban[-_ ]?id)\s*[:=])\s*[^,;|\r\n]+|https?://[^\s]+", RegexOptions.Compiled);
+            private static readonly Regex FormatCode = new Regex(@"§[0-9a-fk-orx]", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex Followup = new Regex(@"^\s*(?:(?:reason|duration|expires?|time remaining|ban id)\s*:|your ban will be removed on\b)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            private static readonly Regex NotBanned = new Regex(@"\b(?:not|no longer|never) (?:been )?(?:banned|blacklisted)\b", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+            public sealed class Record {
+                public int Line { get; internal set; }
+                public string Host { get; internal set; }
+                public string Time { get; internal set; }
+                public string Text { get; internal set; }
+            }
+            public readonly List<Record> Records = new List<Record>();
+            public long Used { get; private set; }
+            public bool Limited { get; private set; }
+            public bool RecordsLimited { get; private set; }
+            private readonly long limit;
+            private string host, pendingHost, pendingTime;
+            private int pendingUntil;
+            private Record continuation;
+            private int lastContinuation;
+
+            public BanLogReader(long limit) { this.limit = limit; }
+
+            private static string Clean(string text) {
+                text = Secret.Replace(FormatCode.Replace(text, ""), "[redacted]");
+                var safe = new StringBuilder();
+                foreach (char c in text) {
+                    if (safe.Length >= 480) break;
+                    if (!Char.IsControl(c) && Char.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.Format) safe.Append(c);
+                }
+                return safe.ToString().Trim();
+            }
+
+            public void Observe(string line, int number) {
+                if (Limited) return;
+                Used += 2L * (line.Length + 1);
+                if (Used >= limit) { Limited = true; return; }
+                Parse(line, number);
+            }
+
+            private void Parse(string line, int number) {
+                if (line.Length > 4096) return;
+                if (!line.StartsWith("[", StringComparison.Ordinal)) {
+                    ReadFollowup(FormatCode.Replace(line, ""), number);
+                    return;
+                }
+                if (number > pendingUntil && line.IndexOf("connect", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    line.IndexOf("server", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    line.IndexOf("Setting user", StringComparison.Ordinal) < 0) return;
+                Match header = Header.Match(line);
+                if (!header.Success) return;
+                string logger = header.Groups["logger"].Value;
+                string body = FormatCode.Replace(header.Groups["body"].Value, "");
+                if (logger.StartsWith("Server thread/", StringComparison.OrdinalIgnoreCase) ||
+                    body.StartsWith("[CHAT]", StringComparison.OrdinalIgnoreCase) ||
+                    body.StartsWith("[System]", StringComparison.OrdinalIgnoreCase)) return;
+                Match connecting = Connection.Match(body);
+                if (connecting.Success) {
+                    host = connecting.Groups["host"].Value;
+                    if (connecting.Groups["port"].Success) host += ":" + connecting.Groups["port"].Value;
+                    pendingUntil = 0;
+                    continuation = null;
+                    return;
+                }
+                if (body.StartsWith("Connecting to ", StringComparison.OrdinalIgnoreCase) ||
+                    body.StartsWith("Joining server ", StringComparison.OrdinalIgnoreCase)) {
+                    host = null;
+                    pendingUntil = 0;
+                    continuation = null;
+                    return;
+                }
+                if (body.StartsWith("Setting user:", StringComparison.Ordinal) ||
+                    body.StartsWith("Starting integrated minecraft server", StringComparison.OrdinalIgnoreCase)) {
+                    host = null;
+                    pendingUntil = 0;
+                    continuation = null;
+                    return;
+                }
+                Match disconnect = Disconnect.Match(body);
+                if (!disconnect.Success) {
+                    if (number <= pendingUntil && Followup.IsMatch(body)) ReadFollowup(body, number);
+                    return;
+                }
+                pendingHost = host;
+                host = null;
+                pendingUntil = number + 6;
+                pendingTime = header.Groups["stamp"].Value;
+                continuation = null;
+                string reason = body.Substring(disconnect.Length).Trim();
+                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason);
+                else if (reason.Length != 0) pendingUntil = 0;
+            }
+
+            private void ReadFollowup(string line, int number) {
+                if (number > pendingUntil) return;
+                if (continuation != null && number == lastContinuation + 1 && Followup.IsMatch(line)) {
+                    continuation.Text = Clean(continuation.Text + " | " + line.Trim());
+                    lastContinuation = number;
+                } else if (continuation == null && Ban.IsMatch(line) && !NotBanned.IsMatch(line)) {
+                    Add(number, pendingHost, pendingTime, line);
+                }
+            }
+
+            private void Add(int line, string endpoint, string time, string reason) {
+                if (Records.Count == 128) {
+                    RecordsLimited = true;
+                    Records.RemoveAt(0);
+                }
+                continuation = new Record { Line = line, Host = endpoint, Time = time, Text = Clean(reason) };
+                lastContinuation = line;
+                Records.Add(continuation);
+            }
+
+            public void ReadRemaining(StreamReader reader, int line) {
+                if (Limited) return;
+                var buffer = new char[8192];
+                var text = new StringBuilder();
+                bool longLine = false;
+                while (!Limited) {
+                    int request = (int)Math.Min(buffer.Length, Math.Max(1L, (limit - Used) / 2));
+                    int count = reader.Read(buffer, 0, request);
+                    if (count == 0) break;
+                    Used += 2L * count;
+                    int offset = 0;
+                    while (offset < count) {
+                        int newline = Array.IndexOf(buffer, '\n', offset, count - offset);
+                        int length = (newline < 0 ? count : newline) - offset;
+                        if (!longLine && text.Length + length <= 4096) text.Append(buffer, offset, length);
+                        else longLine = true;
+                        if (newline < 0) break;
+                        line++;
+                        if (!longLine) Parse(text.ToString().TrimEnd('\r'), line);
+                        text.Clear();
+                        longLine = false;
+                        offset = newline + 1;
+                    }
+                    if (Used >= limit - 1) Limited = reader.Peek() >= 0;
+                    if (Used >= limit - 1) break;
+                }
+                if (!Limited && !longLine && text.Length != 0) Parse(text.ToString().TrimEnd('\r'), line + 1);
+            }
         }
 
         public static int FindModuleFamilies(ZipArchive archive) {
@@ -5028,6 +5235,13 @@ namespace RainCheck {
         if ($unavailable) { $jvmLogStatus += " Unavailable or outside limits: $unavailable logs." }
     }
     $launchLogFolders = 0
+    $banRecords = @{}
+    $banRemaining = 512MB
+    $banFiles = 0
+    $banLimitedFiles = 0
+    $banSkippedFiles = 0
+    $banUnreadable = 0
+    $banRecordLimit = $false
     $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
     $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
     foreach ($folder in $logDirectories) {
@@ -5040,12 +5254,20 @@ namespace RainCheck {
             $logs = @(Get-ChildItem -LiteralPath $folder -File | Where-Object {
                 $_.Name -in 'latest.log','debug.log' -or $_.Name -match '^\d{4}-\d{2}-\d{2}-\d+\.log\.gz$'
             } | Sort-Object -Property @{Expression={$_.Name -in 'latest.log','debug.log'};Descending=$true},@{Expression={$_.Name};Descending=$true})
-        } catch { $issues.Add("Launch log directory could not be read: $folder"); continue }
+        } catch {
+            $banUnreadable++
+            $issues.Add("Launch log directory could not be read: $folder")
+            continue
+        }
         foreach ($log in $logs) {
             $inputFile = $null
             $stream = $null
             $reader = $null
+            $banReader = $null
             try {
+                if ($banRemaining -gt 0) {
+                    $banReader = [RainCheck.ArchiveIndicators+BanLogReader]::new([Math]::Min(32MB,$banRemaining))
+                } else { $banSkippedFiles++ }
                 $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
                 $stream = $inputFile
                 if ($log.Extension -eq '.gz') { $stream = [IO.Compression.GZipStream]::new($inputFile, [IO.Compression.CompressionMode]::Decompress, $true) }
@@ -5060,7 +5282,7 @@ namespace RainCheck {
                 $completeResourceListing = $false
                 $readListings = $log.Name -ne 'debug.log'
                 $shareAccounts = $Combined -and $readListings -and $sharedAccountLogs.Count -lt 16000 -and $sharedAccountLogLines -lt 32768
-                $launchReader = [RainCheck.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts)
+                $launchReader = [RainCheck.ArchiveIndicators+LaunchLogReader]::new($reader, $shareAccounts, $banReader)
                 while ($null -ne ($line = $launchReader.ReadModLine($listing, ($readListings -and -not $completeResourceListing), $originLog, ($dynamicAgentEvidence.Count -lt 30)))) {
                     $lineNumber = $launchReader.LineNumber
                     if ($line.Length -le 4096 -and $dynamicAgentEvidence.Count -lt 30 -and $line.Contains('agent has been loaded dynamically')) {
@@ -5196,14 +5418,77 @@ namespace RainCheck {
                         $sharedAccountLogLines += $accountLines.Count
                     }
                 }
-            } catch { $issues.Add("Launch log could not be read: $($log.FullName)") }
+                if ($banReader) { $banReader.ReadRemaining($reader,$launchReader.LineNumber) }
+            } catch {
+                $issues.Add("Launch log could not be read: $($log.FullName)")
+                if ($banReader) { $banUnreadable++ }
+            }
             finally {
+                if ($banReader) {
+                    $banFiles++
+                    $banRemaining -= $banReader.Used
+                    if ($banReader.Limited) { $banLimitedFiles++ }
+                    if ($banReader.RecordsLimited) { $banRecordLimit = $true }
+                    foreach ($entry in $banReader.Records) {
+                        $at = [datetime]::MinValue
+                        $dateSource = 'log timestamp'
+                        if (-not [datetime]::TryParseExact($entry.Time,[string[]]@('yyyy-MM-dd HH:mm:ss','ddMMMyyyy HH:mm:ss'),$dateCulture,'None',[ref]$at)) {
+                            $day = $log.LastWriteTime.Date
+                            $dateSource = 'estimated from file date'
+                            if ($log.Name -match '^\d{4}-\d{2}-\d{2}' -and
+                                [datetime]::TryParseExact($Matches[0],'yyyy-MM-dd',$dateCulture,'None',[ref]$at)) {
+                                $day = $at
+                                $dateSource = 'archive date'
+                            }
+                            $banClock = [timespan]::Zero
+                            if ([timespan]::TryParseExact($entry.Time,'hh\:mm\:ss',$dateCulture,[ref]$banClock)) { $at = $day.Add($banClock) }
+                            else { $at = [datetime]::MinValue }
+                        }
+                        $key = "$root|$($entry.Host)|$($at.Ticks)|$($entry.Text)"
+                        if ($banRecords.ContainsKey($key)) {
+                            if ($banRecords[$key].Debug -and $log.Name -ne 'debug.log') {
+                                $banRecords[$key].Debug = $false
+                                $banRecords[$key].Source = "$($log.FullName):$($entry.Line)"
+                            }
+                            continue
+                        }
+                        if ($banRecords.Count -ge 2048) { $banRecordLimit = $true; break }
+                        $stamp = if ($at -eq [datetime]::MinValue) { 'Time unavailable' } else { "$(Format-LocalTimestamp $at) ($dateSource)" }
+                        $banRecords[$key] = [pscustomobject]@{
+                            Server = Get-BanServerLabel $entry.Host
+                            Reason = $entry.Text
+                            Time = $stamp
+                            At = $at
+                            Source = "$($log.FullName):$($entry.Line)"
+                            Debug = $log.Name -eq 'debug.log'
+                        }
+                    }
+                }
                 if ($reader) { $reader.Dispose() }
                 if ($stream -and $stream -ne $inputFile) { $stream.Dispose() }
                 if ($inputFile) { $inputFile.Dispose() }
             }
         }
     }
+    $banRows = @($banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source | Select-Object -First 20)
+    $banCoverage = "$($banRecords.Count) ban messages across $banFiles logs checked."
+    if ($banRecords.Count -gt $banRows.Count) { $banCoverage += " Showing the latest $($banRows.Count)." }
+    if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) {
+        $banCoverage += " Incomplete coverage ($banLimitedFiles logs limited, $banSkippedFiles skipped, $banUnreadable read failures)."
+        if ($banRecordLimit) { $banCoverage += ' Finding limit reached.' }
+    }
+    $banReport = @(
+        'Bans'
+        '----'
+        $banCoverage
+        foreach ($ban in $banRows) {
+            "$($ban.Server) | $($ban.Time)"
+            "  Reason: $($ban.Reason)"
+            "  Source: $($ban.Source)"
+        }
+        if ($banRows.Count) { 'Messages describe past log records. Current ban status is unknown.' }
+        ''
+    )
     if ($logArchiveLimit.Reached) { $issues.Add('Log-referenced archive inspection reached the 512-path limit.') }
     Start-ScanPhase 'Inspect mods and tools'
     $combatCache = @{}
@@ -8209,9 +8494,10 @@ try {
         if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
     )
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + $banReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
+            Bans = $banRows; BanCoverage = $banCoverage
         }
         return
     }
@@ -8621,7 +8907,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $modReport + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport
@@ -8631,6 +8917,7 @@ $progressSection = ''
 if ($Combined) {
     Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
         Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
+        Bans = $banRows; BanCoverage = $banCoverage
     }
 } else {
     Save-ScanReport $title $report $consoleDetails -HtmlEvidence @{ Accounts = $accountReport }
