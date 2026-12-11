@@ -346,6 +346,22 @@ Suggested order. Ship the scoped static native pass and evidence layout first. A
 - **Krypton name collision.** Keep the legitimate Fabric networking mod as a negative control. Other files using that name need build-specific evidence. [p1ae ModAnalyzer](https://github.com/p1aegg/powershell/blob/main/ModAnalyzer.ps1) · [Krypton optimization mod](https://modrinth.com/project/krypton)
 - **Osiris.** The catalog includes exact hashes for seven official releases from qe7’s Minecraft 1.2.5 project. Other projects using the name need separate evidence. [Osiris releases](https://github.com/qe7/Osiris/releases)
 
+## SS-Utils follow-up
+
+| Tool family | Rain Check coverage |
+| --- | --- |
+| Services | Current state, startup configuration and retained change events. |
+| BAM and signatures | Current-user BAM, path-specific deletion audits when retained, and current SHA-256 and Authenticode details for readable matches within the scan limits. |
+| Mod and JAR analyzers | Existing static bytecode and archive checks, with download-zone and recognized provider information on findings. |
+| NTFS journal | Scoped deletion, rename, Prefetch security-change and macro-file records. Python or batch filename hits alone cannot establish execution. |
+| Alternate data streams | Scoped stream hashes and PE or ZIP header leads on already flagged files. |
+| Process tools | Read-only Minecraft module, mod folder, and memory-map observations. Process termination is outside scanner scope. |
+| Task Scheduler | Current matching actions, retained action starts, and creation or update definitions tied to tracked paths. |
+| Account scripts | Minecraft launcher and log identity evidence. |
+| NTFS LogFile and regex recipes | Optional filtered timeline CSV and normalized file-history import. Raw NTFS LogFile collection and decoding have separate requirements and remain open. |
+
+[SS-Utils tool index](https://github.com/yungestlavi/SS-Utils)
+
 ## Review notes
 
 - SSTool is useful as a map of artifact parsers and tools. Several projects describe memory or DNS checks, and some advertised MacroScanner sections are marked planned. Current scope is passive inspection of game files, saved logs, and targeted local records. Broad memory or DNS collection, browser and Discord history, registry repair, and remote authentication are outside this backlog.

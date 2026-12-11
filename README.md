@@ -15,6 +15,14 @@ curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakeca
 
 3. Explorer selects the report in Downloads when the scan finishes. Windows may ask for permission to read BAM or Prefetch. If you decline, check the report to see which sources it couldn't read.
 
+### Windows live watch
+
+Keep Minecraft open and paste this into Command Prompt for a 30-second watch and a timeline CSV alongside the log and HTML.
+
+```cmd
+curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd" live
+```
+
 ### Linux or macOS
 
 1. Install PowerShell 7. [Linux](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux) · [macOS](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos)
@@ -35,6 +43,8 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
 | `-InspectNativeFile "D:\Games\mystery.dll"` | Inspect one Windows binary for native review strings, even if its extension changed. |
+| `-LiveWatchSeconds 30` | Watch running Minecraft on Windows for DLL, mod-folder, and memory-map changes before saving the report. |
+| `-WriteTimelineCsv` | Save a separate CSV of matching events from the test window. |
 | `-WriteReportManifest` | Save a separate file with both report hashes. Verify it later with `-VerifyReportManifest <path>`. |
 | `-FullScan` | Search local drives on Windows. The Windows CMD launcher already uses this option. |
 

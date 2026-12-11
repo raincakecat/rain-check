@@ -17,6 +17,7 @@ param(
     [ValidateRange(1,4)] [int]$ArchiveWorkers = $(if ([Environment]::ProcessorCount -ge 8) { 4 } elseif ([Environment]::ProcessorCount -ge 4) { 2 } else { 1 }),
     [switch]$KeepReviewZip,
     [switch]$DetailedReport = $true,
+    [ValidateRange(5,300)] [int]$LiveWatchSeconds,
     [string]$LiveBaseline,
     [switch]$RecordLiveBaseline,
     [string]$CheatCatalog,
@@ -37,6 +38,7 @@ param(
     [string]$DownloadsDirectory,
     [ValidateCount(2,2)] [string[]]$CompareReports,
     [switch]$WriteReportManifest,
+    [switch]$WriteTimelineCsv,
     [string]$VerifyReportManifest,
     [string]$AmcacheCsv
 )
@@ -174,6 +176,9 @@ if ($CompareReports) {
     return
 }
 $windowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
+if ($LiveWatchSeconds -and (-not $windowsHost -or -not ($Combined -or $CheatScan) -or $InspectJar -or $InspectNativeFile)) {
+    throw 'Use -LiveWatchSeconds with a combined or mods scan on Windows.'
+}
 if (-not ($windowsHost -or $IsLinux -or $IsMacOS)) { throw 'The checker supports Windows, Linux, and macOS.' }
 $tempDirectory = [IO.Path]::GetTempPath()
 $dataHome = if ($windowsHost) { $env:APPDATA } elseif ($IsMacOS) { Join-Path $HOME 'Library/Application Support' }
@@ -219,6 +224,27 @@ function Add-Timeline([datetime]$At, [string]$Kind, [string]$Subject, [string]$S
     $timeline[$key] = [pscustomobject]@{ At=$At; Kind=$Kind; Subject=$Subject; Source=$Source }
 }
 
+function Protect-TimelineCsvCell([string]$Value) {
+    $clean = $Value -replace '[\p{C}]',' '
+    if ($clean -match '^\s*[=+\-@]') { return "'" + $clean }
+    $clean
+}
+function Get-TimelineCsv {
+    $rows = @(foreach ($entry in ($timeline.Values | Sort-Object At,Kind,Subject,Source | Select-Object -Last 2048)) {
+        [pscustomobject][ordered]@{
+            TimestampUtc = $entry.At.ToUniversalTime().ToString('o')
+            Event = Protect-TimelineCsvCell $entry.Kind
+            Subject = Protect-TimelineCsvCell $entry.Subject
+            Source = Protect-TimelineCsvCell $entry.Source
+        }
+    })
+    if ($rows.Count) {
+        $csvOptions = @{}
+        if ($PSVersionTable.PSEdition -eq 'Desktop') { $csvOptions.NoTypeInformation = $true }
+        $rows | ConvertTo-Csv @csvOptions
+    }
+    else { '"TimestampUtc","Event","Subject","Source"' }
+}
 function Get-TestTimeline {
     ''
     'Test-window timeline'
@@ -259,6 +285,181 @@ function Get-LiveEndStatus($Instances, [ref]$StillRunning) {
     }
     'Live findings reflect the time they were observed.'
 }
+function Get-LiveWatchSample([int]$GamePid, $Instance) {
+    $process = $null
+    $modules = $null
+    $memory = $null
+    try {
+        $process = Get-Process -Id $GamePid -ErrorAction Stop
+        if ([Math]::Abs($process.StartTime.ToFileTimeUtc() - $Instance.Start.ToFileTimeUtc()) -gt $Instance.StartTolerance) {
+            return @{ Stopped='PID was reused' }
+        }
+        $memory = try {
+            [RainCheck.ArchiveIndicators]::CountPrivateExecutableRegions($GamePid,$process.StartTime.ToFileTimeUtc())
+        } catch { $null }
+        try {
+            $dlls = @{}
+            $loaded = @($process.Modules)
+            if ($loaded.Count -gt 2048 -or -not $loaded.Count) { throw 'Module snapshot unavailable or limited.' }
+            foreach ($module in $loaded) {
+                $name = $module.FileName
+                if ($name -match '^[A-Z]:\\[^\p{C}|]+\.dll$') { $dlls[$name] = $module.BaseAddress.ToInt64() }
+            }
+            if ($process.HasExited) { return @{ Stopped='Minecraft exited' } }
+            $modules = $dlls
+        } catch {}
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { return @{ Stopped='Minecraft exited' } }
+        return @{ Stopped='Process identity could not be reverified' }
+    } finally { if ($process -is [Diagnostics.Process]) { $process.Dispose() } }
+
+    $files = $null
+    if ($Instance.Root -match '^[A-Z]:\\[^\p{C}|]+$') {
+        try {
+            $root = Join-Path $Instance.Root 'mods'
+            if ([RainCheck.ArchiveIndicators]::LocalDirectoryTarget($root) -ine $root) { throw 'Unavailable or linked mods directory.' }
+            $entries = @{}
+            $pending = [Collections.Generic.Stack[string]]::new()
+            $pending.Push($root)
+            $count = 0
+            while ($pending.Count) {
+                foreach ($entry in [IO.DirectoryInfo]::new($pending.Pop()).EnumerateFileSystemInfos()) {
+                    $count++
+                    if ($count -gt 4096) { throw 'Folder snapshot limit reached.' }
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                    if ($entry -is [IO.DirectoryInfo]) { $pending.Push($entry.FullName); continue }
+                    if ($entry.Name -match '\.(?:jar|zip)(?:\.disabled)?$') {
+                        $entries[$entry.FullName] = "$($entry.Length):$($entry.LastWriteTimeUtc.Ticks):$($entry.CreationTimeUtc.Ticks)"
+                    }
+                }
+            }
+            $files = $entries
+        } catch {}
+    }
+    @{ 'Loaded DLL list'=$modules; 'Mods folder'=$files; Memory=$memory }
+}
+
+function Compare-LiveWatchSnapshot([hashtable]$Before, [hashtable]$After, [bool]$ModuleList) {
+    foreach ($path in ($After.Keys | Sort-Object)) {
+        if (-not $Before.ContainsKey($path)) {
+            $change = if ($ModuleList) { 'DLL appeared in module list' } else { 'Archive appeared in mods folder' }
+        } elseif ($Before[$path] -ne $After[$path]) {
+            $change = if ($ModuleList) { 'DLL mapping address changed' } else { 'Archive metadata changed' }
+        } else { continue }
+        [pscustomobject]@{ Action=$change; Path=$path; Native=$ModuleList }
+    }
+    foreach ($path in ($Before.Keys | Where-Object { -not $After.ContainsKey($_) } | Sort-Object)) {
+        $change = if ($ModuleList) { 'DLL no longer listed' } else { 'Archive no longer in mods folder' }
+        [pscustomobject]@{ Action=$change; Path=$path; Native=$false }
+    }
+}
+
+function Add-LiveWatchObservation($Watch, [string]$Kind, [datetime]$At, [int]$GamePid, [string]$Action, [string]$Detail) {
+    if ($Kind -eq 'Change') { $Watch.Changes++ }
+    $rows = $Watch.Coverage
+    if ($Kind -eq 'Change') { $rows = $Watch.Events }
+    if ($rows.Count -ge 160) {
+        if ($Kind -ne 'Change') { $Watch.CoverageOmitted++ }
+        return
+    }
+    $rows.Add([pscustomobject]@{ At=$At; Pid=$GamePid; Action=$Action; Detail=$Detail })
+    if ($Kind -eq 'Change' -or $Kind -eq 'Stopped') {
+        $subject = if ($Detail) { "PID $GamePid | $Detail" } else { "PID $GamePid" }
+        Add-Timeline $At $Action $subject 'Windows live watch'
+    }
+}
+
+function Invoke-LiveWatch([hashtable]$Instances, [int]$Seconds, [Collections.Generic.HashSet[string]]$NativePaths) {
+    $eligible = @($Instances.Keys | Where-Object { $Instances[$_].Start -and -not $Instances[$_].Invalid } | Sort-Object)
+    $watch = [pscustomobject]@{
+        Started=Get-Date; Ended=$null; Seconds=$Seconds; Processes=@()
+        Skipped=[Math]::Max(0,$eligible.Count-4); Changes=0; CoverageOmitted=0
+        Events=[Collections.Generic.List[object]]::new(); Coverage=[Collections.Generic.List[object]]::new()
+    }
+    if (-not $eligible.Count) { return $watch }
+    $active = @{}
+    $watch.Processes = @(foreach ($gamePid in ($eligible | Select-Object -First 4)) {
+        $active[$gamePid] = @{}
+        [pscustomobject]@{ Pid=$gamePid; Started=$Instances[$gamePid].Start }
+    })
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $remaining = [Math]::Ceiling([Math]::Max(0,$Seconds-$timer.Elapsed.TotalSeconds))
+        Show-ScanStatus 96 "Watching Minecraft | $remaining seconds left | $($watch.Changes) changes" -Stage:$interactive
+        foreach ($gamePid in @($active.Keys | Sort-Object)) {
+            $sample = Get-LiveWatchSample $gamePid $Instances[$gamePid]
+            $at = Get-Date
+            if ($sample.Stopped) {
+                Add-LiveWatchObservation $watch Stopped $at $gamePid $sample.Stopped
+                $active.Remove($gamePid)
+                continue
+            }
+            $previous = $active[$gamePid]
+            if (-not $previous.ContainsKey('Memory') -or $previous.Memory -ne $sample.Memory) {
+                if ($null -eq $sample.Memory) {
+                    Add-LiveWatchObservation $watch Coverage $at $gamePid 'Private executable memory map unavailable or limited'
+                } elseif ($null -eq $previous.Memory) {
+                    Add-LiveWatchObservation $watch Coverage $at $gamePid 'Private executable memory baseline' "$($sample.Memory) regions"
+                } else {
+                    Add-LiveWatchObservation $watch Change $at $gamePid 'Private executable region count changed' "$($previous.Memory) to $($sample.Memory) regions"
+                }
+            }
+            $previous.Memory = $sample.Memory
+            foreach ($source in 'Loaded DLL list','Mods folder') {
+                $snapshot = $sample[$source]
+                if ($null -eq $snapshot) {
+                    if (-not $previous.ContainsKey($source) -or $null -ne $previous[$source]) {
+                        Add-LiveWatchObservation $watch Coverage $at $gamePid "$source unavailable or limited"
+                    }
+                } elseif ($null -eq $previous[$source]) {
+                    Add-LiveWatchObservation $watch Coverage $at $gamePid "$source baseline" "$($snapshot.Count) paths"
+                } else {
+                    foreach ($event in (Compare-LiveWatchSnapshot $previous[$source] $snapshot ($source -eq 'Loaded DLL list'))) {
+                        Add-LiveWatchObservation $watch Change $at $gamePid $event.Action ($event.Path -replace '[\p{C}|]', ' ')
+                        if ($event.Native -and $NativePaths.Count -lt 24) { [void]$NativePaths.Add($event.Path) }
+                    }
+                }
+                $previous[$source] = $snapshot
+            }
+        }
+        $wait = [Math]::Min(1000,[int][Math]::Max(0,($Seconds*1000)-$timer.ElapsedMilliseconds))
+        if ($active.Count -and $wait -gt 0) { Start-Sleep -Milliseconds $wait }
+    } while ($active.Count -and $timer.Elapsed.TotalSeconds -le ($Seconds+0.1) -and $remaining -gt 0)
+    $watch.Ended = Get-Date
+    $watch
+}
+
+function Get-LiveWatchNotes($Watch) {
+    if ($Watch.Skipped) { "$($Watch.Skipped) eligible processes skipped. The watch checks up to four." }
+    if ($Watch.Changes -gt $Watch.Events.Count) { "Showing the first $($Watch.Events.Count) of $($Watch.Changes) changes." }
+    if ($Watch.CoverageOmitted) { "$($Watch.CoverageOmitted) coverage messages omitted." }
+    'Times show when a sample first observed a change. Short-lived changes can fall between samples.'
+    'DLL and archive changes need separate evidence of injection or use. Private executable region counts can change during ordinary Java activity. The watch reads memory-map metadata.'
+}
+
+function Format-LiveWatchReport($Watch) {
+    'Windows live watch'
+    '------------------'
+    if (-not $Watch.Processes.Count) { 'No running Minecraft Java process with a verified start time. Watch skipped.'; return }
+    "Observed changes: $($Watch.Changes) | Minecraft processes: $($Watch.Processes.Count)"
+    "Started: $(Format-LocalTimestamp $Watch.Started)"
+    "Ended:   $(Format-LocalTimestamp $Watch.Ended)"
+    ''
+    'Observed changes'
+    if (-not $Watch.Events.Count) { '  No changes observed during the sampled window.' }
+    foreach ($row in $Watch.Events) {
+        "  $(Format-LocalTimestamp $row.At) | PID $($row.Pid) | $($row.Action)"
+        if ($row.Detail) { "    $($row.Detail)" }
+    }
+    ''
+    'Scope and coverage'
+    foreach ($process in $Watch.Processes) { "  PID $($process.Pid) | Started $(Format-LocalTimestamp $process.Started)" }
+    foreach ($row in $Watch.Coverage) {
+        $detail = if ($row.Detail) { " | $($row.Detail)" } else { '' }
+        "  $(Format-LocalTimestamp $row.At) | PID $($row.Pid) | $($row.Action)$detail"
+    }
+    Get-LiveWatchNotes $Watch
+}
 function Get-RecycleFindingMetadata($Metadata, $Payload) {
     if ($Metadata.Path -match '^[A-Z]:\\[^\p{C}|]+$' -and $Payload -and -not $Payload.PSIsContainer -and
         -not ($Payload.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $Payload.Length -eq $Metadata.Bytes) {
@@ -279,28 +480,112 @@ function Get-PostLaunchFileChange([string]$Path, [object[]]$Launches, [object[]]
     }
 }
 
+function Find-TrackedTaskAction([string]$Command, [string]$Arguments, [hashtable]$Targets) {
+    $exe = [Environment]::ExpandEnvironmentVariables($Command.Trim('"'))
+    if ($exe -match '[\p{C}|]' -or $exe.Length -gt 4096) { return }
+    if ($exe -match '^[A-Z]:\\') {
+        try { $exe = [IO.Path]::GetFullPath($exe) } catch { return }
+    } elseif ($exe -notmatch '^(?:powershell|pwsh|cmd|wscript|cscript|javaw?|autohotkey(?:32|64)?|autoit3)(?:\.exe)?$') { return }
+    $paths = @(if ($Targets.ContainsKey($exe)) { $Targets[$exe] }
+        if ($Arguments -and $Arguments.Length -le 8192) {
+            foreach ($argument in ([RainCheck.JavaArguments]::FromCommandLine('task ' + $Arguments) | Select-Object -Skip 1)) {
+                $expanded = [Environment]::ExpandEnvironmentVariables($argument)
+                if ($expanded -match '^[A-Z]:\\.+\.(?:ps1|cmd|bat|ahk2?|au3|vbs|js|jar|exe)$' -and $Targets.ContainsKey($expanded)) { $Targets[$expanded] }
+            }
+        })
+    if ($paths.Count) { [pscustomobject]@{ Execute=$exe; Paths=@($paths | Sort-Object -Unique) } }
+}
+function Get-AuditedTaskChanges([datetime]$Since, [hashtable]$Targets) {
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='Security'; ProviderName='Microsoft-Windows-Security-Auditing'; Id=4698,4702; StartTime=$Since} -MaxEvents 256 -ErrorAction Stop)
+        $seen = 0
+        foreach ($event in $events) {
+            if ($seen -ge 32 -or -not $event.TimeCreated -or $event.Id -notin 4698,4702) { continue }
+            try {
+                $fields = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                $name = $fields['TaskName']
+                $content = if ($event.Id -eq 4698) { $fields['TaskContent'] } else { $fields['TaskContentNew'] }
+                if ($name -notmatch '^\\[^\p{C}|]{1,512}$' -or -not $content -or $content.Length -gt 128KB) { continue }
+                $settings = [Xml.XmlReaderSettings]::new()
+                $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+                $settings.MaxCharactersInDocument = 128KB
+                $reader = [Xml.XmlReader]::Create([IO.StringReader]::new($content),$settings)
+                try {
+                    $document = [Xml.XmlDocument]::new()
+                    $document.Load($reader)
+                } finally { $reader.Dispose() }
+                foreach ($action in ($document.SelectNodes("/*[local-name()='Task']/*[local-name()='Actions']/*[local-name()='Exec']") | Select-Object -First 16)) {
+                    $command = $action.SelectSingleNode("./*[local-name()='Command']")
+                    $arguments = $action.SelectSingleNode("./*[local-name()='Arguments']")
+                    $match = Find-TrackedTaskAction $command.InnerText $arguments.InnerText $Targets
+                    if (-not $match) { continue }
+                    $kind = if ($event.Id -eq 4698) { 'Scheduled task created' } else { 'Scheduled task updated' }
+                    "$(Format-LocalTimestamp $event.TimeCreated) | $kind | $name | $($match.Paths -join ', ') | Security event $($event.Id) | Record $($event.RecordId)"
+                    Add-Timeline $event.TimeCreated $kind $name "Security event $($event.Id)"
+                    $seen++
+                    if ($seen -ge 32) { break }
+                }
+            } catch { continue }
+        }
+        if (-not $seen) { 'Scheduled task change history: No retained definitions matched tracked files.' }
+        if ($events.Count -ge 256 -or $seen -ge 32) { 'Scheduled task change history reached a read or display limit.' }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'Scheduled task change history: No retained creation or update events.' }
+        else { 'Scheduled task change history: Security audit log unavailable.' }
+    }
+}
+
+function Resolve-BamDeletion($Fields, [string]$UserSid, [hashtable]$DriveMap) {
+    if ($Fields.OperationType -ne '%%1906' -or -not $UserSid -or
+        $Fields.ObjectName -notmatch ('^\\REGISTRY\\MACHINE\\SYSTEM\\(?:CurrentControlSet|ControlSet\d{3})\\Services\\bam\\(?:State\\)?UserSettings\\' + [regex]::Escape($UserSid) + '$')) { return }
+    $value = [string]$Fields.ObjectValueName
+    if ($value -match '^(\\Device\\[^\\]+)(\\[^:\p{C}|]+\.exe)$' -and $DriveMap.ContainsKey($Matches[1])) {
+        $value = $DriveMap[$Matches[1]] + $Matches[2]
+    }
+    if ($value -match '^[A-Z]:\\[^:\p{C}|]+\.exe$' -and $value -notmatch '(?:^|\\)\.{1,2}(?:\\|$)') { $value }
+}
+function Get-BamDeletionEvidence([datetime]$Since, [string]$UserSid, [hashtable]$DriveMap) {
+    if (-not $UserSid -or $null -eq $DriveMap) { 'BAM deletion audit: Current user or drive mapping unavailable.'; return }
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{LogName='Security'; ProviderName='Microsoft-Windows-Security-Auditing'; Id=4657; StartTime=$Since} -MaxEvents 512 -ErrorAction Stop)
+        $count = 0
+        foreach ($event in $events) {
+            if ($event.Id -ne 4657 -or -not $event.TimeCreated) { continue }
+            try {
+                $fields = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                $path = Resolve-BamDeletion $fields $UserSid $DriveMap
+                if (-not $path -or -not (Test-TrackedPath $path)) { continue }
+                "$(Format-LocalTimestamp $event.TimeCreated) | BAM registry value deleted | $path | Security event 4657 | Record $($event.RecordId)"
+                Add-Timeline $event.TimeCreated 'BAM registry value deleted' $path 'Security event 4657'
+                $count++
+                if ($count -ge 20) { break }
+            } catch { continue }
+        }
+        if (-not $count) { 'BAM deletion audit: No matching values in the records read.' }
+        if ($count -ge 20 -or $events.Count -ge 512) { 'BAM deletion audit reached a read or display limit.' }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'BAM deletion audit: No retained registry audit events.' }
+        else { 'BAM deletion audit: Security audit log unavailable.' }
+    }
+}
+
 function Get-FindingTaskHistory([datetime]$Since, [string[]]$FindingPaths) {
     $targets = @{}
     foreach ($path in $FindingPaths) { $targets[$path] = $path }
     if (-not $targets.Count) { 'Scheduled task coverage: No file findings to match.'; return }
+    Get-AuditedTaskChanges $Since $targets
     $registered = @{}
     try {
         $tasks = @(Get-ScheduledTask -ErrorAction Stop | Select-Object -First 2049)
         foreach ($task in ($tasks | Select-Object -First 2048)) {
             $taskName = $task.TaskPath + $task.TaskName
             foreach ($action in $task.Actions) {
-                $exe = [Environment]::ExpandEnvironmentVariables(([string]$action.Execute).Trim('"'))
-                if ($exe -notmatch '^[A-Z]:\\' -or $exe -match '[\p{C}|]') { continue }
-                try { $exe = [IO.Path]::GetFullPath($exe) } catch { continue }
-                $paths = @(if ($targets.ContainsKey($exe)) { $targets[$exe] }
-                    if ($action.Arguments -and $action.Arguments.Length -le 8192) {
-                        foreach ($argument in ([RainCheck.JavaArguments]::FromCommandLine('task ' + $action.Arguments) | Select-Object -Skip 1)) {
-                            if ($argument -match '^[A-Z]:\\.+\.(?:ps1|cmd|bat|ahk2?|vbs|js|jar)$' -and $targets.ContainsKey($argument)) { $targets[$argument] }
-                        }
-                    })
-                if (-not $paths.Count) { continue }
-                $key = "$taskName|$exe"
-                $registered[$key] = [pscustomobject]@{ Name=$taskName; State=$task.State; Paths=($paths | Sort-Object -Unique); Execute=$exe }
+                $match = Find-TrackedTaskAction ([string]$action.Execute) ([string]$action.Arguments) $targets
+                if (-not $match) { continue }
+                $key = "$taskName|$($match.Execute)"
+                $registered[$key] = [pscustomobject]@{ Name=$taskName; State=$task.State; Paths=$match.Paths; Execute=$match.Execute }
                 if ($registered.Count -ge 32) { break }
             }
             if ($registered.Count -ge 32) { break }
@@ -832,6 +1117,32 @@ function Read-BanTextComponent([string]$Json) {
     return ($text.ToString() -replace '\r\n|[\r\n]',' | ')
 }
 
+function Format-DownloadProvenance([string[]]$Lines) {
+    $inZone = $false
+    $zone = $null
+    $hosts = @{}
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*$') { $inZone = $Matches[1] -eq 'ZoneTransfer'; continue }
+        if (-not $inZone) { continue }
+        if (-not $zone -and $line -match '^\s*ZoneId\s*=\s*([0-4])\s*$') { $zone = $Matches[1]; continue }
+        if ($line -notmatch '^\s*(HostUrl|ReferrerUrl)\s*=\s*(.{1,2048})$') { continue }
+        $field = $Matches[1]
+        $uri = $null
+        if ([uri]::TryCreate($Matches[2],[UriKind]::Absolute,[ref]$uri) -and $uri.Scheme -in 'http','https') {
+            $site = switch -Regex ($uri.IdnHost) {
+                '(^|\.)modrinth\.(com|net)$' { 'Modrinth'; break }
+                '(^|\.)(curseforge\.com|forgecdn\.net)$' { 'CurseForge'; break }
+                '(^|\.)(github\.com|githubusercontent\.com)$' { 'GitHub'; break }
+            }
+            if ($site -and -not $hosts[$field]) { $hosts[$field] = $site }
+        }
+    }
+    if ($null -eq $zone) { return }
+    $provider = @($hosts['HostUrl'],$hosts['ReferrerUrl'] | Where-Object { $_ } | Select-Object -Unique) -join ', '
+    if (-not $provider) { $provider = 'unrecognized or absent' }
+    "Download metadata | Zone $zone | Provider: $provider (recorded by Windows)"
+}
+
 function Format-BanAccount($Ban) {
     if (-not $Ban.AccountSources.Count) { return 'Account unknown' }
     $accounts = @($Ban.AccountSources.Keys | Sort-Object)
@@ -1113,6 +1424,8 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
     $nativeLines = @(Get-ReportSection $Lines 'Native file review')
     $runtimeLines = @(Get-ReportSection $Lines 'Minecraft native runtime evidence')
+    $watch = $Evidence.Watch
+    if ($watch) { $sections.watch = 'Windows live watch' }
     if ($nativeLines.Count) { $sections.native = 'Native file review' }
     if ($runtimeLines.Count) { $sections.runtime = 'Native runtime evidence' }
     $historyLines = @(foreach ($heading in 'Windows history','Windows service history','Windows system incidents','Minecraft crash reports','Scheduled tasks','Deleted files and Recycle Bin','Test-window timeline') {
@@ -1173,6 +1486,16 @@ h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5
 .current-row .id { margin-inline-end: .35rem; }
 .current-row a { overflow-wrap: anywhere; }
 .current-row time { color: var(--muted); }
+.watch-summary { margin-block: .35rem .55rem; }
+.watch-download { margin-bottom: 1rem; }
+.watch-timeline { list-style: none; padding: 0; margin-block: .5rem 1rem; }
+.watch-timeline li { display: grid; grid-template-columns: minmax(10.5rem, 12.5rem) minmax(0, 1fr); gap: .15rem 1rem; padding: .65rem 0; border-bottom: 1px solid var(--edge); }
+.watch-timeline .event-meta { color: var(--muted); font: .75rem/1.5 var(--mono); }
+.watch-timeline .event-detail { display: block; font: .8125rem/1.5 var(--mono); overflow-wrap: anywhere; margin-top: .2rem; }
+.watch-coverage { margin-block: 1rem; }
+@media (max-width: 540px) {
+  .watch-timeline li { grid-template-columns: minmax(0, 1fr); }
+}
 .overview { max-width: 48rem; }
 .overview dt, .overview dd { padding-block: .35rem; border-bottom: 1px solid var(--edge); }
 .overview dd { color: var(--text); }
@@ -1476,6 +1799,13 @@ button:hover { background: var(--hover); }
         if ($sections.Contains('findings')) {
             '<dt><a href="#findings">Findings</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
         }
+        if ($watch) {
+            $watchSummary = if ($watch.Processes.Count) {
+                if ($watch.Changes -eq 1) { '1 change observed.' } else { "$($watch.Changes) changes observed." }
+            }
+                else { 'Skipped. No Minecraft process with a verified start time.' }
+            '<dt><a href="#watch">Windows live watch</a></dt><dd>{0}</dd>' -f (& $encode $watchSummary)
+        }
         if ($sections.Contains('bans')) {
             '<dt><a href="#bans">Bans</a></dt><dd>{0}</dd>' -f (& $encode $Evidence.BanCoverage)
         }
@@ -1636,6 +1966,44 @@ button:hover { background: var(--hover); }
         if ($sections.Contains('native')) {
             '<section id="native" tabindex="-1"><h2>Native file review</h2><pre>{0}</pre></section>' -f (& $encode ($nativeLines -join "`n").Trim())
         }
+        if ($sections.Contains('watch')) {
+            '<section id="watch" tabindex="-1"><h2>Windows live watch</h2>'
+            $download = if ($Evidence.TimelineCsv) {
+                '<p class="watch-download"><a href="{0}" download>Download timeline CSV</a></p>' -f (& $encode ([uri]::EscapeDataString($Evidence.TimelineCsv)))
+            }
+            if (-not $watch.Processes.Count) {
+                '<p>No running Minecraft Java process with a verified start time. Watch skipped.</p>'
+                $download
+            } else {
+                $changeLabel = if ($watch.Changes -eq 1) { 'change' } else { 'changes' }
+                $processLabel = if ($watch.Processes.Count -eq 1) { 'process' } else { 'processes' }
+                '<p class="watch-summary"><strong>{0} {1}</strong> observed across {2} Minecraft {3}.<br><span class="note">{4} to {5}</span></p>' -f
+                    $watch.Changes,$changeLabel,$watch.Processes.Count,$processLabel,(& $encode (Format-LocalTimestamp $watch.Started)),(& $encode (Format-LocalTimestamp $watch.Ended))
+                $download
+                if (-not $watch.Events.Count) { '<p>No changes observed during the sampled window.</p>' }
+                else {
+                    '<ol class="watch-timeline" aria-label="Observed changes">'
+                    foreach ($row in $watch.Events) {
+                        '<li><span class="event-meta"><time datetime="{0}">{1}</time><br>PID {2}</span><span><strong>{3}</strong>' -f
+                            $row.At.ToUniversalTime().ToString('o'),(& $encode (Format-LocalTimestamp $row.At)),$row.Pid,(& $encode $row.Action)
+                        if ($row.Detail) { '<span class="event-detail">{0}</span>' -f (& $encode $row.Detail) }
+                        '</span></li>'
+                    }
+                    '</ol>'
+                }
+                '<details class="watch-coverage"><summary>Scope and coverage</summary><ul>'
+                foreach ($process in $watch.Processes) {
+                    '<li>PID {0} started at {1}</li>' -f $process.Pid,(& $encode (Format-LocalTimestamp $process.Started))
+                }
+                foreach ($row in $watch.Coverage) {
+                    $detail = if ($row.Detail) { " | $($row.Detail)" } else { '' }
+                    '<li>{0} | PID {1} | {2}</li>' -f (& $encode (Format-LocalTimestamp $row.At)),$row.Pid,(& $encode ($row.Action + $detail))
+                }
+                '</ul></details>'
+                foreach ($note in (Get-LiveWatchNotes $watch)) { '<p class="note">{0}</p>' -f (& $encode $note) }
+            }
+            '</section>'
+        }
         if ($sections.Contains('runtime')) {
             '<section id="runtime" tabindex="-1"><h2>Native runtime evidence</h2><pre>{0}</pre></section>' -f (& $encode ($runtimeLines -join "`n").Trim())
         }
@@ -1692,7 +2060,8 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         $name = if ($index -eq 1) { "${ReportName}.log" } else { "$ReportName ($index).log" }
         $path = Join-Path $DownloadsDirectory $name
         $htmlPath = [IO.Path]::ChangeExtension($path, '.html')
-        if ([IO.File]::Exists($htmlPath)) { $index++; continue }
+        $csvPath = [IO.Path]::ChangeExtension($path,'.timeline.csv')
+        if ([IO.File]::Exists($htmlPath) -or ($WriteTimelineCsv -and [IO.File]::Exists($csvPath))) { $index++; continue }
         try {
             $output = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite)
             break
@@ -1718,6 +2087,19 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     else {
         & chmod 400 ([IO.Path]::GetFullPath($path))
         if ($LASTEXITCODE) { throw 'The report was saved, but its permissions could not be set.' }
+    }
+    if ($WriteTimelineCsv) {
+        try {
+            $csvText = ((Get-TimelineCsv) -join $newline) + $newline
+            $csvStream = [IO.File]::Open($csvPath,'CreateNew','Write','None')
+            try {
+                $csvBytes = $encoding.GetBytes($csvText)
+                $csvStream.Write($csvBytes,0,$csvBytes.Length)
+            } finally { $csvStream.Dispose() }
+            $HtmlEvidence.TimelineCsv = [IO.Path]::GetFileName($csvPath)
+            Write-Output "Saved timeline CSV to $csvPath"
+            if ($timeline.Count -gt 2048) { Write-Warning 'The timeline CSV contains the latest 2,048 test-window entries.' }
+        } catch { Write-Warning 'The reports were saved. The timeline CSV could not be written.' }
     }
     $htmlSaved = $false
     $htmlTimer = [Diagnostics.Stopwatch]::StartNew()
@@ -2610,18 +2992,24 @@ namespace RainCheck {
         $ErrorActionPreference = 'Stop'
         foreach ($path in $Paths) {
             $signature = 'Unavailable'
+            $signer = $null
             $digest = $null
             $moduleStream = $null
             if ($path -match '^[A-Za-z]:\\') {
                 try {
                     $moduleStream = [IO.File]::OpenRead($path)
-                    try { $signature = [string](Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop).Status } catch {}
+                    try {
+                        $authenticode = Get-AuthenticodeSignature -LiteralPath $path -ErrorAction Stop
+                        $signature = [string]$authenticode.Status
+                        $signer = [string]$authenticode.SignerCertificate.Subject
+                        if ($signer) { $signer = ($signer -replace '[\p{C}|]',' ') -replace '^(.{180}).+$','$1' }
+                    } catch {}
                     $digest = (Get-FileHash -InputStream $moduleStream -Algorithm SHA256 -ErrorAction Stop).Hash
                 } catch {} finally {
                     if ($moduleStream) { $moduleStream.Dispose() }
                 }
             }
-            [pscustomobject]@{ Path = $path; Signature = $signature; Hash = $digest }
+            [pscustomobject]@{ Path = $path; Signature = $signature; Signer = $signer; Hash = $digest }
         }
     }
     function Format-ModuleEvidence($moduleRecords) {
@@ -2644,6 +3032,10 @@ namespace RainCheck {
         }
         foreach ($module in $moduleRecords) {
             $notes = @(if ($module.Signature -ne 'Valid') { "Review: signature $($module.Signature)" } else { 'Valid signature' })
+            if ($module.Signer) { $notes += "Signer: $($module.Signer)" }
+            if ([IO.Path]::GetFileName($module.Path) -match '^(?:lib)?jnativehook(?:[-_][A-Za-z0-9]+)*\.dll$') {
+                $notes += 'Input hook library filename (review only)'
+            }
             $expected = if ($baselinePaths) { $baselinePaths[$module.Path] }
             $known = if ($module.Hash) { $signatures[$module.Hash] }
             if ($known.Kind -eq 'Standalone') { $notes += "Exact catalog hash: $($known.Name)" }
@@ -3277,6 +3669,56 @@ namespace RainCheck {
         private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, uint capacity, uint flags);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LiveMemoryRegion {
+            public IntPtr Base, AllocationBase;
+            public uint AllocationProtect;
+            public UIntPtr Size;
+            public uint State, Protect, Type;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern SafeFileHandle OpenProcess(uint access, bool inheritHandle, int processId);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessTimes(SafeFileHandle process, out long created, out long exited,
+            out long kernel, out long user);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(SafeFileHandle process, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern UIntPtr VirtualQueryEx(SafeFileHandle process, IntPtr address, out LiveMemoryRegion region, UIntPtr length);
+
+        public static int? CountPrivateExecutableRegions(int processId, long expectedStart) {
+            if (IntPtr.Size != 8 || expectedStart <= 0) return null;
+            const uint queryAndSynchronize = 0x100400, waitTimeout = 258, committed = 0x1000, privateMemory = 0x20000;
+            const uint executable = 0xF0;
+            using (var handle = OpenProcess(queryAndSynchronize, false, processId)) {
+                long created, exited, kernel, user;
+                if (handle.IsInvalid || !GetProcessTimes(handle, out created, out exited, out kernel, out user) ||
+                    created != expectedStart || WaitForSingleObject(handle, 0) != waitTimeout) return null;
+                var budget = System.Diagnostics.Stopwatch.StartNew();
+                long address = 0;
+                int count = 0;
+                UIntPtr size = (UIntPtr)Marshal.SizeOf(typeof(LiveMemoryRegion));
+                for (int i = 0; i < 32768 && budget.ElapsedMilliseconds < 100; i++) {
+                    LiveMemoryRegion region;
+                    if (VirtualQueryEx(handle, new IntPtr(address), out region, size) == UIntPtr.Zero) {
+                        const int InvalidParameter = 87;
+                        return address > 0 && Marshal.GetLastWin32Error() == InvalidParameter &&
+                            WaitForSingleObject(handle, 0) == waitTimeout
+                            ? (int?)count : null;
+                    }
+                    if (region.State == committed && region.Type == privateMemory && (region.Protect & executable) != 0) count++;
+                    long start = region.Base.ToInt64();
+                    ulong length = region.Size.ToUInt64();
+                    if (start < 0 || length == 0 || length > (ulong)(long.MaxValue - start)) return null;
+                    long next = start + (long)length;
+                    if (next <= address) return null;
+                    address = next;
+                }
+                return null;
+            }
+        }
 
         public static string DevicePath(string drive) {
             var target = new StringBuilder(1024);
@@ -8501,6 +8943,7 @@ namespace RainCheck {
         private const uint QueryJournal = 0x000900f4, ReadJournal = 0x000900bb;
         private const uint DataOverwrite = 0x1, DataTruncation = 0x4, FileCreate = 0x100;
         private const uint FileDelete = 0x200, RenameOld = 0x1000, RenameNew = 0x2000;
+        private const uint SecurityChange = 0x800;
         private const uint Names = FileDelete | RenameOld | RenameNew;
         private const uint Content = DataOverwrite | DataTruncation | FileCreate;
         private const long Window = 32L * 1024 * 1024;
@@ -8558,6 +9001,7 @@ namespace RainCheck {
         }
 
         public sealed class Entry {
+            public bool Directory { get; set; }
             public ulong FileId { get; set; }
             public ulong ParentId { get; set; }
             public bool HasFileId { get; set; }
@@ -8601,8 +9045,10 @@ namespace RainCheck {
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 if (count < 24) throw new InvalidDataException("Truncated journal metadata.");
                 var parents = ReadParentPaths(drive, directories);
-                foreach (string directory in parents.Values) {
-                    if (String.Equals(directory + "\\", prefetchFolder, StringComparison.OrdinalIgnoreCase)) {
+                ulong? prefetchId = null;
+                foreach (var directory in parents) {
+                    if (String.Equals(directory.Value + "\\", prefetchFolder, StringComparison.OrdinalIgnoreCase)) {
+                        prefetchId = directory.Key;
                         sample.PrefetchParentRead = true;
                         break;
                     }
@@ -8619,7 +9065,7 @@ namespace RainCheck {
                     if (name.Success) sample.VolumeId = name.Groups[1].Value;
                 }
                 var request = new byte[48];
-                Buffer.BlockCopy(BitConverter.GetBytes(Names | Content), 0, request, 8, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(Names | Content | (prefetchId.HasValue ? SecurityChange : 0)), 0, request, 8, 4);
                 Buffer.BlockCopy(journal, 0, request, 32, 8);
                 request[40] = 2;
                 request[42] = 3;
@@ -8642,12 +9088,16 @@ namespace RainCheck {
                             bool isPrefetch = entry.Path != null && prefetchFolder != null &&
                                 entry.Path.StartsWith(prefetchFolder, StringComparison.OrdinalIgnoreCase) &&
                                 entry.Name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase);
-                            if ((isTracked && (entry.Reason & Content) != 0) || (isPrefetch && (entry.Reason & Names) != 0)) {
+                            bool prefetchDirectoryChange = entry.HasFileId && entry.Directory &&
+                                prefetchId == entry.FileId && (entry.Reason & SecurityChange) != 0;
+                            if (prefetchDirectoryChange) entry.Path = prefetchFolder.TrimEnd('\\');
+                            if ((isTracked && (entry.Reason & Content) != 0) ||
+                                (isPrefetch && (entry.Reason & (Names | SecurityChange)) != 0) || prefetchDirectoryChange) {
                                 if (trackedChanges.Count == 100) trackedChanges.Dequeue();
                                 trackedChanges.Enqueue(entry);
                             }
-                            if ((entry.Reason & Names) == 0) { offset += length; continue; }
-                            bool matched = known.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
+                            if (entry.Directory || (entry.Reason & Names) == 0) { offset += length; continue; }
+                            bool matched = isTracked || known.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
                                 (entry.Path != null && Regex.IsMatch(entry.Name, @"\.(?:jar|zip)(?:\.disabled)?$", options)) ||
                                 (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) &&
                                  standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name)));
@@ -8691,7 +9141,9 @@ namespace RainCheck {
             int nameLength = BitConverter.ToUInt16(data, offset + 56 + shift);
             int nameOffset = BitConverter.ToUInt16(data, offset + 58 + shift);
             long stamp = BitConverter.ToInt64(data, offset + 32 + shift);
-            if (stamp <= 0 || (attributes & 16) != 0 || (reason & (Names | Content)) == 0 ||
+            bool directory = (attributes & 16) != 0;
+            if (stamp <= 0 || (directory && (reason & SecurityChange) == 0) ||
+                (reason & (Names | Content | SecurityChange)) == 0 ||
                 nameLength == 0 || (nameLength & 1) != 0 || nameOffset < 60 + shift || nameOffset + nameLength > length) return null;
             DateTime time = DateTime.FromFileTimeUtc(stamp);
             if (time < since) return null;
@@ -8701,11 +9153,12 @@ namespace RainCheck {
                 (reason & RenameOld) != 0 ? "Previous name recorded" :
                 (reason & RenameNew) != 0 ? "New name recorded" :
                 (reason & FileCreate) != 0 ? "File created" :
-                (reason & DataTruncation) != 0 ? "File truncated" : "File overwritten";
+                (reason & DataTruncation) != 0 ? "File truncated" :
+                (reason & SecurityChange) != 0 ? "Security descriptor changed" : "File overwritten";
             bool idSupported = version == 2 ||
                 (BitConverter.ToUInt64(data, offset + 16) == 0 && BitConverter.ToUInt64(data, offset + 32) == 0);
             return new Entry {
-                Time = time, Name = name, Action = action, HasFileId = idSupported, Reason = reason,
+                Time = time, Name = name, Action = action, HasFileId = idSupported, Reason = reason, Directory = directory,
                 FileId = BitConverter.ToUInt64(data, offset + 8),
                 ParentId = BitConverter.ToUInt64(data, offset + (version == 2 ? 16 : 24))
             };
@@ -8716,7 +9169,7 @@ namespace RainCheck {
             }
             $prefetchDirectory = Join-Path $env:WINDIR 'Prefetch'
             $prefetchPrefix = $prefetchDirectory.TrimEnd('\') + '\'
-            $trackedUsnPaths = [string[]]@($suspects.Keys | Where-Object { $_ -match '^[A-Z]:\\' })
+            $trackedUsnPaths = [string[]]@((@($suspects.Keys) + @($macroPaths)) | Where-Object { $_ -match '^[A-Z]:\\' })
             $journalDirectories = [string[]]@(@($prefetchDirectory) + @($modDirectoriesRead) +
                 @($trackedUsnPaths | ForEach-Object { [IO.Path]::GetDirectoryName($_) }) | Sort-Object -Unique)
             $knownUsnNames = [string[]]@($suspects.Keys | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
@@ -9623,6 +10076,7 @@ try {
     } catch { $issues.Add('The optional file-history CSV could not be read.') }
 
     $streamEvidence = [Collections.Generic.List[string]]::new()
+    $downloadProvenance = @{}
     $streamTargets = @($suspects.Keys | Sort-Object)
     if ($streamTargets.Count -gt 100) { $issues.Add('Alternate stream checks were capped at 100 flagged files.') }
     $streamHasher = [Security.Cryptography.SHA256]::Create()
@@ -9631,7 +10085,15 @@ try {
             if ($path -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             try {
                 foreach ($streamInfo in (Get-Item -LiteralPath $path -Stream '*')) {
-                    if ($streamInfo.Stream -in ':$DATA','Zone.Identifier' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
+                    if ($streamInfo.Stream -eq 'Zone.Identifier') {
+                        if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4096) {
+                            $zone = Get-Content -LiteralPath $path -Stream 'Zone.Identifier' -TotalCount 24
+                            $origin = Format-DownloadProvenance $zone
+                            if ($origin) { $downloadProvenance[$path] = $origin }
+                        }
+                        continue
+                    }
+                    if ($streamInfo.Stream -eq ':$DATA' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
                     $label = 'Additional NTFS stream (review only)'
                     if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
                         $readStream = @{LiteralPath=$path;Stream=$streamInfo.Stream;TotalCount=4194305;ReadCount=0}
@@ -9639,6 +10101,14 @@ try {
                         else { $readStream.AsByteStream = $true }
                         $bytes = [byte[]](Get-Content @readStream)
                         if ($bytes.Length -le 4MB) {
+                            if ($bytes.Length -ge 4 -and [BitConverter]::ToUInt32($bytes,0) -in 0x04034B50,0x06054B50) {
+                                $label = 'ZIP header in NTFS stream (review only)'
+                            } elseif ($bytes.Length -ge 64 -and [BitConverter]::ToUInt16($bytes,0) -eq 0x5A4D) {
+                                $peOffset = [BitConverter]::ToInt32($bytes,60)
+                                if ($peOffset -ge 64 -and $peOffset -le $bytes.Length-4 -and [BitConverter]::ToUInt32($bytes,$peOffset) -eq 0x4550) {
+                                    $label = 'Windows PE header in NTFS stream (review only)'
+                                }
+                            }
                             $digest = [BitConverter]::ToString($streamHasher.ComputeHash($bytes)).Replace('-', '')
                             if ($signatures.ContainsKey($digest)) { $label = "Exact catalog hash in stream ($($signatures[$digest].Name))" }
                         }
@@ -9652,14 +10122,21 @@ try {
     $postLaunchChanges = @{}
     $hardLinksByPath = @{}
     $prefetchFileChanges = @()
+    $macroJournalChanges = @()
     if ($windowsHost) {
         $journalChanges = @($history | Where-Object Source -eq 'NTFS USN Journal')
         $prefetchFolder = (Join-Path $env:WINDIR 'Prefetch').TrimEnd('\') + '\'
         $prefetchFileChanges = @($journalChanges | Where-Object {
-            ($_.Path.StartsWith($prefetchFolder,[StringComparison]::OrdinalIgnoreCase) -or
+            ($_.Path -eq $prefetchFolder.TrimEnd('\') -and $_.Action -like 'Security descriptor changed*') -or
+            (($_.Path.StartsWith($prefetchFolder,[StringComparison]::OrdinalIgnoreCase) -or
                 ($_.PreviousPath -and $_.PreviousPath.StartsWith($prefetchFolder,[StringComparison]::OrdinalIgnoreCase))) -and
-            ($_.Path -like '*.pf' -or $_.PreviousPath -like '*.pf')
+             ($_.Path -like '*.pf' -or $_.PreviousPath -like '*.pf'))
         } | Sort-Object At -Descending | Select-Object -First 20)
+        if ($macroPaths.Count) {
+            $macroJournalChanges = @($journalChanges | Where-Object {
+                $macroPaths.Contains($_.Path) -or ($_.PreviousPath -and $macroPaths.Contains($_.PreviousPath))
+            } | Sort-Object At -Descending | Select-Object -First 20)
+        }
         $changesByPath = @{}
         foreach ($change in $journalChanges) {
             foreach ($path in @($change.Path,$change.PreviousPath) | Where-Object { $_ -and $suspects.ContainsKey($_) } | Select-Object -Unique) {
@@ -9766,6 +10243,11 @@ try {
     $liveStatus = if (-not $windowsHost) { 'Windows only' } elseif (-not $moduleResults.Count) { 'No live inspection completed' }
         elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
         else { 'Loaded DLLs checked' }
+    $watchNativePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $liveWatch = if ($LiveWatchSeconds) {
+        Start-ScanPhase 'Windows live watch'
+        Invoke-LiveWatch $liveInstances $LiveWatchSeconds $watchNativePaths
+    }
     Start-ScanPhase 'Native file evidence'
     $nativeFindings = [ordered]@{}
     $nativeDeep = [ordered]@{}
@@ -9777,6 +10259,7 @@ try {
     $nativeCandidates = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $nativeOrder = @(
         $nativeThreadRows | ForEach-Object { $_.Module }
+        $watchNativePaths
         $moduleChecks.Values | Where-Object Signature -ne 'Valid' | Sort-Object Path | ForEach-Object Path
         $nativeGameLoads.Values | ForEach-Object { $_ } | Sort-Object At -Descending | ForEach-Object Path
         $modulePathsToVerify
@@ -9817,7 +10300,7 @@ try {
         "Historical module range coverage: $($nativeRanges.Status)"
         "Remote-thread source coverage: $sysmonAccessStatus"
         "Live module coverage: $liveStatus"
-        'Live inspection covers loaded modules. Private executable pages were not inspected.'
+        'This section covers loaded modules and retained events. See Windows live watch for any memory-map observations.'
         foreach ($row in ($liveNativeRows | Sort-Object At -Descending | Select-Object -First 30)) {
             "DLL observed in Minecraft | PID $($row.Pid) | $(Format-LocalTimestamp $row.At) | $($row.Path)"
             '  Source: live loaded-module list. The scan hash describes the file inspected on disk.'
@@ -10143,6 +10626,20 @@ try {
         }
         ''
     )
+    $bamFileChecks = @{}
+    if ($windowsHost -and $bamHistory.Count) {
+        $bamBudget = 64MB
+        $bamPaths = @(foreach ($path in ($bamHistory | Sort-Object At -Descending | ForEach-Object Path | Select-Object -Unique -First 20)) {
+            try {
+                $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+                if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                    $file.Length -gt 24MB -or $file.Length -gt $bamBudget) { continue }
+                $bamBudget -= $file.Length
+                $path
+            } catch {}
+        })
+        foreach ($check in (& $verifyModules ([string[]]$bamPaths))) { $bamFileChecks[$check.Path] = $check }
+    }
     $modReport = @(
         if ($Combined) {
             'Mods and tools'
@@ -10192,6 +10689,7 @@ try {
                 "    Current instance: $(Get-CurrentInstanceStatus $copy $inventoryByFile[$copy])"
                 foreach ($reason in ($suspects[$copy] | Where-Object { -not $suspects[$file].Contains($_) } | Sort-Object)) { "    Additional finding: $reason" }
                 foreach ($origin in (Get-ArchiveOriginSummary $copy $inventoryByFile[$copy])) { "    $origin" }
+                if ($downloadProvenance[$copy]) { "    $($downloadProvenance[$copy])" }
                 foreach ($record in $historyByPath[$copy]) {
                     "    History: $(Format-History $record)"
                 }
@@ -10220,6 +10718,7 @@ try {
             "  Latest log: $(Get-LatestModLogStatus $mod)"
             if ($file -like '*.exe' -and $sysmonStatus -ne 'Checked') { "  Process history coverage: $sysmonStatus" }
             foreach ($origin in (Get-ArchiveOriginSummary $file $mod)) { "  $origin" }
+            if ($downloadProvenance[$file]) { "  $($downloadProvenance[$file])" }
             foreach ($record in $historyByPath[$file]) {
                 "  History: $(Format-History $record)"
             }
@@ -10416,6 +10915,9 @@ try {
         "Prefetch policy: $prefetchPolicy"
         if ($prefetchFileChanges.Count) {
             foreach ($record in $prefetchFileChanges) { "Prefetch file history | $(Format-History $record) | $($record.Path)" }
+            if ($prefetchFileChanges.Action -like 'Security descriptor changed*') {
+                'A security change is Windows file history. The journal does not identify the actor or show the old and new permissions.'
+            }
         } elseif ($prefetchJournalParentRead) {
             'Prefetch file history: No matching changes in the sampled journal.'
         } else {
@@ -10457,10 +10959,17 @@ try {
             'Sysmon history unavailable. Windows has no Microsoft-Windows-Sysmon/Operational event channel.'
         }
         "Sysmon process access and remote threads: $sysmonAccessStatus"
-        'BAM shows the last retained timestamp per matching executable path.'
+        Get-BamDeletionEvidence $since $userSid $driveMap
+        'BAM shows the last retained timestamp per matching executable path. A deletion audit is registry activity and gives no launch time.'
         foreach ($record in ($bamHistory | Sort-Object At -Descending | Select-Object -First 150)) {
             "$(Format-History $record) | $($record.Path)"
+            $current = $bamFileChecks[$record.Path]
+            if ($current.Hash) {
+                $publisher = if ($current.Signer) { " | Signer: $($current.Signer)" } else { '' }
+                "  Current file SHA-256: $($current.Hash) | Signature: $($current.Signature)$publisher"
+            } elseif ($current) { '  Current file identity unavailable.' }
         }
+        if ($bamFileChecks.Count) { 'Current hashes and signatures describe the files read during this scan.' }
         if (-not $bamHistory.Count -and $bamStatus -eq 'Read successfully') { 'No matching BAM timestamps in the lookback window.' }
         if ($bamHistory.Count -gt 150) { "Showing 150 of $($bamHistory.Count) matching BAM records." }
         $otherHistory = @($history | Where-Object { $_.Source -ne 'Windows BAM' -and $_ -notin $deletionHistory -and -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
@@ -10481,7 +10990,7 @@ try {
         ''
         'Scheduled tasks'
         '---------------'
-        Get-FindingTaskHistory $since ([string[]]$findingPaths)
+        Get-FindingTaskHistory $since ([string[]](@($findingPaths) + @($macroPaths)))
         ''
         'Deleted files and Recycle Bin'
         '-----------------------------'
@@ -10542,6 +11051,10 @@ try {
         'Macro evidence'
         '--------------'
         "Logitech G HUB: $logitechStatus"
+        foreach ($record in $macroJournalChanges) {
+            "Macro file history | $(Format-History $record) | $($record.Path)"
+        }
+        if ($macroJournalChanges.Count) { 'Journal changes describe tracked script paths. Execution needs its own record.' }
         if ($windowsHost -and $FullScan) { "AutoHotkey and AutoIt scripts found during drive discovery: $($driveMacroPaths.Count)" }
         if ($macroEvidence.Count) {
             foreach ($entry in $macroEvidence) {
@@ -10701,11 +11214,13 @@ try {
         if ($consoleLoads.Count) { "Observed   $($consoleLoads -join ' | ')" }
         if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
     )
+    $watchReportLines = @(if ($liveWatch) { Format-LiveWatchReport $liveWatch; '' })
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $currentModSummary + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
             Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
+            Watch = $liveWatch
             CurrentStatus = $consoleLive -replace '^Live\s+', ''
             ScanPrivileges = $scanPrivileges
         }
@@ -11117,7 +11632,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport
@@ -11128,6 +11643,7 @@ if ($Combined) {
     Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
         Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
         Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
+        Watch = $liveWatch
         CurrentStatus = $consoleLive -replace '^Live\s+', ''
         AccountSummary = $resultSummary
         ScanPrivileges = $scanPrivileges

@@ -77,6 +77,15 @@ try {
     [IO.File]::WriteAllText((Join-Path $downloads 'Vape Lite.exe'),'Harmless name fixture')
     [IO.File]::WriteAllBytes((Join-Path $downloads 'Vape V4.exe'),[byte[]](77,90,0,0))
     [IO.File]::Copy((Join-Path $env:WINDIR 'System32/cmd.exe'),(Join-Path $downloads 'Slinky Client.exe'))
+    Set-Content -LiteralPath $first -Stream Zone.Identifier -Value @(
+        '[ZoneTransfer]','ZoneId=3','HostUrl=https://cdn.modrinth.com/file?token=zone-fixture-secret',
+        'ReferrerUrl=https://modrinth.com/mod/example'
+    )
+    $streamFixture = [byte[]](@(0x50,0x4B,0x05,0x06) + [byte[]]::new(18))
+    $streamWrite = @{ LiteralPath=$first; Stream='fixture-archive'; Value=$streamFixture }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $streamWrite.Encoding = 'Byte' }
+    else { $streamWrite.AsByteStream = $true }
+    Set-Content @streamWrite
     $sha = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
     $pcaOnly = Join-Path $mods 'pca-only-fixture.exe'
     [IO.File]::WriteAllText($pcaOnly,'Harmless PCA-only fixture')
@@ -238,6 +247,41 @@ try {
         }
         return
     }
+    if ($FilterHashtable.LogName -eq 'Security' -and (4698 -in $FilterHashtable.Id -or 4657 -in $FilterHashtable.Id)) {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $sid = $identity.User.Value } finally { $identity.Dispose() }
+        $key = '\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\bam\State\UserSettings\' + $sid
+        $escaped = [Security.SecurityElement]::Escape($first)
+        foreach ($fixture in @(
+            @{Id=4698; RecordId=7401; Name='\Fixture\DeletedTask'; Field='TaskContent'; Command=$first}
+            @{Id=4702; RecordId=7402; Name='\Fixture\ChangedTask'; Field='TaskContentNew'; Command=$first}
+            @{Id=4702; RecordId=7403; Name='\Fixture\UnrelatedUpdate'; Field='TaskContentNew'; Command='C:\Fixtures\ordinary.exe'}
+            @{Id=4702; RecordId=7407; Name='\Fixture\MacroTask'; Field='TaskContentNew'; Command='AutoHotkey.exe'; Argument=('"'+(Join-Path $macros 'real-keyboard.ahk')+'"')}
+        )) {
+            if ($fixture.Id -notin $FilterHashtable.Id) { continue }
+            $command = [Security.SecurityElement]::Escape($fixture.Command)
+            $argument = if ($fixture.Argument) { $fixture.Argument } else { 'ignored-task-secret' }
+            $taskContent = '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Actions><Exec><Command>' +
+                $command + '</Command><Arguments>' + [Security.SecurityElement]::Escape($argument) + '</Arguments></Exec></Actions></Task>'
+            $xml = '<Event><EventData><Data Name="TaskName">' + $fixture.Name + '</Data><Data Name="' + $fixture.Field + '">' +
+                [Security.SecurityElement]::Escape($taskContent) + '</Data></EventData></Event>'
+            $record = [pscustomobject]@{ Id=$fixture.Id; TimeCreated=$clock.AddMinutes(-12); RecordId=$fixture.RecordId; Xml=$xml }
+            $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+        }
+        if (4657 -in $FilterHashtable.Id) {
+            foreach ($row in @(
+                @{Key=$key; Op='%%1906'; RecordId=7404}
+                @{Key=$key+'0'; Op='%%1906'; RecordId=7405}
+                @{Key=$key; Op='%%1905'; RecordId=7406}
+            )) {
+                $xml = '<Event><EventData><Data Name="ObjectName">' + $row.Key + '</Data><Data Name="ObjectValueName">' +
+                    $escaped + '</Data><Data Name="OperationType">' + $row.Op + '</Data></EventData></Event>'
+                $record = [pscustomobject]@{ Id=4657; TimeCreated=$clock.AddMinutes(-9); RecordId=$row.RecordId; Xml=$xml }
+                $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+            }
+        }
+        return
+    }
     if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Sysmon/Operational') { return }
     foreach ($fixture in $fixtures) {
             if ($fixture.Id -notin $FilterHashtable.Id) { continue }
@@ -278,7 +322,7 @@ try {
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='ScanTask'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$first; Arguments='' }) }
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='Unrelated'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\Windows\System32\cmd.exe'; Arguments='/c echo normal' }) }
     }
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
     $report = [IO.File]::ReadAllText((Join-Path $downloads "Rain Check.log"))
     $incidentSections = ($report -split '(?m)^Test-window timeline\r?$', 2)[0]
     foreach ($event in 'Restart after an unclean shutdown | System event 41',
@@ -290,6 +334,19 @@ try {
     if (-not $report.Contains("Registered task | \Fixture\ScanTask | Ready | $first") -or
         -not $report.Contains("Scheduled task action started | \Fixture\ScanTask | $first | Task Scheduler event 200") -or
         $report.Contains('\Fixture\Unrelated')) { throw 'Scheduled task evidence was missed or attributed to an unrelated task.' }
+    foreach ($value in "Scheduled task created | \Fixture\DeletedTask | $first | Security event 4698 | Record 7401",
+        "Scheduled task updated | \Fixture\ChangedTask | $first | Security event 4702 | Record 7402",
+        "BAM registry value deleted | $first | Security event 4657 | Record 7404",
+        "Scheduled task updated | \Fixture\MacroTask | $(Join-Path $macros 'real-keyboard.ahk') | Security event 4702 | Record 7407",
+        'Download metadata | Zone 3 | Provider: Modrinth', 'fixture-archive | 22 bytes | ZIP header in NTFS stream (review only)') {
+        if (-not $report.Contains($value)) { throw "Missing SS-Utils evidence: $value" }
+    }
+    if ($report -match 'UnrelatedUpdate|Record 740[56]|ignored-task-secret|zone-fixture-secret|cdn\.modrinth\.com/file') {
+        throw 'The report included unrelated audit records or raw private metadata.'
+    }
+    $timelineCsv = @(Import-Csv -LiteralPath (Join-Path $downloads 'Rain Check.timeline.csv'))
+    if ($timelineCsv.Event -notcontains 'Scheduled task created' -or $timelineCsv.Event -notcontains 'BAM registry value deleted' -or
+        $timelineCsv[0].TimestampUtc -notmatch 'Z$') { throw 'The optional timeline CSV lost source events or UTC timestamps.' }
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
     $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
     foreach ($value in 'F001','Overlapped Minecraft','Session overlap unknown') {
@@ -311,6 +368,57 @@ try {
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
     if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
         }
+    if ($report -notmatch '(?ms)^Windows live watch\r?\n[-]+\r?\nNo running Minecraft Java process with a verified start time') {
+        throw 'Live watch must report when its verified Minecraft process is unavailable.'
+    }
+    $ownProcess = Get-Process -Id $PID
+    try {
+        if ([Environment]::Is64BitProcess) {
+            $startedAt = $ownProcess.StartTime.ToFileTimeUtc()
+            $regions = [RainCheck.ArchiveIndicators]::CountPrivateExecutableRegions($PID,$startedAt)
+            $reusedPid = [RainCheck.ArchiveIndicators]::CountPrivateExecutableRegions($PID,$startedAt-100000)
+            if ($null -eq $regions -or $null -ne $reusedPid) { throw 'Live memory map sampling or identity verification failed.' }
+        }
+    } finally { $ownProcess.Dispose() }
+    $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$null,[ref]$null)
+    $deltaDefinition = $scannerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Compare-LiveWatchSnapshot'
+    },$true)
+    . ([scriptblock]::Create($deltaDefinition.Extent.Text))
+    $watchDeltas = @(Compare-LiveWatchSnapshot @{ 'same.dll'=24; 'removed.dll'=32; 'moved.dll'=48 } @{ 'same.dll'=24; 'moved.dll'=64; 'added.dll'=80 } $true)
+    if ($watchDeltas.Count -ne 3 -or $watchDeltas.Action -notcontains 'DLL mapping address changed' -or
+        @($watchDeltas | Where-Object Native).Count -ne 2 -or $watchDeltas.Path -contains 'same.dll') {
+        throw 'Live watch did not distinguish stable, newly mapped, changed, and removed DLLs.'
+    }
+    $modDeltas = @(Compare-LiveWatchSnapshot @{ 'old.jar'='7:1'; 'edit.jar'='8:1' } @{ 'old.jar.disabled'='7:2'; 'edit.jar'='9:1' } $false)
+    if ($modDeltas.Count -ne 3 -or $modDeltas.Action -notcontains 'Archive metadata changed') {
+        throw 'Live watch missed archive changes.'
+    }
+    $journalSource = $scannerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Value.Contains('public static class NtfsHistory')
+    },$true)
+    if (-not ('RainCheck.NtfsHistory' -as [type])) { Add-Type -TypeDefinition $journalSource.Value }
+    $parseJournalRecord = [RainCheck.NtfsHistory].GetMethod('Parse',[Reflection.BindingFlags]'NonPublic,Static')
+    $entryName = [Text.Encoding]::Unicode.GetBytes('Prefetch')
+    $journalRecord = [byte[]]::new(60+$entryName.Length)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]2),0,$journalRecord,4,2)
+    [Array]::Copy([BitConverter]::GetBytes([uint64]12345),0,$journalRecord,8,8)
+    [Array]::Copy([BitConverter]::GetBytes($clock.ToFileTimeUtc()),0,$journalRecord,32,8)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x800),0,$journalRecord,40,4)
+    [Array]::Copy([BitConverter]::GetBytes([uint32]16),0,$journalRecord,52,4)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]$entryName.Length),0,$journalRecord,56,2)
+    [Array]::Copy([BitConverter]::GetBytes([uint16]60),0,$journalRecord,58,2)
+    [Array]::Copy($entryName,0,$journalRecord,60,$entryName.Length)
+    $arguments = @($journalRecord,0,$journalRecord.Length,$clock.ToUniversalTime().AddMinutes(-1))
+    $aclEvent = $parseJournalRecord.Invoke($null,$arguments)
+    if ($aclEvent.Action -ne 'Security descriptor changed' -or -not $aclEvent.Directory -or $aclEvent.FileId -ne 12345) {
+        throw 'Prefetch directory security-change parsing lost the event type or directory identity.'
+    }
+    [Array]::Copy([BitConverter]::GetBytes([uint32]0x200),0,$journalRecord,40,4)
+    if ($parseJournalRecord.Invoke($null,$arguments)) { throw 'An unrelated directory deletion became a file finding.' }
     $nativeBlock = [regex]::Match($report,'(?ms)^Native file review\r?\n.*?(?=^Minecraft native runtime evidence)').Value
     $runtimeBlock = [regex]::Match($report,'(?ms)^Minecraft native runtime evidence\r?\n.*?(?=^Process overlap)').Value
     foreach ($value in $native,$nativeCopy,'AimAssist | 0x300','AutoClicker | 0x336','UTF-16LE, constant XOR','Decoded x64 entry-block reference at file offset 0x200',$possibleNative,'Possible x64 code reference at file offset 0x200',$unwindNative,'SilentAim | 0x300 | .rdata | ASCII | Decoded x64 entry-block reference at file offset 0x200') {
@@ -340,7 +448,8 @@ try {
     catch { $rejectedModification = $_.Exception.Message -like 'SHA-256 mismatch: Rain Check.html*' }
     if (-not $rejectedModification) { throw 'The verifier did not detect a modified HTML report.' }
     $nativeHtml = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
-    if ($nativeHtml -notmatch 'id="native"' -or $nativeHtml -notmatch 'id="runtime"') {
+    if ($nativeHtml -notmatch 'href="Rain%20Check.timeline.csv"') { throw 'The HTML live watch did not link to the saved timeline CSV.' }
+    if ($nativeHtml -notmatch 'id="native"' -or $nativeHtml -notmatch 'id="runtime"' -or $nativeHtml -notmatch 'id="watch"') {
         throw 'The HTML report does not expose separate native and runtime sections.'
     }
     $renamedBlob = Join-Path $mods 'extension-changed.dat'
