@@ -35,6 +35,12 @@ Common launcher path discovery, compact scan coverage counts, single-JAR diagnos
 - The disguised Clumps sample has separate full-file and embedded-class fingerprints. The archive scanner decodes a supported embedded class resource as data and records packet behavior separately from its identity.
 - Java behavior rules distinguish possible crystal placement, crystal breaking, elytra or chest armor changes, and an explicit offhand swap combined with a totem item check.
 
+## Release follow-ups
+
+- The ban parser reads bounded JSON text components from disconnect records. It retains visible text, translation keys and arguments while excluding click and hover actions. The regression fixtures include genuine bans, a whitelist message with misleading hover text, and malformed JSON.
+- Optional report-pair manifests record the complete log and HTML hashes. The verifier accepts the matching pair and rejects an edited copy.
+- Launcher fixtures cover standalone MultiMC with both instance folder names, Lunar's alternate location, Badlion, and Feather under redirected home and data roots. Existing moved-instance tests continue through the full scanner.
+
 ## Regression coverage
 
 | Fixture | Expected evidence |

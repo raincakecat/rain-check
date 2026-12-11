@@ -135,6 +135,10 @@ When the JVM declares an absolute class-load log destination, the checker reads 
 
 For a DLL baseline, open one verified clean game and run `RainCheck.ps1 -Combined -LiveBaseline "C:\path\to\clean-dlls.txt" -RecordLiveBaseline`. Compare against it with the same `-LiveBaseline` and omit `-RecordLiveBaseline`. Older baselines compare paths. Record a new one to compare file hashes.
 
+### Report verification
+
+Use `-WriteReportManifest` during a scan to save a JSON file with the full-file SHA-256 for its log and HTML report. Keep both reports next to that file and run `.\RainCheck.ps1 -VerifyReportManifest "Rain Check.manifest.json"` to check them. Verification compares the reports with the supplied manifest. For a check after sharing the reports, compare against a manifest received separately from a trusted source.
+
 ### Native file review
 
 The combined scan gives priority to DLLs named by retained Minecraft remote-thread and image-load events, current module observations, and DLLs already found by the existing discovery scan. It examines up to 96 paths, with a 16 MiB per-file and 128 MiB per-scan byte limit. The report shows skips, unreadable or unsupported inputs, and partial inspection. Use `-InspectNativeFile <path>` for an individual PE file, including one with a changed extension.

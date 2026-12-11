@@ -42,7 +42,9 @@ jobs:
           java-version: '17'
       - name: Test Windows PowerShell 5.1
         shell: powershell
-        run: .\tests\Test-JavaEvidence.ps1
+        run: |
+          .\tests\Test-JavaEvidence.ps1
+          .\tests\Test-SessionEvidence.ps1
       - name: Test PowerShell 7
         shell: pwsh
         run: .\tests\Test-JavaEvidence.ps1

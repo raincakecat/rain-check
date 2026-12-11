@@ -450,7 +450,7 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 }
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
-& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
+& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
 $expandedPath = Join-Path $expandedDownloads "Rain Check.log"
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
 if (-not $expanded.Contains("Instance: $game | 1 match | 1 differ") -or
@@ -473,7 +473,7 @@ foreach ($expected in @(
 )) {
     if (-not $expanded.Contains($expected)) { throw "Expanded report lost evidence: $expected. Report: $expandedPath" }
 }
-$expandedWithoutPack = $expanded -replace '(?ms)^Reference modpack comparison\r?\n.*?(?=^Process overlap in the test window)'
+$expandedWithoutPack = $expanded -replace '(?ms)^Reference modpack comparison\r?\n.*?(?=^[^\r\n]+\r?\n-{3,}\r?$)'
 if ($report.Length -ge $expandedWithoutPack.Length -or $expandedWithoutPack -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }

@@ -14,6 +14,8 @@ try {
         '[12:00:00] [main/INFO]: Loading 1 mods:'
         ' - wurst 1.0'
         '[12:00:01] [Render thread/INFO]: Setting user: PortableIGN'
+        '[12:01:00] [Render thread/INFO]: Connecting to portable-fixture.example, 25565'
+        '[12:01:01] [Render thread/WARN]: Disconnect reason: {"text":"You have been banned from this server.","extra":[{"text":" Reason: Fixture"}]}'
     ) | Set-Content -LiteralPath (Join-Path $logs 'latest.log')
     '{"accounts":{"id":{"minecraftProfile":{"name":"PortableIGN","id":"e81444539cb34edb8723d815c55d069a"},"accessToken":"fixture_secret"}}}' |
         Set-Content -LiteralPath (Join-Path $game 'launcher_accounts.json')
@@ -62,7 +64,7 @@ public class Main {
     $path = Join-Path $download "Rain Check.log"
     $report = Get-Content -LiteralPath $path -Raw
     foreach ($expected in 'PortableIGN', 'latest.log:3', 'e81444539cb34edb8723d815c55d069a', 'Wurst (mod ID)', 'Loader listed wurst', 'Platform coverage',
-        'Archives referenced by logs: 1 added to inspection', 'Java 8 class-load log names this archive for PortableFixture', $outside) {
+        'portable-fixture.example', 'Session account: PortableIGN', 'Reason: Fixture', 'Archives referenced by logs: 1 added to inspection', 'Java 8 class-load log names this archive for PortableFixture', $outside) {
         if (-not $report.Contains($expected)) { throw "Missing portable evidence: $expected" }
     }
     if ($report.Contains('fixture_secret') -or $report -match '(?m)^Windows history$') { throw 'Unexpected report content.' }

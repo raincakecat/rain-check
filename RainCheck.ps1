@@ -36,10 +36,47 @@ param(
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory,
     [ValidateCount(2,2)] [string[]]$CompareReports,
+    [switch]$WriteReportManifest,
+    [string]$VerifyReportManifest,
     [string]$AmcacheCsv
 )
 
 $ErrorActionPreference = 'Stop'
+if ($VerifyReportManifest) {
+    if ($CompareReports -or $WriteReportManifest -or $Combined -or $CheatScan -or $InspectJar -or $InspectNativeFile) {
+        throw 'Use -VerifyReportManifest by itself.'
+    }
+    $manifestFile = Get-Item -LiteralPath $VerifyReportManifest
+    if ($manifestFile.PSIsContainer -or ($manifestFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected a regular Rain Check manifest file.' }
+    $inputStream = [IO.File]::Open($manifestFile.FullName,'Open','Read','Read')
+    try {
+        if ($inputStream.Length -gt 16KB) { throw 'The report manifest exceeds 16 KiB.' }
+        $manifestReader = [IO.StreamReader]::new($inputStream)
+        try { $manifest = ConvertFrom-Json -InputObject $manifestReader.ReadToEnd() }
+        finally { $manifestReader.Dispose() }
+    } finally { $inputStream.Dispose() }
+    if ($manifest.Schema -cne 'rain-check-report-pair/1' -or @($manifest.Files).Count -ne 2) { throw 'Unsupported Rain Check report manifest.' }
+    $reportedLog,$reportedHtml = $manifest.Files
+    if ($reportedLog.Name -cnotmatch '^[A-Za-z0-9 ()-]{1,120}\.log$' -or
+        $reportedHtml.Name -cne [IO.Path]::ChangeExtension($reportedLog.Name,'.html') -or
+        $reportedLog.Sha256 -notmatch '^[a-f0-9]{64}$' -or $reportedHtml.Sha256 -notmatch '^[a-f0-9]{64}$') {
+        throw 'The manifest must name one log and its matching HTML file.'
+    }
+    foreach ($entry in $manifest.Files) {
+        $reportFile = Get-Item -LiteralPath (Join-Path $manifestFile.DirectoryName $entry.Name)
+        if ($reportFile.PSIsContainer -or ($reportFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a regular report file: $($entry.Name)"
+        }
+        $reportStream = [IO.File]::Open($reportFile.FullName,'Open','Read','Read')
+        try {
+            if ($reportStream.Length -gt 128MB) { throw "Report exceeds 128 MiB: $($entry.Name)" }
+            $actualHash = (Get-FileHash -InputStream $reportStream -Algorithm SHA256).Hash
+        } finally { $reportStream.Dispose() }
+        if ($actualHash -ine $entry.Sha256) { throw "SHA-256 mismatch: $($entry.Name)" }
+        "Verified SHA-256 | $($entry.Name) | $actualHash"
+    }
+    return
+}
 if ($CompareReports) {
     function Read-ReportFindings([string]$ReportPath) {
         $file = Get-Item -LiteralPath $ReportPath
@@ -762,6 +799,37 @@ function Get-BanServerLabel([string]$Endpoint) {
         'play.cubecraft.net' { 'CubeCraft' }
     }
     if ($name) { "$name ($hostName)" } else { $hostName }
+}
+
+function Read-BanTextComponent([string]$Json) {
+    if ($Json.Length -gt 4096) { return '' }
+    try { $component = ConvertFrom-Json -InputObject $Json -ErrorAction Stop } catch { return '' }
+    $text = [Text.StringBuilder]::new()
+    $budget = @{ Nodes = 0 }
+    function Add-BanComponentText($Node, [int]$Depth) {
+        $budget.Nodes++
+        if ($null -eq $Node -or $Depth -gt 12 -or $budget.Nodes -gt 64 -or $text.Length -ge 1024) { return }
+        if ($Node -is [string]) {
+            [void]$text.Append($Node.Substring(0,[Math]::Min($Node.Length,1024-$text.Length)))
+            return
+        }
+        if ($Node -is [array]) {
+            foreach ($child in $Node) { Add-BanComponentText $child ($Depth + 1) }
+            return
+        }
+        if ($Node -isnot [pscustomobject]) { return }
+        if ($Node.text -is [string]) { Add-BanComponentText $Node.text ($Depth + 1) }
+        elseif ($Node.translate -is [string] -and $Node.translate -cmatch '^[a-z0-9_.-]{1,100}$') {
+            Add-BanComponentText $Node.translate ($Depth + 1)
+            foreach ($argument in $Node.with) {
+                Add-BanComponentText ' ' ($Depth + 1)
+                Add-BanComponentText $argument ($Depth + 1)
+            }
+        }
+        foreach ($child in $Node.extra) { Add-BanComponentText $child ($Depth + 1) }
+    }
+    Add-BanComponentText $component 0
+    return ($text.ToString() -replace '\r\n|[\r\n]',' | ')
 }
 
 function Format-BanAccount($Ban) {
@@ -1671,6 +1739,25 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         if ([IO.File]::Exists($htmlTemp)) { Remove-Item -LiteralPath $htmlTemp -Force -ErrorAction SilentlyContinue }
     }
     $htmlTimer.Stop()
+    if ($WriteReportManifest -and $htmlSaved) {
+        $manifestPath = [IO.Path]::ChangeExtension($path,'.manifest.json')
+        $manifestBody = [ordered]@{
+            Schema = 'rain-check-report-pair/1'
+            ScannerCommit = $ScannerCommit
+            Files = @(
+                [ordered]@{ Name = $name; Sha256 = $fingerprint }
+                [ordered]@{ Name = [IO.Path]::GetFileName($htmlPath); Sha256 = $htmlHash }
+            )
+        } | ConvertTo-Json -Depth 3
+        try {
+            $manifestStream = [IO.File]::Open($manifestPath,'CreateNew','Write','None')
+            try {
+                $manifestBytes = $encoding.GetBytes($manifestBody + $newline)
+                $manifestStream.Write($manifestBytes,0,$manifestBytes.Length)
+            } finally { $manifestStream.Dispose() }
+            Write-Output "Saved report manifest to $manifestPath"
+        } catch { Write-Warning 'The reports were saved. The manifest could not be written.' }
+    }
     Show-ScanStatus 100 'Scan complete' -Stage
     if ($interactive) { Write-Host '' }
     Write-Host ''
@@ -1938,8 +2025,8 @@ function Get-AdditionalLauncherLogs([string]$HomeDirectory, [string]$DataDirecto
     ) | Sort-Object -Unique) {
         foreach ($instance in (Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue)) {
             foreach ($name in '.minecraft','minecraft') {
-                $target = Join-Path $instance.FullName $name
-                if ([IO.Directory]::Exists($target)) { Join-Path $target 'logs' }
+                $logs = Join-Path (Join-Path $instance.FullName $name) 'logs'
+                if ([IO.Directory]::Exists($logs)) { $logs }
             }
         }
     }
@@ -4950,7 +5037,15 @@ namespace RainCheck {
             private AccountEvidence sessionAccount, pendingAccount;
             private int lastContinuation;
 
-            public BanLogReader(long limit) { this.limit = limit; }
+            private readonly Func<string,string> decodeComponent;
+            public BanLogReader(long limit, Func<string,string> decodeComponent) {
+                this.limit = limit;
+                this.decodeComponent = decodeComponent;
+            }
+
+            private static bool IsComponent(string value) {
+                return value.Length > 0 && (value[0] == '{' || value[0] == '[' || value[0] == '"');
+            }
 
             private static string Clean(string text) {
                 text = Secret.Replace(FormatCode.Replace(text, ""), "[redacted]");
@@ -4971,7 +5066,7 @@ namespace RainCheck {
 
             private void Parse(string line, int number) {
                 if (line.Length > 4096) return;
-                if (!line.StartsWith("[", StringComparison.Ordinal)) {
+                if (!line.StartsWith("[", StringComparison.Ordinal) || (number <= pendingUntil && line.StartsWith("[{", StringComparison.Ordinal))) {
                     ReadFollowup(FormatCode.Replace(line, ""), number);
                     return;
                 }
@@ -5042,12 +5137,16 @@ namespace RainCheck {
                 pendingTime = header.Groups["stamp"].Value;
                 continuation = null;
                 string reason = body.Substring(disconnect.Length).Trim();
-                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason)) Add(number, pendingHost, pendingTime, reason, line, false, pendingAccount);
-                else if (reason.Length != 0) pendingUntil = 0;
+                bool structured = IsComponent(reason);
+                if (structured) reason = FormatCode.Replace(decodeComponent(reason) ?? "", "");
+                if (Ban.IsMatch(reason) && !NotBanned.IsMatch(reason))
+                    Add(number, pendingHost, pendingTime, reason, structured ? reason : line, false, pendingAccount);
+                else if (reason.Length != 0 || structured) pendingUntil = 0;
             }
 
             private void ReadFollowup(string line, int number) {
                 if (number > pendingUntil) return;
+                if (IsComponent(line.TrimStart())) line = FormatCode.Replace(decodeComponent(line.TrimStart()) ?? "", "");
                 if (continuation != null && number == lastContinuation + 1) {
                     if (line.Trim().Length == 0) lastContinuation = number;
                     else if (Followup.IsMatch(line)) {
@@ -6761,6 +6860,7 @@ namespace RainCheck {
     }
     $launchLogFolders = 0
     $banRecords = @{}
+    $banComponentReader = [Func[string,string]]{ param([string]$json) Read-BanTextComponent $json }
     # The reader accounts for UTF-16 code units, so this covers about 8 GiB of typical game log text.
     $banRemaining = 16GB
     $banFiles = 0
@@ -6793,7 +6893,7 @@ namespace RainCheck {
             $banReader = $null
             try {
                 if ($banRemaining -gt 0) {
-                    $banReader = [RainCheck.ArchiveIndicators+BanLogReader]::new([Math]::Min(2GB,$banRemaining))
+                    $banReader = [RainCheck.ArchiveIndicators+BanLogReader]::new([Math]::Min(2GB,$banRemaining),$banComponentReader)
                 } else { $banSkippedFiles++ }
                 $inputFile = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
                 $stream = $inputFile

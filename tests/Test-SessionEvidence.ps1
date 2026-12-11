@@ -10,6 +10,27 @@ $logs = Join-Path $game 'logs'
 try {
     $macros = Join-Path $game 'macros'
     $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs,$macros
+    $fixtureHome = Join-Path $workspace 'Moved Home'
+    $fixtureData = Join-Path $workspace 'Moved AppData'
+    $launcherLogs = @(
+        (Join-Path $fixtureHome 'MultiMC/instances/Legacy/.minecraft/logs')
+        (Join-Path $fixtureData 'MultiMC/instances/Modern/minecraft/logs')
+        (Join-Path $fixtureHome '.lunarclient/offline/multiver/logs')
+        (Join-Path $fixtureHome '.feather/logs')
+        (Join-Path $game 'logs/blclient')
+    )
+    foreach ($directory in $launcherLogs) { [void][IO.Directory]::CreateDirectory($directory) }
+    [void][IO.Directory]::CreateDirectory((Join-Path $fixtureHome 'MultiMC/instances/Unused/minecraft'))
+    $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$null,[ref]$null)
+    $launcherDiscovery = $scannerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-AdditionalLauncherLogs'
+    },$false)
+    $discover = [scriptblock]::Create($launcherDiscovery.Extent.Text + [Environment]::NewLine + 'Get-AdditionalLauncherLogs @args')
+    $observedLauncherLogs = @(& $discover $fixtureHome $fixtureData $game)
+    if (Compare-Object ($launcherLogs | Sort-Object) ($observedLauncherLogs | Sort-Object)) {
+        throw 'Launcher log discovery missed a fixture or included a missing directory.'
+    }
     [IO.File]::WriteAllLines((Join-Path $macros 'http-client.ahk'),@('Loop 3 {','  req.send()','  req . Click()','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'printed-examples.ahk'),@('Loop 3 {','  FileAppend("SendInput({LButton})", "*")','  FileAppend("Click()", "*") ; Send "{a}{b}"','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'real-keyboard.ahk'),@('F8:: {','  Loop 3 {','    SendInput("{F1}{F2}")','  }','}'))
@@ -127,7 +148,15 @@ try {
             '[12:02:33] [Render thread/INFO]: [CHAT] You have been banned for fake-chat. You may appeal.',
             '[12:03:00] [main/INFO]: ModLauncher running: fixture startup',
             '[12:03:01] [Render thread/INFO]: Connecting to missing-account.example, 25565',
-            '[12:03:02] [Render thread/WARN]: Disconnected from server: You are banned from this server.'
+            '[12:03:02] [Render thread/WARN]: Disconnected from server: You are banned from this server.',
+            '[12:04:00] [Render thread/INFO]: Setting user: JsonBanIgn',
+            '[12:04:01] [Render thread/INFO]: Connecting to json-fixture.example, 25565',
+            '[12:04:02] [Render thread/WARN]: Disconnect reason: {"translate":"multiplayer.disconnect.banned.reason","with":[{"text":"Combat fixture\nDuration: 2 days","clickEvent":{"action":"run_command","value":"/fixture_hidden_action"}}]}',
+            '[12:04:10] [Render thread/INFO]: Connecting to json-whitelist.example, 25565',
+            '[12:04:11] [Render thread/WARN]: Disconnect reason: {"text":"You are not whitelisted","hoverEvent":{"value":{"text":"You have been banned from this server."}}}',
+            '[12:04:20] [Render thread/INFO]: Connecting to json-malformed.example, 25565',
+            '[12:04:21] [Render thread/WARN]: Disconnect reason: {"text":"You have been banned from this server."'
+
         )
     [IO.File]::WriteAllLines((Join-Path $logs 'latest.log'),[string[]]$lines)
     $debugLines = [string[]]($lines -replace 'Setting user: BanSecondIgn','Setting user: ConflictingIgn')
@@ -270,7 +299,7 @@ try {
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='ScanTask'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$first; Arguments='' }) }
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='Unrelated'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\Windows\System32\cmd.exe'; Arguments='/c echo normal' }) }
     }
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest
     $report = [IO.File]::ReadAllText((Join-Path $downloads "Rain Check.log"))
     $incidentSections = ($report -split '(?m)^Test-window timeline\r?$', 2)[0]
     foreach ($event in 'Restart after an unclean shutdown | System event 41',
@@ -316,6 +345,21 @@ try {
     if ($nativeBlock.Contains($cleanNative) -or $nativeBlock -match 'Remote thread|Image load' -or $runtimeBlock -match '8103|10101|AimAssist|AutoClicker') {
         throw 'Native strings, runtime evidence, or unrelated events were conflated.'
     }
+    $manifest = Join-Path $downloads 'Rain Check.manifest.json'
+    $verifiedReports = @(& $scanner -VerifyReportManifest $manifest)
+    if (@($verifiedReports -match '^Verified SHA-256').Count -ne 2) { throw 'The saved report pair was not verified.' }
+    $editedReportFolder = Join-Path $workspace 'edited-report'
+    [void][IO.Directory]::CreateDirectory($editedReportFolder)
+    foreach ($name in 'Rain Check.log','Rain Check.html','Rain Check.manifest.json') {
+        [IO.File]::Copy((Join-Path $downloads $name),(Join-Path $editedReportFolder $name))
+    }
+    $editedHtml = Get-Item -LiteralPath (Join-Path $editedReportFolder 'Rain Check.html')
+    $editedHtml.IsReadOnly = $false
+    [IO.File]::AppendAllText($editedHtml.FullName,'fixture modification')
+    $rejectedModification = $false
+    try { & $scanner -VerifyReportManifest (Join-Path $editedReportFolder 'Rain Check.manifest.json') | Out-Null }
+    catch { $rejectedModification = $_.Exception.Message -like 'SHA-256 mismatch: Rain Check.html*' }
+    if (-not $rejectedModification) { throw 'The verifier did not detect a modified HTML report.' }
     $nativeHtml = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
     if ($nativeHtml -notmatch 'id="native"' -or $nativeHtml -notmatch 'id="runtime"') {
         throw 'The HTML report does not expose separate native and runtime sections.'
@@ -380,14 +424,14 @@ class Fixture {
     }
     $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
     $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
-    foreach ($expected in '6 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
+    foreach ($expected in '7 ban messages across 3 logs checked', 'json-fixture.example', 'Session account: JsonBanIgn', 'Combat fixture | Duration: 2 days', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
         'You are banned for 90 days', 'ranked-fixture.example', 'System chat notice',
         'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:4',
         'Session account: ArchiveBanIgn', '2026-06-01-1.log.gz:1', 'Session account: NameOnlyIgn', 'latest.log:11',
         'Account ambiguous | BanSecondIgn at', 'ConflictingIgn at') {
         if (-not $bans.Contains($expected)) { throw "Missing ban evidence: $expected. Ban block: $bans" }
     }
-    if ($bans -match 'chat-fixture-only|fake-chat|FakeChatIgn|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|Source: [^\r\n]+debug\.log:' -or
+    if ($bans -match 'chat-fixture-only|fake-chat|FakeChatIgn|fixture_hidden_action|json-whitelist\.example|json-malformed\.example|fixture_private_secret|192\.168\.7\.18|not banned|Timed out|Source: [^\r\n]+debug\.log:' -or
         $bans -notmatch 'missing-account\.example[^\r\n]*\r?\n  Account unknown' -or
         -not $html.Contains('id="bans"') -or -not $html.Contains('Combat automation &lt;fixture&gt;') -or
         -not $html.Contains('3 fully read | 0 partially read | 0 skipped | 0 read failures') -or
