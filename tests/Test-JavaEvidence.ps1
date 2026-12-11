@@ -196,8 +196,20 @@ function New-FixtureArchive([string]$Name,[string]$Class,[string]$Id,[switch]$De
                 $manifest.WriteLine('Manifest-Version: 1.0')
                 $manifest.WriteLine('Fabric-Minecraft-Version: 1.21.11')
                 $manifest.WriteLine('Fabric-Mapping-Namespace: named')
+                $manifest.WriteLine('Class-Path: extra/dependency%20fixture.jar extra/missing.jar https://example.invalid/ignored.jar ../outside.jar')
                 $manifest.WriteLine()
             } finally { $manifest.Dispose() }
+        }
+        if ($Class -eq 'SendHook') {
+            $mixinFixtures = @{
+                'fabric.mod.json' = '{"id":"fixture-send-hook","mixins":["fixture.mixins.json"]}'
+                'fixture.mixins.json' = '{"client":["SendHook"],"refmap":"fixture.refmap.json"}'
+                'fixture.refmap.json' = '{"mappings":{"SendHook":{"send(Ljava/lang/Object;)V":"Lnet/minecraft/class_2535;method_10743(Ljava/lang/Object;)V"}}}'
+            }
+            foreach ($name in $mixinFixtures.Keys) {
+                $metadata = [IO.StreamWriter]::new($archive.CreateEntry($name).Open())
+                try { $metadata.Write($mixinFixtures[$name]) } finally { $metadata.Dispose() }
+            }
         }
         if ($Id) {
             $metadata = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
@@ -216,9 +228,35 @@ $configDirectory = Join-Path $game 'config'
     Set-Content -LiteralPath (Join-Path $configDirectory 'wurst.json')
 '{"triggerBot":true}' | Set-Content -LiteralPath (Join-Path $configDirectory 'liquidbounce.json')
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
+$dependency = New-FixtureArchive 'dependency-fixture.jar' 'DifferentEntity' 'inertia'
+$dependencyDirectory = [IO.Directory]::CreateDirectory((Join-Path $mods 'extra')).FullName
+$dependencyPath = Join-Path $dependencyDirectory 'dependency fixture.jar'
+Move-Item -LiteralPath $dependency -Destination $dependencyPath
 $different = New-FixtureArchive 'duplicate-id.jar' 'DifferentEntity' 'wurst'
 $legacy = New-FixtureArchive 'legacy.jar' 'LegacyAttack' ''
 Copy-Item -LiteralPath $legacy -Destination (Join-Path (Split-Path -Parent $legacy) 'legacy-copy.jar')
+foreach ($fixture in (@{ 'same-size-catalog.jar' = 'bleachhack'; 'same-size-ordinary.jar' = 'plain-demo' }).GetEnumerator()) {
+    $archive = [IO.Compression.ZipFile]::Open((Join-Path $mods $fixture.Key),'Create')
+    try {
+        $metadata = $archive.CreateEntry('fabric.mod.json',[IO.Compression.CompressionLevel]::NoCompression)
+        $writer = [IO.StreamWriter]::new($metadata.Open())
+        try { $writer.Write(('{{"id":"{0}"}}' -f $fixture.Value)) } finally { $writer.Dispose() }
+    } finally { $archive.Dispose() }
+}
+$sameSizeCatalog,$sameSizeOrdinary = Get-Item -LiteralPath (Join-Path $mods 'same-size-catalog.jar'),(Join-Path $mods 'same-size-ordinary.jar')
+if ($sameSizeCatalog.Length -ne $sameSizeOrdinary.Length) { throw 'Same-size archive fixtures differ in length.' }
+$referencePack = Join-Path $workspace 'fixture.mrpack'
+$packArchive = [IO.Compression.ZipFile]::Open($referencePack,'Create')
+try {
+    $packWriter = [IO.StreamWriter]::new($packArchive.CreateEntry('modrinth.index.json').Open())
+    try {
+        $referenceFiles = @(
+            @{ path='mods/same-size-catalog.jar'; hashes=@{ sha512=(Get-FileHash -LiteralPath $sameSizeCatalog.FullName -Algorithm SHA512).Hash } }
+            @{ path='mods/same-size-ordinary.jar'; hashes=@{ sha512=('0' * 128) } }
+        )
+        $packWriter.Write((@{formatVersion=1;game='minecraft';files=$referenceFiles} | ConvertTo-Json -Depth 5 -Compress))
+    } finally { $packWriter.Dispose() }
+} finally { $packArchive.Dispose() }
 [void](New-FixtureArchive 'disabled-mod.jar.disabled' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'loader-listed.jar' 'LegacyAttack' 'meteor-client')
 [void](New-FixtureArchive 'unusual-mod.tmp' 'ReadOnlyHook' '')
@@ -267,6 +305,10 @@ foreach ($block in 'stone','dirt','deepslate','granite') {
 }
 [IO.File]::WriteAllText((Join-Path $game 'options.txt'),'resourcePacks:["file/Pack Fixture"]')
 [IO.Directory]::SetLastWriteTimeUtc($resourcePack,$when.UtcDateTime.AddSeconds(30))
+$coverPack = Join-Path $game 'resourcepacks/Cover Fixture'
+$coverModels = [IO.Directory]::CreateDirectory((Join-Path $coverPack 'assets/minecraft/models/block')).FullName
+[IO.File]::WriteAllText((Join-Path $coverPack 'pack.mcmeta'),'{"pack":{"description":"Fixture override","pack_format":46}}')
+[IO.File]::WriteAllText((Join-Path $coverModels 'empty.json'),'{"parent":"minecraft:block/cube_all"}')
 $beforeStart = $when.AddMinutes(-20)
 $actualUri = ([uri]$actual).AbsoluteUri
 $differentUri = ([uri]$different).AbsoluteUri
@@ -286,7 +328,7 @@ $missingUri = ([uri]$missing).AbsoluteUri
     ' - wurst 1.0'
     ' - meteor-client 1.0'
     "[$($when.ToString('HH:mm:ss'))] [Render thread/INFO]: Setting user: SharedLogIGN"
-    "[$($when.ToString('yyyy-MM-dd HH:mm:ss'))] [Render thread/INFO]: Reloading ResourceManager: vanilla, file/Pack Fixture"
+    "[$($when.ToString('yyyy-MM-dd HH:mm:ss'))] [Render thread/INFO]: Reloading ResourceManager: vanilla, file/Pack Fixture, file/Cover Fixture"
 ) | Set-Content -LiteralPath (Join-Path $logs 'latest.log') -Encoding UTF8
 
 $archiveLog = Join-Path $logs '2025-01-01-1.log.gz'
@@ -306,8 +348,8 @@ function Get-CimInstance {
     if ($Filter -like "*javaw.exe*") {
         [pscustomobject]@{
             ProcessId=$fixturePid; CreationDate=$fixtureStarted; ExecutablePath=$null
-            CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
-                (Join-Path $logs 'class-%p.log'), $game)
+            CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" -cp "{2}" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
+                (Join-Path $logs 'class-%p.log'), $game, $actual)
         }
     }
 }
@@ -316,11 +358,28 @@ function Get-Process {
     if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
 }
 
-& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt | Out-Null
+& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 | Out-Null
 $reportPath = Join-Path $downloads "Rain Check.log"
 $report = Get-Content -LiteralPath $reportPath -Raw
+if (-not $report.Contains("Path: $dependencyPath") -or
+    -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or
+    -not $report.Contains("Manifest Class-Path archive unavailable: $(Join-Path $dependencyDirectory 'missing.jar')") -or
+    $report.Contains('example.invalid') -or $report -match 'Manifest Class-Path archive unavailable: [^\r\n]+outside\.jar') {
+    throw 'The startup manifest dependency was missed or attributed incorrectly.'
+}
 $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
 $html = Get-Content -LiteralPath $htmlPath -Raw
+$scriptMatch = [regex]::Match($html,'(?s)<script>(?<source>.*?)</script>')
+$scriptHasher = [Security.Cryptography.SHA256]::Create()
+try {
+    $expectedScriptHash = [Convert]::ToBase64String($scriptHasher.ComputeHash(
+        [Text.Encoding]::UTF8.GetBytes($scriptMatch.Groups['source'].Value)))
+} finally { $scriptHasher.Dispose() }
+if (-not $scriptMatch.Success -or -not $html.Contains("script-src 'sha256-$expectedScriptHash'") -or
+    -not $html.Contains('<section id="overview"') -or -not $html.Contains('href="#output"') -or
+    -not $html.Contains('<section id="output"')) {
+    throw 'The HTML report lost its offline navigation or the browser would block its script.'
+}
 $logHash = (Get-FileHash -LiteralPath $reportPath).Hash
 if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains("Log SHA-256 $logHash") -or
@@ -345,6 +404,7 @@ foreach ($expected in @(
     "Path: $jvmOnly", "Path: $loaderOnly", 'Loader discovery named this archive for loader-path-test',
     'Wurst in META-INF/jars/example-17.jar', 'Loader-declared archive missing: META-INF/jars/missing.jar',
     "Current instance pack reload | PID $fixturePid", 'Pack folder timestamp after reload', 'Selection | Listed in options.txt',
+    "Higher-priority pack contains the same asset on disk | assets/minecraft/models/block/empty.json | $coverPack",
     'Java 8 class-load log names this archive for CipherFixture | Timestamp unavailable', 'launcher_log.txt:1',
     'mod entrypoint reaches decrypted class definition', 'CipherFixture.onInitializeClient -> CipherFixture.inspect', 'declared game version 1.21.11 | declared mapping namespace named',
     'Account logs reused | 2', 'Saved mod configuration', 'aimAssist=false', 'Config only | triggerBot=true', 'Instances with mod folders inspected: 1',
@@ -390,18 +450,31 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 }
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
-& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails | Out-Null
+& $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
 $expandedPath = Join-Path $expandedDownloads "Rain Check.log"
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
+if (-not $expanded.Contains("Instance: $game | 1 match | 1 differ") -or
+    -not $expanded.Contains("SHA-512 differs from reference | $($sameSizeOrdinary.FullName)")) {
+    throw 'The modpack reference comparison did not preserve separate matching and changed files.'
+}
+$catalogHash = (Get-FileHash -LiteralPath $sameSizeCatalog.FullName).Hash
+foreach ($output in $report,$expanded) {
+    if (-not $output.Contains("Path: $($sameSizeCatalog.FullName)") -or
+        -not $output.Contains("Scan SHA-256: $catalogHash") -or $output.Contains("  Path: $($sameSizeOrdinary.FullName)")) {
+        throw 'Equal-length archives shared a finding or lost their file hash.'
+    }
+}
 foreach ($expected in @(
     '@Inject target send(Ljava/lang/Object;)V, send at HEAD in Lnet/minecraft/network/ClientConnection;',
+    'Declared Mixin mapping: send(Ljava/lang/Object;)V -> Lnet/minecraft/class_2535;method_10743(Ljava/lang/Object;)V',
     'send-hook.jar',
     'entity from a hit result flows into an attack',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid"
 )) {
     if (-not $expanded.Contains($expected)) { throw "Expanded report lost evidence: $expected. Report: $expandedPath" }
 }
-if ($report.Length -ge $expanded.Length -or $expanded -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
+$expandedWithoutPack = $expanded -replace '(?ms)^Reference modpack comparison\r?\n.*?(?=^Process overlap in the test window)'
+if ($report.Length -ge $expandedWithoutPack.Length -or $expandedWithoutPack -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
 }
 $movedPath = Join-Path $outside 'moved-copy.jar'
@@ -414,12 +487,32 @@ if ($comparison -notmatch 'Same hash at another reported path' -or -not $compari
 $tokens = $null
 $parseErrors = $null
 $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath') {
+foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
     $definition = $scannerAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     },$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
+$recordedPath = 'C:\Fixtures\sample.exe'
+$recordedAt = Get-Date
+$launchRecord = [pscustomobject]@{ Path=$recordedPath; At=$recordedAt }
+$changedPath = [pscustomobject]@{ Path=$recordedPath; At=$recordedAt.AddSeconds(1) }
+$sameName = [pscustomobject]@{ Path='E:\Other\sample.exe'; At=$recordedAt.AddSeconds(1) }
+$oldChange = [pscustomobject]@{ Path=$recordedPath; At=$recordedAt.AddSeconds(-1) }
+if (Get-PostLaunchFileChange $recordedPath @($launchRecord) @($sameName,$oldChange)) { throw 'File changes were falsely linked to a prior launch.' }
+if ((Get-PostLaunchFileChange $recordedPath @($launchRecord) @($sameName,$changedPath)).Change -ne $changedPath) {
+    throw 'The later change at the recorded launch path was lost.'
+}
+$recycleRecord = [pscustomobject]@{ Path='C:\Users\Sample\Downloads\original.jar'; Bytes=1234; At=Get-Date }
+$recyclePayload = [pscustomobject]@{ Length=1234; PSIsContainer=$false; Attributes=[IO.FileAttributes]::Normal }
+if ((Get-RecycleFindingMetadata $recycleRecord $recyclePayload).Path -ne $recycleRecord.Path) {
+    throw 'The original path was not recovered from matching Recycle Bin metadata.'
+}
+$recyclePayload.Length = 1235
+if (Get-RecycleFindingMetadata $recycleRecord $recyclePayload) { throw 'A different-size payload was attributed to Recycle Bin metadata.' }
+$recyclePayload.Length = 1234
+$recyclePayload.Attributes = [IO.FileAttributes]::ReparsePoint
+if (Get-RecycleFindingMetadata $recycleRecord $recyclePayload) { throw 'A linked payload was attributed to Recycle Bin metadata.' }
 $configHome = Join-Path $workspace 'config'
 $productName = 'Rain Check'
 $currentConfig = Join-Path $configHome 'Rain Check/renames.json'

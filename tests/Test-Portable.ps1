@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 if (-not ($IsLinux -or $IsMacOS)) { throw 'Run this test on Linux or macOS.' }
 $scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'RainCheck.ps1'
 $scratch = [IO.Directory]::CreateTempSubdirectory('rain-check-portable-')
+$gameProcess = $null
 try {
     $game = Join-Path $scratch.FullName 'Moved Minecraft'
     $logs = Join-Path $game 'logs'
@@ -32,6 +33,31 @@ try {
     }
     $archiveUri = [UriBuilder]::new('file','',-1,$loggedArchive).Uri.AbsoluteUri
     "[Loaded PortableFixture from $archiveUri]" | Set-Content -LiteralPath $classLog
+    if ($IsLinux -and (Get-Command java -CommandType Application -ErrorAction SilentlyContinue) -and
+        (Get-Command javac -CommandType Application -ErrorAction SilentlyContinue)) {
+        $source = Join-Path $scratch.FullName 'Main.java'
+        @'
+package net.minecraft.client.main;
+public class Main {
+    public static void main(String[] args) throws Exception {
+        System.out.println("fixture ready");
+        Thread.sleep(30000);
+    }
+}
+'@ | Set-Content -LiteralPath $source
+        & javac -d $scratch.FullName $source
+        if ($LASTEXITCODE) { throw 'Could not compile the portable process fixture.' }
+        $launch = [Diagnostics.ProcessStartInfo]::new('java')
+        $launch.UseShellExecute = $false
+        $launch.RedirectStandardOutput = $true
+        $launch.WorkingDirectory = $scratch.FullName
+        foreach ($arg in '-cp',$scratch.FullName,'net.minecraft.client.main.Main','--gameDir','Moved Minecraft','--accessToken','portable_process_secret') {
+            $launch.ArgumentList.Add($arg)
+        }
+        $gameProcess = [Diagnostics.Process]::Start($launch)
+        $ready = $gameProcess.StandardOutput.ReadLineAsync()
+        if (-not $ready.Wait(5000) -or $ready.Result -ne 'fixture ready') { throw 'Portable process fixture did not start.' }
+    }
     & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download -JvmClassLog $classLog
     $path = Join-Path $download "Rain Check.log"
     $report = Get-Content -LiteralPath $path -Raw
@@ -40,6 +66,10 @@ try {
         if (-not $report.Contains($expected)) { throw "Missing portable evidence: $expected" }
     }
     if ($report.Contains('fixture_secret') -or $report -match '(?m)^Windows history$') { throw 'Unexpected report content.' }
+    if ($gameProcess -and (-not $report.Contains("Minecraft Java process | PID $($gameProcess.Id)") -or
+        -not $report.Contains("Instance: $game | game directory launch argument") -or $report.Contains('portable_process_secret'))) {
+        throw 'Linux live instance was missing or leaked launch arguments.'
+    }
     $mode = [IO.File]::GetUnixFileMode($path)
     if ($mode -ne [IO.UnixFileMode]::UserRead) { throw "Unexpected report file mode: $mode" }
     $html = [IO.Path]::ChangeExtension($path, '.html')
@@ -54,5 +84,9 @@ try {
     }
     'PASS: account evidence, JAR catalog, launch evidence, local report permissions, and the GitHub launcher.'
 } finally {
+    if ($gameProcess) {
+        if (-not $gameProcess.HasExited) { $gameProcess.Kill(); $gameProcess.WaitForExit() }
+        $gameProcess.Dispose()
+    }
     $scratch.Delete($true)
 }

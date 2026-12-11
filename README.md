@@ -34,6 +34,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
+| `-InspectNativeFile "D:\Games\mystery.dll"` | Inspect one Windows binary for native review strings, even if its extension changed. |
 | `-FullScan` | Search local drives on Windows. The Windows CMD launcher already uses this option. |
 
 ## What it does

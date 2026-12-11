@@ -15,6 +15,61 @@ try {
     [IO.File]::WriteAllLines((Join-Path $macros 'real-keyboard.ahk'),@('F8:: {','  Loop 3 {','    SendInput("{F1}{F2}")','  }','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'real-clicks.ahk'),@('F9::Send "{LButton 2}"'))
     [IO.File]::WriteAllLines((Join-Path $macros 'legacy-send.ahk'),@('F10::','Loop, 3','  Send, {F1}'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'timed-input.au3'),@('For $i = 1 To 4','  MouseClick("left")','  Sleep(25)','Next'))
+    [IO.File]::WriteAllLines((Join-Path $macros 'comment-only.au3'),@('#cs','For $i = 1 To 4','MouseClick("left")','Sleep(25)','Next','#ce'))
+    [IO.File]::WriteAllLines((Join-Path $game 'hs_err_pid101.log'),@('#','# A fatal error has been detected by the Java Runtime Environment:','# Problematic frame:','# C [fixture.dll+0x20]','Command Line: --accessToken crash-fixture-secret'))
+    function New-NativeFixture([string]$Name, [string]$Plain, [string]$Encoded, [switch]$Reference, [switch]$DecodedReference, [switch]$UnwindReference) {
+        $bytes = [byte[]]::new(1024)
+        function Write-NativeFixtureBytes([int]$Offset,[byte[]]$Data) { [Array]::Copy($Data,0,$bytes,$Offset,$Data.Length) }
+        Write-NativeFixtureBytes 0 @([byte]0x4D,[byte]0x5A)
+        Write-NativeFixtureBytes 60 ([BitConverter]::GetBytes([int]128))
+        Write-NativeFixtureBytes 128 ([BitConverter]::GetBytes([int]0x4550))
+        Write-NativeFixtureBytes 132 ([BitConverter]::GetBytes([uint16]0x8664))
+        Write-NativeFixtureBytes 134 ([BitConverter]::GetBytes([uint16]2))
+        Write-NativeFixtureBytes 148 ([BitConverter]::GetBytes([uint16]240))
+        Write-NativeFixtureBytes 150 ([BitConverter]::GetBytes([uint16]0x2002))
+        Write-NativeFixtureBytes 152 ([BitConverter]::GetBytes([uint16]0x20B))
+        Write-NativeFixtureBytes 392 ([Text.Encoding]::ASCII.GetBytes('.text'))
+        Write-NativeFixtureBytes 404 ([BitConverter]::GetBytes([int]0x1000))
+        Write-NativeFixtureBytes 408 ([BitConverter]::GetBytes([int]256))
+        Write-NativeFixtureBytes 412 ([BitConverter]::GetBytes([int]512))
+        Write-NativeFixtureBytes 428 ([BitConverter]::GetBytes([int]0x60000020))
+        Write-NativeFixtureBytes 432 ([Text.Encoding]::ASCII.GetBytes('.rdata'))
+        Write-NativeFixtureBytes 444 ([BitConverter]::GetBytes([int]0x2000))
+        Write-NativeFixtureBytes 448 ([BitConverter]::GetBytes([int]256))
+        Write-NativeFixtureBytes 452 ([BitConverter]::GetBytes([int]768))
+        Write-NativeFixtureBytes 468 ([BitConverter]::GetBytes([int]0x40000040))
+        if ($DecodedReference) { Write-NativeFixtureBytes 168 ([BitConverter]::GetBytes([int]0x1000)) }
+        if ($UnwindReference) {
+            Write-NativeFixtureBytes 260 ([BitConverter]::GetBytes([int]4))
+            Write-NativeFixtureBytes 288 ([BitConverter]::GetBytes([int]0x2080))
+            Write-NativeFixtureBytes 292 ([BitConverter]::GetBytes([int]12))
+            Write-NativeFixtureBytes 896 ([BitConverter]::GetBytes([int]0x1000))
+            Write-NativeFixtureBytes 900 ([BitConverter]::GetBytes([int]0x1008))
+            Write-NativeFixtureBytes 904 ([BitConverter]::GetBytes([int]0x2090))
+            Write-NativeFixtureBytes 912 @([byte]1)
+        }
+        if ($Reference -or $DecodedReference -or $UnwindReference) {
+            Write-NativeFixtureBytes 512 @([byte]0x48,[byte]0x8D,[byte]0x05)
+            Write-NativeFixtureBytes 515 ([BitConverter]::GetBytes([int](0x2000-0x1007)))
+        }
+        if ($Plain) { Write-NativeFixtureBytes 768 ([Text.Encoding]::ASCII.GetBytes($Plain)) }
+        if ($Encoded) {
+            $clear = [Text.Encoding]::Unicode.GetBytes(([char]0).ToString() + $Encoded + [char]0)
+            $cipher = [byte[]]@($clear | ForEach-Object { $_ -bxor 0x5A })
+            Write-NativeFixtureBytes 820 $cipher
+        }
+        $path = Join-Path $mods $Name
+        [IO.File]::WriteAllBytes($path,$bytes)
+        return $path
+    }
+    $native = New-NativeFixture 'innocent-looking-library.dll' 'AimAssist' 'AutoClicker' -DecodedReference
+    $possibleNative = New-NativeFixture 'possible-code-reference.dll' 'AimAssist' '' -Reference
+    $unwindNative = New-NativeFixture 'unwind-reference.dll' 'SilentAim' '' -UnwindReference
+    $nativeCopy = Join-Path $mods 'same-bytes-renamed.dll'
+    [IO.File]::Copy($native,$nativeCopy)
+    $cleanNative = New-NativeFixture 'ordinary-native.dll' 'injection diagnostic and AimAssistant' ''
+    $nativeHash = (Get-FileHash -LiteralPath $native).Hash
     $first = Join-Path $mods 'session-tool.exe'
     $copy = Join-Path $mods 'session-copy.exe'
     [IO.File]::WriteAllText($first,'Harmless executable-name fixture')
@@ -113,13 +168,31 @@ try {
         Microsoft.PowerShell.Management\Get-Content @PSBoundParameters
     }
     $java = 'C:\Fixtures\javaw.exe'
+    $gameTwoGuid = '{02200000-0000-4000-8000-000000000002}'
+    $gameThreeGuid = '{03300000-0000-4000-8000-000000000003}'
+    $intervalPath = Join-Path $workspace 'module-intervals.csv'
+    $from = $clock.AddMinutes(-8).ToUniversalTime().ToString('o')
+    $expired = $clock.AddSeconds(-450).ToUniversalTime().ToString('o')
+    $until = $clock.AddMinutes(-5).ToUniversalTime().ToString('o')
+    [IO.File]::WriteAllLines($intervalPath,@('ProcessGuid,Path,From,Until,BaseAddress,ImageSize',
+        "$gameThreeGuid,$native,$from,$until,0x1000,0x1000",
+        "$gameThreeGuid,$nativeCopy,$from,$expired,0x1000,0x1000",
+        "$gameTwoGuid,$native,$from,$until,0x2000,0x1000",
+        "$gameTwoGuid,$nativeCopy,$from,$until,0x2000,0x1000"))
     $fixtures = @(
         @{Id=1; Offset=-30; Image=$java; ProcessGuid='{game-one}'; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
         @{Id=5; Offset=-12; Image=$java; ProcessGuid='{game-one}'; ProcessId='170'},
-        @{Id=1; Offset=-10; Image=$java; ProcessGuid='{game-two}'; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
-        @{Id=5; Offset=-2;  Image=$java; ProcessGuid='{game-two}'; ProcessId='170'},
-        @{Id=1; Offset=-9;  Image=$java; ProcessGuid='{game-three}'; ProcessId='171'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
-        @{Id=5; Offset=-4;  Image=$java; ProcessGuid='{game-three}'; ProcessId='171'},
+        @{Id=1; Offset=-10; Image=$java; ProcessGuid=$gameTwoGuid; ProcessId='170'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
+        @{Id=5; Offset=-2;  Image=$java; ProcessGuid=$gameTwoGuid; ProcessId='170'},
+        @{Id=1; Offset=-9;  Image=$java; ProcessGuid=$gameThreeGuid; ProcessId='171'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
+        @{Id=5; Offset=-4;  Image=$java; ProcessGuid=$gameThreeGuid; ProcessId='171'},
+        @{Id=7; Offset=-8; Image=$java; ImageLoaded=$native; ProcessGuid=$gameThreeGuid; Hashes="SHA256=$nativeHash"; RecordId=7101},
+        @{Id=8; Offset=-7; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\review-source.exe'; SourceProcessGuid='{native-source}'; StartModule=$native; StartAddress='0x1234'; RecordId=8101},
+        @{Id=8; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage='C:\Fixtures\unknown-source.exe'; StartAddress='0x2345'; RecordId=8102},
+        @{Id=8; Offset=-3; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\stale-source.exe'; StartModule=$native; RecordId=8103},
+        @{Id=8; Offset=-5; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\exclusive-end-source.exe'; StartAddress='0x1234'; RecordId=8104},
+        @{Id=7; Offset=-8; Image=$java; ImageLoaded=$nativeCopy; ProcessGuid=$gameTwoGuid; Hashes=('SHA256=' + ('A' * 64)); RecordId=7102},
+        @{Id=10; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage='C:\Fixtures\ordinary-observer.exe'; RecordId=10101},
         @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
         @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
         @{Id=1; Offset=-7;  Image='C:\Fixtures\AutoClicker.exe'; ProcessGuid='{unbounded}'; ProcessId='181'},
@@ -128,6 +201,35 @@ try {
         )
     function Get-WinEvent {
         param($FilterHashtable,$MaxEvents,$ErrorAction)
+    if ($FilterHashtable.LogName -eq 'Microsoft-Windows-TaskScheduler/Operational') {
+        foreach ($fixtureTaskName in '\Fixture\ScanTask','\Fixture\Unrelated') {
+            $xml = '<Event><EventData><Data Name="TaskName">' + $fixtureTaskName +
+                '</Data><Data Name="ActionName">' + [Security.SecurityElement]::Escape($first) + '</Data></EventData></Event>'
+            $record = [pscustomobject]@{ Id=200; TimeCreated=$clock.AddMinutes(-25); Xml=$xml }
+            $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+        }
+        return
+    }
+    if ($FilterHashtable.LogName -eq 'System' -and 41 -in $FilterHashtable.Id) {
+        [pscustomobject]@{ Id=41; TimeCreated=$clock.AddMinutes(-30); ProviderName='Microsoft-Windows-Kernel-Power' }
+        [pscustomobject]@{ Id=41; TimeCreated=$clock.AddMinutes(-30); ProviderName='Fixture unrelated provider' }
+        return
+    }
+    if ($FilterHashtable.LogName -in 'Application','Microsoft-Windows-Partition/Diagnostic') {
+        $fixtureEvents = if ($FilterHashtable.LogName -eq 'Application') {
+            @{ Id=1000; Data='<Data Name="AppName">javaw.exe</Data>' }
+            @{ Id=1000; Data='<Data Name="AppName">other.exe</Data>' }
+        } else {
+            @{ Id=1006; Data='<Data Name="ParentId">USBSTOR\Fixture</Data><Data Name="Capacity">0</Data>' }
+            @{ Id=1006; Data='<Data Name="ParentId">USBSTOR\Fixture</Data><Data Name="Capacity">50000</Data>' }
+            @{ Id=1006; Data='<Data Name="ParentId">USBSTOR\Unrelated</Data><Data Name="Capacity">0</Data>' }
+        }
+        foreach ($fixture in $fixtureEvents) {
+            $record = [pscustomobject]@{ Id=$fixture.Id; TimeCreated=$clock.AddMinutes(-25); Xml='<Event><EventData>' + $fixture.Data + '</EventData></Event>' }
+            $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
+        }
+        return
+    }
     if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Sysmon/Operational') { return }
     foreach ($fixture in $fixtures) {
             if ($fixture.Id -notin $FilterHashtable.Id) { continue }
@@ -136,7 +238,7 @@ try {
                     '<Data Name="' + $key + '">' + [Security.SecurityElement]::Escape([string]$fixture[$key]) + '</Data>'
                 }
             )
-            $record = [pscustomobject]@{ Id=$fixture.Id; TimeCreated=$clock.AddMinutes($fixture.Offset); Xml='<Event><EventData>' + ($fields -join '') + '</EventData></Event>' }
+            $record = [pscustomobject]@{ Id=$fixture.Id; TimeCreated=$clock.AddMinutes($fixture.Offset); RecordId=$fixture.RecordId; Xml='<Event><EventData>' + ($fields -join '') + '</EventData></Event>' }
             $record | Add-Member ScriptMethod ToXml { $this.Xml } -PassThru
         }
         }
@@ -154,10 +256,32 @@ try {
         param($ClassName,$Filter,$ErrorAction)
         if ($ClassName -eq 'Win32_LogicalDisk' -and $Filter -eq 'DriveType=2') {
             [pscustomobject]@{ DeviceID=$first.Substring(0,2); VolumeSerialNumber='FEEDCAFE' }
+        } elseif ($ClassName -eq 'Win32_DiskDrive') {
+            [pscustomobject]@{ PNPDeviceID='USBSTOR\Fixture' }
         }
     }
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath
+    function Get-CimAssociatedInstance {
+        param($InputObject,$Association,$ErrorAction)
+        if ($Association -eq 'Win32_DiskDriveToDiskPartition') { return [pscustomobject]@{ Name='Fixture partition' } }
+        [pscustomobject]@{ DeviceID=$first.Substring(0,2); VolumeSerialNumber='FEEDCAFE' }
+    }
+    function Get-ScheduledTask {
+        param($ErrorAction)
+        [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='ScanTask'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$first; Arguments='' }) }
+        [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='Unrelated'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\Windows\System32\cmd.exe'; Arguments='/c echo normal' }) }
+    }
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath
     $report = [IO.File]::ReadAllText((Join-Path $downloads "Rain Check.log"))
+    $incidentSections = ($report -split '(?m)^Test-window timeline\r?$', 2)[0]
+    foreach ($event in 'Restart after an unclean shutdown | System event 41',
+        'Java application crash | javaw.exe | Application event 1000 (game attribution unknown)',
+        'USB storage removal record | Related finding on mounted device:') {
+        if ([regex]::Matches($incidentSections,[regex]::Escape($event)).Count -ne 1) { throw "Missing or duplicated incident evidence: $event" }
+    }
+    if ($report -match 'USBSTOR|Java application crash \| other\.exe') { throw 'The incident report included unrelated identifiers or applications.' }
+    if (-not $report.Contains("Registered task | \Fixture\ScanTask | Ready | $first") -or
+        -not $report.Contains("Scheduled task action started | \Fixture\ScanTask | $first | Task Scheduler event 200") -or
+        $report.Contains('\Fixture\Unrelated')) { throw 'Scheduled task evidence was missed or attributed to an unrelated task.' }
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
     $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
     foreach ($value in 'F001','Overlapped Minecraft','Session overlap unknown') {
@@ -179,6 +303,81 @@ try {
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
     if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
         }
+    $nativeBlock = [regex]::Match($report,'(?ms)^Native file review\r?\n.*?(?=^Minecraft native runtime evidence)').Value
+    $runtimeBlock = [regex]::Match($report,'(?ms)^Minecraft native runtime evidence\r?\n.*?(?=^Process overlap)').Value
+    foreach ($value in $native,$nativeCopy,'AimAssist | 0x300','AutoClicker | 0x336','UTF-16LE, constant XOR','Decoded x64 entry-block reference at file offset 0x200',$possibleNative,'Possible x64 code reference at file offset 0x200',$unwindNative,'SilentAim | 0x300 | .rdata | ASCII | Decoded x64 entry-block reference at file offset 0x200') {
+        if (-not $nativeBlock.Contains($value)) { throw "Missing native review evidence $value. $nativeBlock" }
+    }
+    foreach ($value in 'Image load recorded | Minecraft PID 171','Record 7101','Sysmon event 8 | Record 8101','Same module path independently listed by Sysmon event 7 | Record 7101',
+        'Start module lacks a unique corroborating load record','Current file SHA-256 differs from the recorded load',
+        "Address in supplied module interval: $native + 0x234 | CSV row 1",'Address matches several supplied module intervals','No supplied module interval covers this process and start address at the recorded time.') {
+        if (-not $runtimeBlock.Contains($value)) { throw "Missing runtime evidence $value. $runtimeBlock" }
+    }
+    if ($nativeBlock.Contains($cleanNative) -or $nativeBlock -match 'Remote thread|Image load' -or $runtimeBlock -match '8103|10101|AimAssist|AutoClicker') {
+        throw 'Native strings, runtime evidence, or unrelated events were conflated.'
+    }
+    $nativeHtml = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
+    if ($nativeHtml -notmatch 'id="native"' -or $nativeHtml -notmatch 'id="runtime"') {
+        throw 'The HTML report does not expose separate native and runtime sections.'
+    }
+    $renamedBlob = Join-Path $mods 'extension-changed.dat'
+    [IO.File]::Copy($native,$renamedBlob)
+    $nativeOutput = Join-Path $downloads 'native-file'
+    $stringsPath = Join-Path $workspace 'floss-review.json'
+    $stringsReport = @{
+        metadata=@{version='4.0.0'; sha256=$nativeHash}
+        strings=@{ decoded_strings=@(@{ string='CrystalAura fixture_private_secret'; decoding_routine=4096 }) }
+    }
+    [IO.File]::WriteAllText($stringsPath, ($stringsReport | ConvertTo-Json -Depth 6))
+    & $scanner -InspectNativeFile $renamedBlob -NativeStringsJson $stringsPath -DownloadsDirectory $nativeOutput -Offline | Out-Null
+    $solo = Get-Content -LiteralPath (Join-Path $nativeOutput 'Rain Check - Native file inspection.log') -Raw
+    if ($solo -notmatch 'Status: Inspected' -or $solo -notmatch 'AimAssist' -or
+        $solo -notmatch 'UTF-16LE, constant XOR' -or $solo -notmatch 'Imported decoded string \| CrystalAura \| Crystal automation \| Decoder image address 0x1000' -or
+        $solo -match 'Remote thread recorded|fixture_private_secret') {
+        throw 'Single-file inspection lost native evidence or included unrelated runtime results.'
+    }
+    $stringsReport.metadata.sha256 = 'A' * 64
+    [IO.File]::WriteAllText($stringsPath, ($stringsReport | ConvertTo-Json -Depth 6))
+    $mismatchFolder = Join-Path $downloads 'mismatch'
+    & $scanner -InspectNativeFile $renamedBlob -NativeStringsJson $stringsPath -DownloadsDirectory $mismatchFolder -Offline | Out-Null
+    $mismatch = Get-Content -LiteralPath (Join-Path $mismatchFolder 'Rain Check - Native file inspection.log') -Raw
+    if ($mismatch -notmatch 'declared sample SHA-256 differs' -or $mismatch -match 'CrystalAura') {
+        throw 'Imported decoded strings were attributed without a matching file hash.'
+    }
+    $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+    $helper = Join-Path $workspace 'test-floss.exe'
+    $helperSource = Join-Path $workspace 'test-floss.cs'
+    [IO.File]::WriteAllText($helperSource,@'
+using System;
+using System.IO;
+class Fixture {
+    static int Main(string[] args) {
+        if (args.Length != 3 || args[0] != "-q" || args[1] != "-j") return 2;
+        using (var file = File.OpenRead(args[2])) {
+            if (file.ReadByte() != 'M') return 3;
+            var path = args[2].Replace("\\", "\\\\");
+            Console.WriteLine("{\"metadata\":{\"version\":\"v3.2.0-0-g69e8ea2\",\"file_path\":\"" + path +
+                "\"},\"strings\":{\"stack_strings\":[{\"string\":\"SilentAim fixture_private_secret\",\"function\":8192}]}}");
+        }
+        return 0;
+    }
+}
+'@)
+    & $compiler /nologo /target:exe "/out:$helper" $helperSource
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the harmless local helper fixture.' }
+    $helperHash = (Get-FileHash -LiteralPath $helper).Hash
+    $deepFolder = Join-Path $downloads 'deep'
+    & $scanner -InspectNativeFile $renamedBlob -NativeFlossTool $helper -NativeFlossSha256 $helperHash -DownloadsDirectory $deepFolder -Offline | Out-Null
+    $deepReport = Get-Content -LiteralPath (Join-Path $deepFolder 'Rain Check - Native file inspection.log') -Raw
+    if ($deepReport -notmatch 'Recovered by the verified local helper' -or
+        $deepReport -notmatch 'Imported stack string \| SilentAim \| Aim assist \| Function image address 0x2000' -or
+        $deepReport -match 'fixture_private_secret') { throw "Unexpected local helper results. $deepReport" }
+    $rejectedFolder = Join-Path $downloads 'helper-rejected'
+    & $scanner -InspectNativeFile $renamedBlob -NativeFlossTool $helper -NativeFlossSha256 ('B' * 64) -DownloadsDirectory $rejectedFolder -Offline | Out-Null
+    $rejected = Get-Content -LiteralPath (Join-Path $rejectedFolder 'Rain Check - Native file inspection.log') -Raw
+    if ($rejected -notmatch 'FLOSS helper SHA-256 verification failed' -or $rejected -match 'SilentAim') {
+        throw 'Unverified helper output was accepted.'
+    }
     $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
     $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
     foreach ($expected in '6 ban messages across 3 logs checked', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
@@ -201,6 +400,12 @@ try {
     }
     foreach ($name in 'real-keyboard.ahk','real-clicks.ahk','legacy-send.ahk') {
         if (-not $report.Contains($name)) { throw "Expected AutoHotkey evidence for $name." }
+    }
+    if ($report -notmatch 'timed-input\.au3' -or $report -notmatch 'AutoIt timed input indicator.*MouseClick at line 2' -or $report -match 'comment-only\.au3') {
+        throw 'AutoIt input and comment filtering returned unexpected results.'
+    }
+    if ($report -notmatch 'JVM fatal error log.*Native frame: fixture\.dll' -or $report -match 'crash-fixture-secret') {
+        throw 'The JVM crash evidence lost the native frame or exposed the command line.'
     }
     foreach ($name in 'http-client.ahk','printed-examples.ahk') {
         if ($report.Contains($name)) { throw "False AutoHotkey evidence for $name." }
@@ -227,25 +432,44 @@ try {
     $tokens = $null
     $parseErrors = $null
     $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-    foreach ($name in 'Add-JavaPrefetchReferences','Add-RemovablePrefetchReference','Resolve-RemovableFinding','ConvertTo-VolumeSerial','Format-LocalTimestamp') {
+    foreach ($name in 'Add-JavaPrefetchReferences','Get-LocalJavaPath','Add-RemovablePrefetchReference','Resolve-RemovableFinding','ConvertTo-VolumeSerial','Format-LocalTimestamp','Read-LocalShortcutTarget') {
         $definition = $scannerAst.Find({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         },$true)
         . ([scriptblock]::Create($definition.Extent.Text))
     }
+    $linkPath = Join-Path $workspace 'session-tool.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $link = $shell.CreateShortcut($linkPath)
+        try {
+            $link.TargetPath = $first
+            $link.Save()
+        } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) }
+    } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
+    $linkBytes = [IO.File]::ReadAllBytes($linkPath)
+    if ((Read-LocalShortcutTarget $linkBytes) -ne $first -or (Read-LocalShortcutTarget ([byte[]]$linkBytes[0..90]))) {
+        throw 'Windows shortcut parsing missed a local target or accepted a truncated link.'
+    }
     $dateCulture = [Globalization.CultureInfo]::InvariantCulture
     $prefetchJavaStats = @{ Rows=0 }
     $prefetchJarLeads = [Collections.Generic.List[string]]::new()
+    $windowsHost = $true
+    $localJavaDrives = @{ 'C:\' = $true }
+    $prefetchModFolders = @('C:\Games\Fixture\mods\')
+    $knownArchiveNames = '^FixtureClient\.jar$'
     $prefetchFixture = @'
 ExecutableName,SourceFilename,FilesLoaded,LastRun,ParsingError
-javaw.exe,JAVAW.EXE-1234ABCD.pf,"C:\Games\other.jar, C:\Games\Doomsday-1.2.jar, C:\Games\Doomsday-1.2.jar, \DEVICE\HARDDISKVOLUME4\Downloads\Doomsday Launcher.jar, C:\Doomsday\ordinary.jar, C:\Games\NotDoomsday.jar",2026-06-01T12:30:00Z,False
+javaw.exe,JAVAW.EXE-1234ABCD.pf,"C:\Games\other.jar, C:\Games\Doomsday-1.2.jar, C:\Games\Doomsday-1.2.jar, \DEVICE\HARDDISKVOLUME4\Downloads\Doomsday Launcher.jar, C:\Doomsday\ordinary.jar, C:\Games\NotDoomsday.jar, C:\Games\FixtureClient.jar, C:\Games\Fixture\mods\missing.jar",2026-06-01T12:30:00Z,False
 notjava.exe,NOTJAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,False
 java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
 '@
     foreach ($row in ($prefetchFixture | ConvertFrom-Csv)) { Add-JavaPrefetchReferences $row }
-    if ($prefetchJavaStats.Rows -ne 1 -or $prefetchJarLeads.Count -ne 2 -or
+    if ($prefetchJavaStats.Rows -ne 1 -or $prefetchJarLeads.Count -ne 4 -or
         $prefetchJarLeads[0] -notlike '*C:\Games\Doomsday-1.2.jar*Latest retained Java run:*' -or
-        $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*JAVAW.EXE-1234ABCD.pf*') {
+        $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*JAVAW.EXE-1234ABCD.pf*' -or
+        $prefetchJarLeads[2] -notlike 'Catalog filename | *FixtureClient.jar*' -or
+        $prefetchJarLeads[3] -notlike 'Instance JAR unavailable | *missing.jar*') {
         throw "Incorrect Java Prefetch file references: $($prefetchJarLeads -join ', ')"
     }
     $since = $clock.AddHours(-1)
@@ -265,7 +489,7 @@ java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
     if ($removableHistory.Count -ne 1 -or $removableHistory[0].Current -ne $first -or $removableHistory[0].Source -ne 'Windows Prefetch') {
         throw "Expected one validated removable Prefetch record, got $($removableHistory.Count)."
     }
-    'PASS: session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, bans, macros, and Prefetch references.'
+    'PASS: native strings, module intervals, helper verification, session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, bans, macros, and Prefetch references.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
