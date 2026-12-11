@@ -10,27 +10,6 @@ $logs = Join-Path $game 'logs'
 try {
     $macros = Join-Path $game 'macros'
     $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs,$macros
-    $fixtureHome = Join-Path $workspace 'Moved Home'
-    $fixtureData = Join-Path $workspace 'Moved AppData'
-    $launcherLogs = @(
-        (Join-Path $fixtureHome 'MultiMC/instances/Legacy/.minecraft/logs')
-        (Join-Path $fixtureData 'MultiMC/instances/Modern/minecraft/logs')
-        (Join-Path $fixtureHome '.lunarclient/offline/multiver/logs')
-        (Join-Path $fixtureHome '.feather/logs')
-        (Join-Path $game 'logs/blclient')
-    )
-    foreach ($directory in $launcherLogs) { [void][IO.Directory]::CreateDirectory($directory) }
-    [void][IO.Directory]::CreateDirectory((Join-Path $fixtureHome 'MultiMC/instances/Unused/minecraft'))
-    $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$null,[ref]$null)
-    $launcherDiscovery = $scannerAst.Find({
-        param($node)
-        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Get-AdditionalLauncherLogs'
-    },$false)
-    $discover = [scriptblock]::Create($launcherDiscovery.Extent.Text + [Environment]::NewLine + 'Get-AdditionalLauncherLogs @args')
-    $observedLauncherLogs = @(& $discover $fixtureHome $fixtureData $game)
-    if (Compare-Object ($launcherLogs | Sort-Object) ($observedLauncherLogs | Sort-Object)) {
-        throw 'Launcher log discovery missed a fixture or included a missing directory.'
-    }
     [IO.File]::WriteAllLines((Join-Path $macros 'http-client.ahk'),@('Loop 3 {','  req.send()','  req . Click()','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'printed-examples.ahk'),@('Loop 3 {','  FileAppend("SendInput({LButton})", "*")','  FileAppend("Click()", "*") ; Send "{a}{b}"','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'real-keyboard.ahk'),@('F8:: {','  Loop 3 {','    SendInput("{F1}{F2}")','  }','}'))

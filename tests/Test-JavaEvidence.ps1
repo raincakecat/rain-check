@@ -553,14 +553,15 @@ $launcherLogs = @(
     (Join-Path $fixtureHome '.lunarclient/offline/multiver/logs'),
     (Join-Path $game 'logs/blclient'),
     (Join-Path $game 'feather/logs'),
+    (Join-Path $fixtureHome '.feather/logs'),
+    (Join-Path $fixtureHome 'MultiMC/instances/Legacy/minecraft/logs'),
     (Join-Path $multiGame 'logs')
 )
-foreach ($path in $launcherLogs[0..2]) { [void][IO.Directory]::CreateDirectory($path) }
-[void][IO.Directory]::CreateDirectory((Join-Path $multiGame 'mods'))
+foreach ($path in $launcherLogs) { [void][IO.Directory]::CreateDirectory($path) }
+[void][IO.Directory]::CreateDirectory((Join-Path $fixtureHome 'MultiMC/instances/Unused/minecraft'))
 $discovered = @(Get-AdditionalLauncherLogs $fixtureHome $fixtureData $game)
-foreach ($path in $launcherLogs) {
-    if ($path -notin $discovered) { throw "Missing launcher fixture: $path" }
-}
+$unexpected = Compare-Object ($launcherLogs | Sort-Object) ($discovered | Sort-Object)
+if ($unexpected) { throw "Unexpected launcher log discovery: $($unexpected.InputObject -join ', ')" }
 $diagnostic = Join-Path $workspace 'JAR Diagnostic'
 & $scanner -Combined -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
 $drilldown = Get-Content -LiteralPath (Join-Path $diagnostic "Rain Check - JAR inspection.log") -Raw
