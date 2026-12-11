@@ -5944,6 +5944,7 @@ namespace RainCheck {
     $followedModLinks = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $incompleteDeclaredBundles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $archiveFingerprints = @{}
+    $downloadProvenance = @{}
     $archiveCodeContexts = @{}
     $changedSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
@@ -10076,7 +10077,6 @@ try {
     } catch { $issues.Add('The optional file-history CSV could not be read.') }
 
     $streamEvidence = [Collections.Generic.List[string]]::new()
-    $downloadProvenance = @{}
     $streamTargets = @($suspects.Keys | Sort-Object)
     if ($streamTargets.Count -gt 100) { $issues.Add('Alternate stream checks were capped at 100 flagged files.') }
     $streamHasher = [Security.Cryptography.SHA256]::Create()
