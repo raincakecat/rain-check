@@ -19,7 +19,7 @@ $java = [ordered]@{
     'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
     'net/minecraft/entity/decoration/EndCrystalEntity.java' = 'package net.minecraft.entity.decoration; public class EndCrystalEntity extends net.minecraft.entity.Entity {}'
     'net/minecraft/entity/EquipmentSlot.java' = 'package net.minecraft.entity; public enum EquipmentSlot { CHEST }'
-    'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity {}'
+    'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity { public net.minecraft.item.ItemStack getOffHandStack() { return null; } }'
     'net/minecraft/screen/slot/SlotActionType.java' = 'package net.minecraft.screen.slot; public enum SlotActionType { SWAP }'
     'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(); }'
     'net/minecraft/item/ItemStack.java' = 'package net.minecraft.item; public class ItemStack { public boolean isOf(Object item) { return false; } }'
@@ -32,6 +32,90 @@ $java = [ordered]@{
     'org/spongepowered/asm/mixin/injection/At.java' = 'package org.spongepowered.asm.mixin.injection; public @interface At { String value(); String target() default ""; }'
     'org/spongepowered/asm/mixin/injection/Inject.java' = 'package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method(); At at(); boolean cancellable() default false; }'
     'org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java' = 'package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo { public void cancel() {} }'
+    'net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket.java' = 'package net.minecraft.network.packet.c2s.play; public class PlayerMoveC2SPacket { public static class LookAndOnGround extends PlayerMoveC2SPacket {} }'
+    'V1.java' = @'
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class V1 {
+    void tick(ClientTickEvent event) { new V2().read(); }
+}
+'@
+    'V2.java' = @'
+import net.minecraft.entity.Entity;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+public class V2 {
+    static void probe(EntityHitResult hit, ClientPlayerInteractionManager manager, Entity player) {
+        Entity target = hit.getEntity();
+        manager.attackEntity(player, target);
+    }
+    void read() { probe(null, null, null); }
+}
+'@
+    'V3.java' = @'
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class V3 {
+    MinecraftClient game;
+    ClientConnection link;
+    ClientPlayerInteractionManager manager;
+    void tick(ClientTickEvent event) {
+        if (game.crosshairTarget == null) return;
+        link.send(new PlayerMoveC2SPacket.LookAndOnGround());
+        manager.interactBlock(null);
+    }
+}
+'@
+    'V7.java' = @'
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class V7 {
+    void tick(ClientTickEvent event) { new V3().tick(event); }
+}
+'@
+    'V4.java' = @'
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class V4 {
+    MinecraftClient game;
+    ClientConnection link;
+    void tick(ClientTickEvent event) {
+        if (game.crosshairTarget == null) return;
+        link.send(new PlayerMoveC2SPacket.LookAndOnGround());
+    }
+}
+'@
+    'V5.java' = @'
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ClientConnection.class)
+public class V5 {
+    @Inject(method="send", at=@At("HEAD"), cancellable=true)
+    void read(Object packet, CallbackInfo callback) {
+        if (packet instanceof PlayerMoveC2SPacket) callback.cancel();
+    }
+}
+'@
+    'V6.java' = @'
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ClientConnection.class)
+public class V6 {
+    @Inject(method="send", at=@At("HEAD"))
+    void read(Object packet, CallbackInfo callback) {
+        if (packet instanceof PlayerMoveC2SPacket) System.out.println(packet);
+    }
+}
+'@
     'RelatedFixture.java' = @'
 import java.nio.charset.StandardCharsets;
 public class RelatedFixture {
@@ -114,6 +198,47 @@ public class ItemBehaviorFixture {
     void hotbar(ClientTickEvent event) {
         PlayerEntity local = player;
         if (stack.isOf(Items.TOTEM_OF_UNDYING)) controller.clickSlot(0, 40, 1, SlotActionType.SWAP, local);
+    }
+}
+'@
+    'Q7.java' = @'
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class Q7 {
+    PlayerEntity observed;
+    void tick(ClientTickEvent event) {
+        if (observed.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+        Runnable action = new M8();
+        action.run();
+    }
+}
+'@
+    'D2.java' = 'public interface D2 { void apply(); }'
+    'M8.java' = @'
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.screen.slot.SlotActionType;
+public class M8 implements Runnable, D2 {
+    ClientPlayerInteractionManager fixture;
+    PlayerEntity observed;
+    public void apply() { run(); }
+    public void run() {
+        PlayerEntity local = observed;
+        fixture.clickSlot(0, 15, 40, SlotActionType.SWAP, local);
+    }
+}
+'@
+    'U4.java' = @'
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.item.Items;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class U4 {
+    PlayerEntity observed;
+    D2 selectedAtRuntime;
+    void tick(ClientTickEvent event) {
+        if (observed.getOffHandStack().isOf(Items.TOTEM_OF_UNDYING)) return;
+        selectedAtRuntime.apply();
     }
 }
 '@
@@ -345,7 +470,7 @@ try {
 
 function Get-CimInstance {
     [CmdletBinding()]param($ClassName,$Filter)
-    if ($Filter -like "*javaw.exe*") {
+    if (-not $disableFixtureProcess -and $Filter -like "*javaw.exe*") {
         [pscustomobject]@{
             ProcessId=$fixturePid; CreationDate=$fixtureStarted; ExecutablePath=$null
             CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" -cp "{2}" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
@@ -583,7 +708,72 @@ if ($itemEvidence -match 'elytra and chest-slot checks.*ItemBehaviorFixture\.dis
     throw 'A read-only display or a hotbar swap received the wrong inventory flag.'
 }
 
-'PASS: launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
+function New-BehaviorFixture([string]$Name, [string[]]$OuterClasses, [string[]]$BundleClasses) {
+    $path = Join-Path $workspace $Name
+    $archive = [IO.Compression.ZipFile]::Open($path,'Create')
+    try {
+        foreach ($class in $outerClasses) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $classes "$class.class"),"$class.class")
+        }
+        if ($BundleClasses) {
+            $bundlePath = Join-Path $workspace ($Name + '-nested.jar')
+            $bundle = [IO.Compression.ZipFile]::Open($bundlePath,'Create')
+            try {
+                foreach ($class in $BundleClasses) {
+                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($bundle,(Join-Path $classes "$class.class"),"$class.class")
+                }
+            } finally { $bundle.Dispose() }
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$bundlePath,'META-INF/jars/runtime-tools.jar')
+            $manifest = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
+            try { $manifest.Write('{"id":"fixture-declared","jars":[{"file":"META-INF/jars/runtime-tools.jar"}]}') } finally { $manifest.Dispose() }
+        }
+    } finally { $archive.Dispose() }
+    $path
+}
+$behaviorChecks = @(
+    @{Name='unnamed-dispatch.jar'; Outer=@('Q7','D2','M8'); Expected='totem checks in code connected.*Q7\.tick.*M8\.run'}
+    @{Name='ordinary-bundle.jar'; Outer=@('Q7','D2'); Bundle=@('M8'); Expected='totem checks connected to an explicit offhand swap across declared bundles.*Q7\.tick.*runtime-tools\.jar > M8\.run'}
+    @{Name='unresolved-receiver.jar'; Outer=@('U4','D2','M8'); Reject='totem checks .*explicit offhand swap|U4\.tick.*M8\.apply'}
+    @{Name='utils-one.jar'; Outer=@('V1','V2'); Expected='entity from a hit result flows into an attack'}
+    @{Name='utils-two.jar'; Outer=@('V1'); Bundle=@('V2'); Expected='entity from a hit result flows into an attack across declared bundles'}
+    @{Name='utils-three.jar'; Outer=@('V3'); Expected='target-linked rotation packet send with connected combat or placement'}
+    @{Name='utils-bundle.jar'; Outer=@('V7'); Bundle=@('V3'); Expected='target-linked rotation packet send with connected combat or placement across declared bundles'}
+    @{Name='utils-four.jar'; Outer=@('V4'); Reject='target-linked rotation packet send with connected combat or placement'}
+    @{Name='utils-five.jar'; Outer=@('V5'); Expected='gameplay packet type check and callback cancellation'}
+    @{Name='utils-six.jar'; Outer=@('V6'); Reject='gameplay packet type check and callback cancellation'}
+)
+$dispatchFixtures = @(foreach ($check in $behaviorChecks) {
+    $jar = New-BehaviorFixture $check.Name $check.Outer $check.Bundle
+    $out = Join-Path $workspace ($check.Name + '-review')
+    & $scanner -Combined -Offline -InspectJar $jar -DownloadsDirectory $out | Out-Null
+    $inspection = Get-Content -LiteralPath (Join-Path $out 'Rain Check - JAR inspection.log') -Raw
+    if ($check.Expected -and $inspection -notmatch $check.Expected) {
+        throw "Missing expected evidence for $($check.Name). Report: $inspection"
+    }
+    if ($check.Reject -and $inspection -match $check.Reject) {
+        throw "Unexpected behavior evidence for $($check.Name). Report: $inspection"
+    }
+    $jar
+})
+$dispatchGame = Join-Path $workspace 'Clean dispatch instance'
+$dispatchMods = Join-Path $dispatchGame 'mods'
+[void][IO.Directory]::CreateDirectory($dispatchMods)
+foreach ($jar in $dispatchFixtures) { [IO.File]::Copy($jar,(Join-Path $dispatchMods ([IO.Path]::GetFileName($jar)))) }
+$dispatchReports = Join-Path $workspace 'Dispatch scan'
+$disableFixtureProcess = $true
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $dispatchGame -DownloadsDirectory $dispatchReports | Out-Null
+$dispatchReport = Get-Content -Raw -LiteralPath (Join-Path $dispatchReports 'Rain Check.log')
+foreach ($check in $behaviorChecks | Where-Object Expected) {
+    $name = $check.Name
+    if (-not $dispatchReport.Contains("Path: $(Join-Path $dispatchMods $name)")) {
+        throw "Regular combined scan missed the behavior-only archive $name."
+    }
+}
+if ($dispatchReport.Contains("Path: $(Join-Path $dispatchMods 'unresolved-receiver.jar')")) {
+    throw 'Regular scan attributed an action to an unresolved runtime receiver.'
+}
+
+'PASS: interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

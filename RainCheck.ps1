@@ -369,7 +369,24 @@ function Add-LiveWatchObservation($Watch, [string]$Kind, [datetime]$At, [int]$Ga
     }
 }
 
-function Invoke-LiveWatch([hashtable]$Instances, [int]$Seconds, [Collections.Generic.HashSet[string]]$NativePaths) {
+function Add-LiveWatchExecutables([hashtable]$Instances, [int]$Session,
+    [Collections.Generic.HashSet[int]]$Seen, [Collections.Generic.HashSet[string]]$Paths) {
+    foreach ($process in (Get-Process -ErrorAction SilentlyContinue)) {
+        if ($Paths.Count -ge 24) { break }
+        try {
+            if ($process.SessionId -ne $Session -or $Instances.ContainsKey($process.Id) -or $Seen.Contains($process.Id) -or
+                -not $process.MainWindowHandle) { continue }
+            $path = $process.Path
+            if ($path -match '^[A-Z]:\\[^|\p{C}]+\.exe$') {
+                [void]$Seen.Add($process.Id)
+                [void]$Paths.Add($path)
+            }
+        } catch {}
+    }
+}
+
+function Invoke-LiveWatch([hashtable]$Instances, [int]$Seconds, [Collections.Generic.HashSet[string]]$NativePaths,
+    [Collections.Generic.HashSet[string]]$ExecutablePaths) {
     $eligible = @($Instances.Keys | Where-Object { $Instances[$_].Start -and -not $Instances[$_].Invalid } | Sort-Object)
     $watch = [pscustomobject]@{
         Started=Get-Date; Ended=$null; Seconds=$Seconds; Processes=@()
@@ -383,6 +400,8 @@ function Invoke-LiveWatch([hashtable]$Instances, [int]$Seconds, [Collections.Gen
         [pscustomobject]@{ Pid=$gamePid; Started=$Instances[$gamePid].Start }
     })
     $timer = [Diagnostics.Stopwatch]::StartNew()
+    $watchSession = (Get-Process -Id $PID).SessionId
+    $seenWindows = [Collections.Generic.HashSet[int]]::new()
     do {
         $remaining = [Math]::Ceiling([Math]::Max(0,$Seconds-$timer.Elapsed.TotalSeconds))
         Show-ScanStatus 96 "Watching Minecraft | $remaining seconds left | $($watch.Changes) changes" -Stage:$interactive
@@ -421,6 +440,9 @@ function Invoke-LiveWatch([hashtable]$Instances, [int]$Seconds, [Collections.Gen
                 }
                 $previous[$source] = $snapshot
             }
+        }
+        if ($active.Count -and $null -ne $ExecutablePaths -and $ExecutablePaths.Count -lt 24) {
+            Add-LiveWatchExecutables $Instances $watchSession $seenWindows $ExecutablePaths
         }
         $wait = [Math]::Min(1000,[int][Math]::Max(0,($Seconds*1000)-$timer.ElapsedMilliseconds))
         if ($active.Count -and $wait -gt 0) { Start-Sleep -Milliseconds $wait }
@@ -1154,7 +1176,7 @@ function Format-BanAccount($Ban) {
     "Account ambiguous | $($evidence -join ' | ')"
 }
 
-function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$RequireHash) {
+function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$RequireHash, [switch]$SampleSections) {
     $stream = $null
     try {
         $file = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
@@ -1162,14 +1184,38 @@ function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$Require
             return [pscustomobject]@{ Status='Linked or non-file path'; Bytes=0 }
         }
         $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
-        if ($stream.Length -gt $MaxBytes) { return [pscustomobject]@{ Status='File or remaining byte limit reached'; Bytes=0 } }
+        $sampled = $stream.Length -gt $MaxBytes
+        if ($sampled -and (-not $SampleSections -or $MaxBytes -lt 64KB)) {
+            return [pscustomobject]@{ Status='File or remaining byte limit reached'; Bytes=0 }
+        }
         $reader = [IO.BinaryReader]::new($stream,[Text.Encoding]::UTF8,$true)
-        try { $bytes = $reader.ReadBytes([int]$stream.Length) } finally { $reader.Dispose() }
-        if ($bytes.Length -ne $stream.Length) { return [pscustomobject]@{ Status='File changed while reading'; Bytes=$bytes.Length } }
-        $review = [RainCheck.ArchiveIndicators]::InspectNativeStrings($bytes)
+        try {
+            $header = $reader.ReadBytes(64)
+            if ($header.Length -lt 64 -or [BitConverter]::ToUInt16($header,0) -ne 0x5A4D) {
+                return [pscustomobject]@{ Status='Not a supported PE image'; Bytes=$header.Length }
+            }
+            $pe = [BitConverter]::ToInt32($header,60)
+            if ($pe -lt 64 -or $pe -gt $stream.Length - 4) {
+                return [pscustomobject]@{ Status='Not a supported PE image'; Bytes=$header.Length }
+            }
+            $stream.Position = $pe
+            if ($reader.ReadUInt32() -ne 0x4550) {
+                return [pscustomobject]@{ Status='Not a supported PE image'; Bytes=68 }
+            }
+            if ($sampled) {
+                $review = [RainCheck.ArchiveIndicators]::InspectNativeSectionSample($stream,$pe,[int][Math]::Min(4MB,$MaxBytes-68))
+                $bytesRead = 68 + $review.SampleBytes
+            } else {
+                $stream.Position = 0
+                $bytes = $reader.ReadBytes([int]$stream.Length)
+                $bytesRead = 68 + $bytes.Length
+                if ($bytes.Length -ne $stream.Length) { return [pscustomobject]@{ Status='File changed while reading'; Bytes=$bytesRead } }
+                $review = [RainCheck.ArchiveIndicators]::InspectNativeStrings($bytes)
+            }
+        } finally { $reader.Dispose() }
         $digest = $null
         $signature = $null
-        if ($review.Hits.Length -or ($RequireHash -and $review.Status -eq 'Inspected')) {
+        if (-not $sampled -and ($review.Hits.Length -or $review.InputImports.Length -or ($RequireHash -and $review.Status -eq 'Inspected'))) {
             $hasher = [Security.Cryptography.SHA256]::Create()
             try { $digest = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-','') } finally { $hasher.Dispose() }
             if ($windowsHost) {
@@ -1177,7 +1223,7 @@ function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$Require
             }
         }
         [pscustomobject]@{
-            Status=$review.Status; Bytes=$bytes.Length; Limited=$review.Limited; Hits=$review.Hits
+            Status=$review.Status; Bytes=$bytesRead; Limited=$review.Limited; Sampled=$sampled; Hits=$review.Hits; InputImports=$review.InputImports
             Hash=$digest; Signer=$signature.SignerCertificate.Subject; Signature=if ($signature) { [string]$signature.Status } else { 'Unavailable' }
         }
     } catch { [pscustomobject]@{ Status='File unreadable'; Bytes=0 } }
@@ -1185,10 +1231,17 @@ function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$Require
 }
 
 function Format-NativeStringReview([string]$Path, $Result) {
-    if (-not $Result.Hits.Count) { return }
-    "$Path | Review: $(@($Result.Hits.Family | Sort-Object -Unique) -join ', ')"
-    "  File SHA-256: $($Result.Hash) | Signature: $($Result.Signature)"
+    if (-not ($Result.Hits.Count -or $Result.InputImports.Count)) { return }
+    $reasons = @($Result.Hits | ForEach-Object Family)
+    if ($Result.InputImports.Count) { $reasons += 'Possible Minecraft input automation' }
+    "$Path | Review: $(@($reasons | Sort-Object -Unique) -join ', ')"
+    if ($Result.Sampled) { '  Coverage: Partial PE section sample. Full-file SHA-256 and signature were skipped.' }
+    else { "  File SHA-256: $($Result.Hash) | Signature: $($Result.Signature)" }
     if ($Result.Signer) { "  Signer: $($Result.Signer -replace '[\p{C}]',' ')" }
+    if ($Result.InputImports.Count) {
+        "  Evidence: Minecraft string and USER32 imports $($Result.InputImports -join ', ')"
+        '  Review the code path to establish whether the program sends input to Minecraft.'
+    }
     foreach ($group in ($Result.Hits | Group-Object Family,Text,Encoding)) {
         $hit = $group.Group | Where-Object CodeReference -ge 0 | Sort-Object DecodedReference -Descending | Select-Object -First 1
         if (-not $hit) { $hit = $group.Group[0] }
@@ -3391,14 +3444,16 @@ namespace RainCheck {
             public string Text;
             public string Encoding;
             public string Section;
-            public int Offset;
-            public int CodeReference = -1;
+            public long Offset;
+            public long CodeReference = -1;
             public bool DecodedReference;
         }
 
         public sealed class NativeInspection {
             public string Status;
             public NativeStringHit[] Hits = new NativeStringHit[0];
+            public string[] InputImports = new string[0];
+            public int SampleBytes;
             public bool Limited;
         }
 
@@ -3577,6 +3632,159 @@ namespace RainCheck {
             return matches.ToArray();
         }
 
+        private static bool NativeWindowName(byte[] bytes, NativeSection section, int at, byte[] name) {
+            int width = name[1] == 0 ? 2 : 1;
+            if (at + name.Length + width > section.End ||
+                (at - width >= section.Start && NativeIdentifierByte(bytes[at - width]))) return false;
+            for (int i = 0; i < name.Length; i++) if (bytes[at + i] != name[i]) return false;
+            int following = at + name.Length;
+            return (bytes[following] == 0 || bytes[following] == ' ') && (width == 1 || bytes[following + 1] == 0);
+        }
+
+        private static int NativeOffset(List<NativeSection> sections, uint rva, int size) {
+            foreach (NativeSection section in sections) {
+                long delta = (long)rva - section.Rva;
+                if (delta >= 0 && delta + size <= section.End - section.Start)
+                    return section.Start + (int)delta;
+            }
+            return -1;
+        }
+
+        private static string NativeAscii(byte[] bytes, List<NativeSection> sections, uint rva) {
+            foreach (NativeSection section in sections) {
+                long delta = (long)rva - section.Rva;
+                if (delta < 0 || delta >= section.End - section.Start) continue;
+                int offset = section.Start + (int)delta;
+                int end = offset;
+                while (end < section.End && end - offset < 128 && bytes[end] >= 32 && bytes[end] <= 126) end++;
+                return end < section.End && bytes[end] == 0 ? Encoding.ASCII.GetString(bytes, offset, end - offset) : "";
+            }
+            return "";
+        }
+
+        private static string[] FindNativeInputImports(byte[] bytes, List<NativeSection> sections, int optional, int optionalSize, bool wide) {
+            int directory = wide ? 112 : 96;
+            if (optionalSize < directory + 16 || BitConverter.ToUInt32(bytes, optional + directory - 4) < 2) return new string[0];
+            uint imports = BitConverter.ToUInt32(bytes, optional + directory + 8);
+            uint size = BitConverter.ToUInt32(bytes, optional + directory + 12);
+            if (imports == 0 || size < 20) return new string[0];
+            var input = new SortedSet<string>(StringComparer.Ordinal);
+            var windows = new SortedSet<string>(StringComparer.Ordinal);
+            uint width = wide ? 8u : 4u;
+            for (uint i = 0; i < Math.Min(size / 20, 128u) && (ulong)imports + i * 20 <= UInt32.MaxValue; i++) {
+                int descriptor = NativeOffset(sections, imports + i * 20, 20);
+                if (descriptor < 0) break;
+                uint library = BitConverter.ToUInt32(bytes, descriptor + 12);
+                if (library == 0) break;
+                if (!String.Equals(NativeAscii(bytes, sections, library), "user32.dll", StringComparison.OrdinalIgnoreCase)) continue;
+                uint table = BitConverter.ToUInt32(bytes, descriptor);
+                if (table == 0) table = BitConverter.ToUInt32(bytes, descriptor + 16);
+                if (table == 0) continue;
+                for (uint j = 0; j < 512 && (ulong)table + j * width <= UInt32.MaxValue; j++) {
+                    int thunk = NativeOffset(sections, table + j * width, (int)width);
+                    if (thunk < 0) break;
+                    ulong name = wide ? BitConverter.ToUInt64(bytes, thunk) : BitConverter.ToUInt32(bytes, thunk);
+                    if (name == 0) break;
+                    if (name > 0x7ffffffd) continue; // Ordinal or an invalid name RVA.
+                    string api = NativeAscii(bytes, sections, (uint)name + 2);
+                    switch (api) {
+                        case "SendInput": case "mouse_event": case "keybd_event":
+                            input.Add(api); break;
+                        case "FindWindowA": case "FindWindowW": case "GetWindowTextA": case "GetWindowTextW":
+                            windows.Add(api); break;
+                    }
+                }
+            }
+            return input.Count == 0 || windows.Count == 0 ? new string[0] : input.Concat(windows).ToArray();
+        }
+
+        private sealed class NativeSectionSample {
+            public int Header;
+            public uint Source;
+            public int Size;
+            public int Priority;
+            public int Destination;
+            public int Copied;
+        }
+
+        public static NativeInspection InspectNativeSectionSample(Stream stream, int pe, int budget) {
+            var result = new NativeInspection { Status = "Not a supported PE image" };
+            // Store the original offsets separately. The regular inspector can then read a compact image with the original RVAs.
+            stream.Position = pe;
+            using (var reader = new BinaryReader(stream, Encoding.UTF8, true)) {
+                var header = reader.ReadBytes(24);
+                result.SampleBytes += header.Length;
+                if (header.Length != 24 || BitConverter.ToUInt32(header, 0) != 0x4550) return result;
+                int count = BitConverter.ToUInt16(header, 6);
+                int optional = BitConverter.ToUInt16(header, 20);
+                int tableSize = optional + count * 40;
+                if (count < 1 || count > 96 || optional < 96 || optional > 4096 || 24 + tableSize >= budget)
+                    return result;
+                var table = reader.ReadBytes(tableSize);
+                result.SampleBytes += table.Length;
+                if (table.Length != tableSize) return result;
+                var sections = new List<NativeSectionSample>();
+                for (int i = 0; i < count; i++) {
+                    int row = optional + i * 40;
+                    uint size = BitConverter.ToUInt32(table, row + 16);
+                    uint start = BitConverter.ToUInt32(table, row + 20);
+                    Array.Clear(table, row + 16, 8);
+                    if (size == 0 || start < (long)pe + 24 + tableSize || start + (long)size > stream.Length) continue;
+                    string name = Encoding.ASCII.GetString(table, row, 8).TrimEnd('\0');
+                    int priority = name == ".rdata" || name == ".idata" || name == ".data" ? 0 :
+                        (BitConverter.ToUInt32(table, row + 36) & 0x20000000) != 0 || name == ".pdata" || name == ".xdata" ? 1 : 2;
+                    sections.Add(new NativeSectionSample {
+                        Header = 88 + row, Source = start, Size = (int)Math.Min(size, 2 * 1024 * 1024u), Priority = priority
+                    });
+                }
+                if (sections.Count == 0) return result;
+                int next = 88 + tableSize;
+                int available = budget - result.SampleBytes;
+                int payloadSize = (int)Math.Min(available, sections.Sum(section => (long)section.Size));
+                var sample = new byte[next + payloadSize];
+                sample[0] = 0x4d;
+                sample[1] = 0x5a;
+                Array.Copy(BitConverter.GetBytes(64), 0, sample, 60, 4);
+                Array.Copy(header, 0, sample, 64, header.Length);
+                Array.Copy(table, 0, sample, 88, table.Length);
+                foreach (var section in sections.OrderBy(section => section.Priority).ThenBy(section => section.Size)) {
+                    int length = Math.Min(sample.Length - next, section.Size);
+                    if (length == 0) break;
+                    stream.Position = section.Source;
+                    int copied = 0;
+                    while (copied < length) {
+                        int read = stream.Read(sample, next + copied, length - copied);
+                        if (read == 0) break;
+                        copied += read;
+                    }
+                    if (copied == 0) continue;
+                    section.Destination = next;
+                    section.Copied = copied;
+                    Array.Copy(BitConverter.GetBytes(copied), 0, sample, section.Header + 16, 4);
+                    Array.Copy(BitConverter.GetBytes(next), 0, sample, section.Header + 20, 4);
+                    next += copied;
+                    result.SampleBytes += copied;
+                }
+                if (next == 88 + tableSize) return result;
+                var review = InspectNativeStrings(sample);
+                review.Limited = true;
+                review.SampleBytes = result.SampleBytes;
+                foreach (var hit in review.Hits) {
+                    hit.Offset = OriginalNativeOffset(sections, hit.Offset);
+                    if (hit.CodeReference >= 0) hit.CodeReference = OriginalNativeOffset(sections, hit.CodeReference);
+                }
+                return review;
+            }
+        }
+
+        private static long OriginalNativeOffset(List<NativeSectionSample> sections, long offset) {
+            foreach (var section in sections) {
+                long delta = offset - section.Destination;
+                if (delta >= 0 && delta < section.Copied) return section.Source + delta;
+            }
+            return -1;
+        }
+
         public static NativeInspection InspectNativeStrings(byte[] bytes) {
             var result = new NativeInspection { Status = "Not a supported PE image" };
             if (bytes == null || bytes.Length < 64 || BitConverter.ToUInt16(bytes, 0) != 0x5A4D) return result;
@@ -3608,9 +3816,17 @@ namespace RainCheck {
             }
 
             var hits = new List<NativeStringHit>();
+            bool executable = (BitConverter.ToUInt16(bytes, pe + 22) & 0x2000) == 0;
+            string[] inputImports = executable ? FindNativeInputImports(bytes, sections, pe + 24, optionalSize, magic == 0x20B) : new string[0];
+            bool minecraftTarget = false;
+            byte[] target = Encoding.ASCII.GetBytes("Minecraft");
+            byte[] targetWide = Encoding.Unicode.GetBytes("Minecraft");
             var offsets = new HashSet<int>();
             foreach (NativeSection section in sections) {
                 for (int at = section.Start; at <= section.End - 6; at++) {
+                    if (!minecraftTarget && inputImports.Length != 0 && !section.Executable && bytes[at] == 'M') {
+                        minecraftTarget = NativeWindowName(bytes, section, at, target) || NativeWindowName(bytes, section, at, targetWide);
+                    }
                     List<NativeLabel> labels;
                     if (!NativeLabels.TryGetValue(NativePatternKey(bytes, at), out labels)) continue;
                     foreach (NativeLabel label in labels) {
@@ -3636,6 +3852,7 @@ namespace RainCheck {
             }
             result.Status = "Inspected";
             result.Hits = hits.ToArray();
+            if (minecraftTarget) result.InputImports = inputImports;
             return result;
         }
 
@@ -3937,7 +4154,16 @@ namespace RainCheck {
                 GameAction flags = prior | current.Actions;
                 if (crossed) {
                     string kind = null;
-                    if (Has(current.Actions, GameAction.OffhandSwap)) kind = "totem inventory action with an offhand check";
+                    if (Has(current.Actions, GameAction.TotemOffhandButton) ||
+                        (Has(current.Actions, GameAction.OffhandButton) &&
+                         Has(flags, GameAction.Totem | GameAction.StackItem | GameAction.Offhand)))
+                        kind = "totem checks connected to an explicit offhand swap";
+                    else if (Has(current.Actions, GameAction.OffhandSwap)) kind = "totem inventory action with an offhand check";
+                    else if (Has(current.Actions, GameAction.TracedEntityAttack))
+                        kind = "entity from a hit result flows into an attack";
+                    else if (Has(current.Actions, GameAction.Target | GameAction.RotationPacket | GameAction.Send) &&
+                        (current.Actions & (GameAction.Attack | GameAction.BlockUse)) != 0)
+                        kind = "target-linked rotation packet send with connected combat or placement";
                     else if (Has(flags, GameAction.Target | GameAction.Anchor | GameAction.Glowstone | GameAction.Slot | GameAction.Use) &&
                         Has(current.Actions, GameAction.Use)) kind = "targeted anchor and glowstone interaction";
                     else if (Has(flags, GameAction.Target) && (current.Actions & (GameAction.Attack | GameAction.Use)) != 0)
@@ -4423,6 +4649,35 @@ namespace RainCheck {
             }
         }
 
+        private static string NewInterfaceReceiver(byte[] code, int start, ClassSymbols symbols, BinaryReader reader,
+            ref HashSet<int> joins, out int callOffset) {
+            // Resolve a freshly constructed receiver, optionally stored and immediately reloaded.
+            callOffset = -1;
+            int constructor = start + 4;
+            if (constructor + 3 >= code.Length || code[start + 3] != 89 || code[constructor] != 183) return null;
+            int call = constructor + 3;
+            int slot = ReferenceSlot(code, call, 58, 75);
+            if (slot >= 0) {
+                int reload = OpcodeEnd(code, call);
+                if (reload >= code.Length || ReferenceSlot(code, reload, 25, 42) != slot) return null;
+                call = OpcodeEnd(code, reload);
+            }
+            if (call + 5 > code.Length || code[call] != 185 || code[call + 3] != 1 || code[call + 4] != 0) return null;
+            string owner = symbols.Name((code[start + 1] << 8) | code[start + 2]);
+            int reference = (code[constructor + 1] << 8) | code[constructor + 2];
+            if (symbols.MethodKey(reference) != owner + ".<init>()V") return null;
+            int member = (code[call + 1] << 8) | code[call + 2];
+            if (symbols.Tag[member] != 11) return null;
+            int signature = symbols.B[member];
+            string descriptor = symbols.Text[symbols.B[signature]];
+            if (descriptor == null || !descriptor.StartsWith("()", StringComparison.Ordinal)) return null;
+            if (joins == null) joins = GetControlFlowBoundaries(code, reader);
+            for (int offset = start + 3; offset <= call; offset = OpcodeEnd(code, offset))
+                if (joins.Contains(offset)) return null;
+            callOffset = call;
+            return owner + "." + symbols.Text[symbols.A[signature]] + descriptor;
+        }
+
         private static MethodActions ReadMethodCode(BinaryReader reader, ClassSymbols symbols, string owner, string name, string descriptor, string path) {
             Skip(reader, 4); // max_stack and max_locals
             int length = Int32BE(reader);
@@ -4440,10 +4695,13 @@ namespace RainCheck {
             var joins = symbols.TraceHitEntity || symbols.TraceClassDefinition ? GetControlFlowBoundaries(code, reader) : null;
             if (symbols.TraceClassDefinition) method.DecryptedClass = DefinesDecryptedClass(code, symbols, owner, joins);
             var entityLocals = symbols.TraceHitEntity ? new HashSet<int>() : null;
+            int knownReceiverCall = -1;
+            string knownReceiverTarget = null;
             for (int i = 0; i < code.Length;) {
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
+                if (op == 187) knownReceiverTarget = NewInterfaceReceiver(code, i, symbols, reader, ref joins, out knownReceiverCall);
                 if (op == 18 || op == 19) {
                     int index = op == 18 ? code[i + 1] : (code[i + 1] << 8) | code[i + 2];
                     if (symbols.Tag[index] == 8 && (method.ModuleLabels == null || method.ModuleLabels.Count < 12)) {
@@ -4520,9 +4778,13 @@ namespace RainCheck {
                         string field = targetOwner + "." + target;
                         if (method.QueueFields.Count < 8 && !method.QueueFields.Contains(field)) method.QueueFields.Add(field);
                     }
-                    if (op >= 182 && !targetOwner.StartsWith("java/", StringComparison.Ordinal) && !targetOwner.StartsWith("net/minecraft/", StringComparison.Ordinal)) {
+                    if (op >= 182 && (i == knownReceiverCall ||
+                        (!targetOwner.StartsWith("java/", StringComparison.Ordinal) && !targetOwner.StartsWith("net/minecraft/", StringComparison.Ordinal)))) {
                         if (method.Calls == null) method.Calls = new List<string>();
-                        if (method.Calls.Count < 48) method.Calls.Add(targetOwner + "." + target + type);
+                        if (method.Calls.Count < 48) {
+                            string key = i == knownReceiverCall ? knownReceiverTarget : targetOwner + "." + target + type;
+                            method.Calls.Add(key);
+                        }
                     }
                 } else if (op == 186) {
                     int index = (code[i + 1] << 8) | code[i + 2];
@@ -5740,7 +6002,7 @@ namespace RainCheck {
             if ($NativeStringsJson) { Get-ImportedNativeStrings $NativeStringsJson $native.Hash }
             if ($NativeFlossTool) { Invoke-NativeFloss $path $native.Hash }
             if ($native.Limited) { 'Native string inspection reached a format or result limit.' }
-            if ($native.Status -eq 'Inspected' -and -not $native.Hits.Count) { 'No matching string indicators in the inspected PE sections.' }
+            if ($native.Status -eq 'Inspected' -and -not ($native.Hits.Count -or $native.InputImports.Count)) { 'No matching indicators in the inspected PE sections.' }
             'Static file inspection. Minecraft execution and injection were not inspected.'
         )
         Save-ScanReport "$productName - Native file inspection" $report @("Native file $($native.Status)")
@@ -5842,6 +6104,7 @@ namespace RainCheck {
     if ($driveClientLimit) { $issues.Add('Known-client drive discovery reached the 4,096-file limit.') }
     $files = @{}
     $discoveredNativePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $discoveredExePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $found = [Collections.Generic.List[string]]::new()
     $identifiers = [Collections.Generic.List[string]]::new()
     $review = [Collections.Generic.List[string]]::new()
@@ -6577,12 +6840,22 @@ namespace RainCheck {
                         if ($child.Extension -ieq '.dll' -and ($ModRoot -or '.dll' -in $Extensions)) {
                             [void]$discoveredNativePaths.Add($child.FullName)
                         }
+                        if ($child.Extension -ieq '.exe' -and ($ModRoot -or '.exe' -in $Extensions)) {
+                            [void]$discoveredExePaths.Add($child.FullName)
+                        }
                         $disguised = $false
                         if ($child.Extension -notin $Extensions) {
                             if (-not $ModRoot -or $child.Length -lt 4) { continue }
                             try {
                                 $probe = [IO.File]::Open($child.FullName, 'Open', 'Read', 'ReadWrite, Delete')
-                                try { $disguised = $probe.ReadByte() -eq 80 -and $probe.ReadByte() -eq 75 -and $probe.ReadByte() -eq 3 -and $probe.ReadByte() -eq 4 }
+                                try {
+                                    $firstByte = $probe.ReadByte()
+                                    $secondByte = $probe.ReadByte()
+                                    $disguised = $firstByte -eq 80 -and $secondByte -eq 75 -and $probe.ReadByte() -eq 3 -and $probe.ReadByte() -eq 4
+                                    if ($firstByte -eq 77 -and $secondByte -eq 90 -and $child.Extension -notin '.exe','.dll') {
+                                        [void]$discoveredExePaths.Add($child.FullName)
+                                    }
+                                }
                                 finally { $probe.Dispose() }
                             } catch { $issues.Add("File header could not be read: $($child.FullName)") }
                             if (-not $disguised) { continue }
@@ -8336,6 +8609,7 @@ namespace RainCheck {
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
             '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
             '^Bytecode behavior: totem item check and explicit offhand swap' { 'A tick method checks the totem item and calls the inventory click API with the offhand swap button. The source slot and branch conditions still need review.'; break }
+            '^Bytecode behavior: totem checks connected to an explicit offhand swap across declared bundles' { 'A tick callback reaches an explicit offhand swap through a declared bundle. The route also checks the offhand and totem item, or the swap method itself checks the totem item.'; break }
             '^Bytecode behavior: totem checks in code connected' { 'A tick method calls the offhand swap button and reaches helper code that checks totems and the offhand. The source item still needs review.'; break }
             '^Bytecode behavior: mod entrypoint reaches decrypted class definition' { 'A recognized mod entrypoint reaches a method that feeds a decrypted byte array to Java class definition. The report shows a static loader capability for review.'; break }
             '^Bytecode behavior: mod entrypoint loads classes from an embedded resource' { 'A mod entrypoint reaches code that reads a resource and defines classes. The report lists verified behavior from recovered classes separately.'; break }
@@ -8697,6 +8971,7 @@ namespace RainCheck {
         }
         if ($macro) { $description }
     })
+    $nativeExecutableSources = @{}
     Start-ScanPhase 'Windows history and platform evidence'
     if ($windowsHost) { Show-ScanStatus 96 'Checking Windows history' -Stage }
     $history = [Collections.Generic.List[object]]::new()
@@ -9998,12 +10273,20 @@ try {
                 $sourceGuid = $fields['SourceProcessGuid']
                 $sourcePath = [string]$fields['SourceImage']
                 if (-not $targetGuid -or -not $gameGuids.Contains($targetGuid) -or $sourcePath -notmatch '^[A-Z]:\\[^|\r\n]+\.exe$') { continue }
-                if ($event.Id -eq 8) {
-                    $start = $gameStarts[$targetGuid]
-                    $exit = $recordedEnds[$targetGuid]
-                    if ($start.Time -and $event.TimeCreated -ge $start.Time -and $event.TimeCreated -le (Get-Date) -and
-                        (-not $exit.Time -or $event.TimeCreated -le $exit.Time) -and
-                        (-not $fields['TargetImage'] -or $fields['TargetImage'] -eq $start.Image)) {
+                $start = $gameStarts[$targetGuid]
+                $exit = $recordedEnds[$targetGuid]
+                if ($start.Time -and $event.TimeCreated -ge $start.Time -and $event.TimeCreated -le (Get-Date) -and
+                    (-not $exit.Time -or $event.TimeCreated -le $exit.Time) -and
+                    (-not $fields['TargetImage'] -or $fields['TargetImage'] -eq $start.Image)) {
+                    if ($sourceGuid -ne $targetGuid -and $sourcePath -ne $start.Image) {
+                        $previousSource = $nativeExecutableSources[$sourcePath]
+                        if (-not $previousSource -or $event.TimeCreated -gt $previousSource.At) {
+                            $nativeExecutableSources[$sourcePath] = [pscustomobject]@{
+                                Path=$sourcePath; At=$event.TimeCreated; Id=$event.Id; RecordId=$event.RecordId; Pid=$start.Pid
+                            }
+                        }
+                    }
+                    if ($event.Id -eq 8) {
                         $module = [string]$fields['StartModule']
                         $modulePath = if ($module -match '^[A-Z]:\\[^|\p{C}]+\.dll$') { $module }
                         $address = if ($fields['StartAddress'] -match '^(?:0x)?[0-9a-fA-F]{1,16}$') { $fields['StartAddress'] }
@@ -10244,9 +10527,10 @@ try {
         elseif ($moduleResults -match 'unavailable') { 'Some or all module reads unavailable' }
         else { 'Loaded DLLs checked' }
     $watchNativePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $watchExePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $liveWatch = if ($LiveWatchSeconds) {
         Start-ScanPhase 'Windows live watch'
-        Invoke-LiveWatch $liveInstances $LiveWatchSeconds $watchNativePaths
+        Invoke-LiveWatch $liveInstances $LiveWatchSeconds $watchNativePaths $watchExePaths
     }
     Start-ScanPhase 'Native file evidence'
     $nativeFindings = [ordered]@{}
@@ -10277,12 +10561,48 @@ try {
         if ($result.Status -eq 'Inspected') {
             $nativeCounts.Checked++
             if ($result.Limited) { $nativeCounts.Partial++ }
-            if ($result.Hits.Count) { $nativeFindings[$path] = $result }
+            if ($result.Hits.Count -or $result.InputImports.Count) { $nativeFindings[$path] = $result }
             if ($NativeFlossTool -and $result.Hash -and $nativeDeep.Count -lt 2 -and ($deepCandidate -or $result.Hits.Count)) {
                 $nativeDeep[$path] = @(Invoke-NativeFloss $path $result.Hash)
             }
         } elseif ($result.Status -like '*limit*' -or $result.Status -like 'Linked*') { $nativeCounts.Skipped++ }
         else { $nativeCounts.Failed++ }
+    }
+    $exeCounts = @{ Checked=0; Skipped=0; Limited=0; Failed=0; Partial=0; Sampled=0; Bytes=[long]0 }
+    $exePathLimit = 512
+    $exeImageLimit = 128
+    $exeByteLimit = 256MB
+    $exeCandidates = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $exeFindings = [ordered]@{}
+    $exeOrder = @(
+        $nativeExecutableSources.Values | Sort-Object At -Descending | ForEach-Object Path
+        $watchExePaths | Sort-Object
+        $liveToolIntervals | ForEach-Object Path
+        $discoveredExePaths | Sort-Object
+    )
+    $localNativeDrives = @($systemDrives | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' } | ForEach-Object Name)
+    foreach ($path in $exeOrder) {
+        if (-not $path -or $nativeCandidates.Contains($path) -or -not $exeCandidates.Add($path)) { continue }
+        if ($exeCandidates.Count -gt $exePathLimit -or $exeCounts.Checked -ge $exeImageLimit -or $exeByteLimit-$exeCounts.Bytes -lt 64KB) {
+            $exeCounts.Skipped++
+            $exeCounts.Limited++
+            continue
+        }
+        if ($windowsHost -and ($path -notmatch '^[A-Z]:\\[^|\p{C}]+$' -or [IO.Path]::GetPathRoot($path) -notin $localNativeDrives -or
+            [RainCheck.ArchiveIndicators]::LocalDirectoryTarget([IO.Path]::GetDirectoryName($path)) -ine [IO.Path]::GetDirectoryName($path))) {
+            $exeCounts.Skipped++
+            continue
+        }
+        $result = Get-NativeStringReview $path ([Math]::Min(16MB,$exeByteLimit-$exeCounts.Bytes-68)) -SampleSections
+        $exeCounts.Bytes += $result.Bytes
+        if ($result.Status -eq 'Inspected') {
+            $exeCounts.Checked++
+            if ($result.Limited) { $exeCounts.Partial++ }
+            if ($result.Sampled) { $exeCounts.Sampled++ }
+            if ($result.Hits.Count -or $result.InputImports.Count) { $exeFindings[$path] = $result }
+        } elseif ($result.Status -like '*limit*') { $exeCounts.Skipped++; $exeCounts.Limited++ }
+        elseif ($result.Status -like 'Linked*') { $exeCounts.Skipped++ }
+        else { $exeCounts.Failed++ }
     }
     $liveNativeRows = @(foreach ($path in $nativeFindings.Keys) {
         if (-not $liveModules.ContainsKey($path)) { continue }
@@ -10360,10 +10680,10 @@ try {
     }
     function Get-FindingHeadline([string[]]$Reasons, [string[]]$Evidence) {
         foreach ($pattern in '\(exact hash\)$','\((class fingerprint|selected class match|embedded class fingerprint)\)$','^Shield timing change$',
-            '^Bytecode behavior: totem item check and explicit offhand swap','^Bytecode behavior: totem checks in code connected','^Bytecode behavior: offhand and totem','^AutoTotem indicator$','^Bytecode behavior:','\(mod ID\)$') {
+            '^Bytecode behavior: totem item check and explicit offhand swap','^Bytecode behavior: totem checks (?:in code connected|connected to an explicit offhand swap)','^Bytecode behavior: offhand and totem','^AutoTotem indicator$','^Bytecode behavior:','\(mod ID\)$') {
             $match = $Reasons | Where-Object { $_ -match $pattern } | Select-Object -First 1
             if ($match) {
-                if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: (?:totem item check|totem checks in code connected|offhand and totem))') {
+                if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: (?:totem item check|totem checks (?:in code connected|connected to an explicit offhand swap)|offhand and totem))') {
                     $classification = Get-TotemFindingType $match $Evidence
                     return $classification[0]
                 }
@@ -10375,6 +10695,7 @@ try {
     function Get-TotemFindingType([string]$Reason, [string[]]$Evidence) {
         switch -Regex ($Reason) {
             '^Bytecode behavior: totem item check' { 'Auto Totem (offhand swap)', 'Tick code checks the totem item and calls an inventory swap with the offhand button. Static inspection leaves the source slot and activation conditions for review.'; break }
+            '^Bytecode behavior: totem checks connected to an explicit offhand swap' { 'Auto Totem (bundled offhand swap)', 'A tick callback reaches an offhand swap through a declared bundle. Review the displayed path and activation conditions.'; break }
             '^Bytecode behavior: totem checks in code connected' { 'Auto Totem (connected swap code)', 'Tick code calls an offhand swap and reaches helper code that checks totems and the offhand. The trace leaves the source item for review.'; break }
             '^Bytecode behavior: offhand and totem' { 'Auto Totem (code indicator)', 'A client tick reaches code that checks the offhand and the totem item before an inventory action.'; break }
             '^AutoTotem indicator$' {
@@ -10398,7 +10719,7 @@ try {
         }},@{Expression={$_}})
         foreach ($reason in $orderedReasons) {
             $result = switch -Regex ($reason -replace '^Bytecode behavior: ') {
-                '^(?:totem item check|totem checks in code connected|offhand and totem checks|AutoTotem indicator$)' {
+                '^(?:totem item check|totem checks (?:in code connected|connected to an explicit offhand swap)|offhand and totem checks|AutoTotem indicator$)' {
                     if (-not ($classified.Keys -like 'Auto Totem*')) { Get-TotemFindingType $reason $Evidence }
                     break
                 }
@@ -10875,7 +11196,20 @@ try {
         "PE files inspected: $($nativeCounts.Checked) | Skipped: $($nativeCounts.Skipped) | Unreadable or unsupported: $($nativeCounts.Failed) | Partial: $($nativeCounts.Partial)"
         "Native file bytes read: $($nativeCounts.Bytes)"
         foreach ($path in $nativeFindings.Keys) { Format-NativeStringReview $path $nativeFindings[$path] }
-        if (-not $nativeFindings.Count) { 'No matching string indicators in the inspected PE sections.' }
+        "External executable candidates | PE files inspected: $($exeCounts.Checked) | Skipped: $($exeCounts.Skipped) | Unreadable or unsupported: $($exeCounts.Failed) | Partial: $($exeCounts.Partial) | Section samples: $($exeCounts.Sampled) | Bytes read: $($exeCounts.Bytes)"
+        if ($exeCounts.Limited) { "Executable candidates skipped by limits: $($exeCounts.Limited) | Path cap $exePathLimit | PE cap $exeImageLimit | Byte cap $exeByteLimit" }
+        foreach ($path in $exeFindings.Keys) {
+            Format-NativeStringReview $path $exeFindings[$path]
+            $source = $nativeExecutableSources[$path]
+            if ($source) {
+                "  Runtime lead: Same path in Sysmon event $($source.Id) | Record $($source.RecordId) | Minecraft PID $($source.Pid) | $(Format-LocalTimestamp $source.At)"
+            }
+            if ($watchExePaths.Contains($path)) { '  Runtime lead: An application window for this path was observed during live watch.' }
+            if ($source -or $watchExePaths.Contains($path)) {
+                '  Runtime leads match the executable path. The file review describes the bytes read from disk.'
+            }
+        }
+        if (-not ($nativeFindings.Count -or $exeFindings.Count)) { 'No matching indicators in the inspected PE files.' }
         if ($NativeFlossTool) {
             "Deep string recovery: $($nativeDeep.Count) files (limit 2)"
             foreach ($path in $nativeDeep.Keys) {

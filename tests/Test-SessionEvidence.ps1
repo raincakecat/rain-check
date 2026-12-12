@@ -18,8 +18,8 @@ try {
     [IO.File]::WriteAllLines((Join-Path $macros 'timed-input.au3'),@('For $i = 1 To 4','  MouseClick("left")','  Sleep(25)','Next'))
     [IO.File]::WriteAllLines((Join-Path $macros 'comment-only.au3'),@('#cs','For $i = 1 To 4','MouseClick("left")','Sleep(25)','Next','#ce'))
     [IO.File]::WriteAllLines((Join-Path $game 'hs_err_pid101.log'),@('#','# A fatal error has been detected by the Java Runtime Environment:','# Problematic frame:','# C [fixture.dll+0x20]','Command Line: --accessToken crash-fixture-secret'))
-    function New-NativeFixture([string]$Name, [string]$Plain, [string]$Encoded, [switch]$Reference, [switch]$DecodedReference, [switch]$UnwindReference) {
-        $bytes = [byte[]]::new(1024)
+    function New-NativeFixture([string]$Name, [string]$Plain, [string]$Encoded, [switch]$Reference, [switch]$DecodedReference, [switch]$UnwindReference, [switch]$InputImports, [switch]$SkipInput) {
+        $bytes = [byte[]]::new(1280)
         function Write-NativeFixtureBytes([int]$Offset,[byte[]]$Data) { [Array]::Copy($Data,0,$bytes,$Offset,$Data.Length) }
         Write-NativeFixtureBytes 0 @([byte]0x4D,[byte]0x5A)
         Write-NativeFixtureBytes 60 ([BitConverter]::GetBytes([int]128))
@@ -39,6 +39,20 @@ try {
         Write-NativeFixtureBytes 448 ([BitConverter]::GetBytes([int]256))
         Write-NativeFixtureBytes 452 ([BitConverter]::GetBytes([int]768))
         Write-NativeFixtureBytes 468 ([BitConverter]::GetBytes([int]0x40000040))
+        if ($InputImports) {
+            Write-NativeFixtureBytes 150 ([BitConverter]::GetBytes([uint16]2))
+            Write-NativeFixtureBytes 448 ([BitConverter]::GetBytes([int]512))
+            Write-NativeFixtureBytes 260 ([BitConverter]::GetBytes([int]2))
+            Write-NativeFixtureBytes 272 ([BitConverter]::GetBytes([int]0x2080))
+            Write-NativeFixtureBytes 276 ([BitConverter]::GetBytes([int]40))
+            Write-NativeFixtureBytes 896 ([BitConverter]::GetBytes([int]0x20D0))
+            Write-NativeFixtureBytes 908 ([BitConverter]::GetBytes([int]0x20C0))
+            Write-NativeFixtureBytes 960 ([Text.Encoding]::ASCII.GetBytes('USER32.dll'))
+            Write-NativeFixtureBytes 976 ([BitConverter]::GetBytes([long]0x2100))
+            if (-not $SkipInput) { Write-NativeFixtureBytes 984 ([BitConverter]::GetBytes([long]0x2120)) }
+            Write-NativeFixtureBytes 1026 ([Text.Encoding]::ASCII.GetBytes('FindWindowW'))
+            Write-NativeFixtureBytes 1058 ([Text.Encoding]::ASCII.GetBytes('SendInput'))
+        }
         if ($DecodedReference) { Write-NativeFixtureBytes 168 ([BitConverter]::GetBytes([int]0x1000)) }
         if ($UnwindReference) {
             Write-NativeFixtureBytes 260 ([BitConverter]::GetBytes([int]4))
@@ -69,6 +83,31 @@ try {
     $nativeCopy = Join-Path $mods 'same-bytes-renamed.dll'
     [IO.File]::Copy($native,$nativeCopy)
     $cleanNative = New-NativeFixture 'ordinary-native.dll' 'injection diagnostic and AimAssistant' ''
+    $inputExe = New-NativeFixture 'unknown-utility.exe' 'Minecraft' '' -InputImports
+    $inputBlob = Join-Path $mods 'layout-data.cache'
+    [IO.File]::Copy($inputExe,$inputBlob)
+    $downloadExe = Join-Path $downloads 'portable-helper.exe'
+    [IO.File]::Copy($inputExe,$downloadExe)
+    $otherInput = New-NativeFixture 'ordinary-input.exe' 'Desktop Utility' '' -InputImports
+    $readOnlyInput = New-NativeFixture 'window-reader.exe' 'Minecraft' '' -InputImports -SkipInput
+    foreach ($index in 1..40) {
+        [IO.File]::Copy($otherInput,(Join-Path $downloads ('coverage-{0:D2}.exe' -f $index)))
+    }
+    $largeExe = Join-Path $downloads 'zz-large-portable.exe'
+    $original = [IO.File]::ReadAllBytes($inputExe)
+    [Array]::Copy([BitConverter]::GetBytes([int]20MB),0,$original,452,4)
+    [Array]::Copy([BitConverter]::GetBytes([int]0x1000),0,$original,168,4)
+    [Array]::Copy([byte[]](0x48,0x8D,0x05),0,$original,512,3)
+    [Array]::Copy([BitConverter]::GetBytes([int](0x2040-0x1007)),0,$original,515,4)
+    [Array]::Copy([Text.Encoding]::ASCII.GetBytes('AimAssist'),0,$original,832,9)
+    $largeStream = [IO.File]::Create($largeExe)
+    try {
+        $largeStream.Write($original,0,768)
+        $largeStream.Position = 20MB
+        $largeStream.Write($original,768,512)
+    } finally { $largeStream.Dispose() }
+    $eventExe = Join-Path $workspace 'event-source.exe'
+    [IO.File]::Copy($inputExe,$eventExe)
     $nativeHash = (Get-FileHash -LiteralPath $native).Hash
     $first = Join-Path $mods 'session-tool.exe'
     $copy = Join-Path $mods 'session-copy.exe'
@@ -210,6 +249,7 @@ try {
         @{Id=8; Offset=-5; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\exclusive-end-source.exe'; StartAddress='0x1234'; RecordId=8104},
         @{Id=7; Offset=-8; Image=$java; ImageLoaded=$nativeCopy; ProcessGuid=$gameTwoGuid; Hashes=('SHA256=' + ('A' * 64)); RecordId=7102},
         @{Id=10; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage='C:\Fixtures\ordinary-observer.exe'; RecordId=10101},
+        @{Id=10; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage=$eventExe; SourceProcessGuid='{fixture-input-source}'; RecordId=10102},
         @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
         @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
         @{Id=1; Offset=-7;  Image='C:\Fixtures\AutoClicker.exe'; ProcessGuid='{unbounded}'; ProcessId='181'},
@@ -386,6 +426,27 @@ try {
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Compare-LiveWatchSnapshot'
     },$true)
     . ([scriptblock]::Create($deltaDefinition.Extent.Text))
+    $exeWatchDefinition = $scannerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'Add-LiveWatchExecutables'
+    },$true)
+    & {
+        . ([scriptblock]::Create($exeWatchDefinition.Extent.Text))
+        function Get-Process {
+            param($ErrorAction)
+            [pscustomobject]@{Id=100; SessionId=7; MainWindowHandle=1; Path='C:\Fixture\javaw.exe'}
+            [pscustomobject]@{Id=101; SessionId=7; MainWindowHandle=1; Path=$eventExe}
+            [pscustomobject]@{Id=102; SessionId=8; MainWindowHandle=1; Path=$otherInput}
+            [pscustomobject]@{Id=103; SessionId=7; MainWindowHandle=0; Path=$readOnlyInput}
+        }
+        $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $seen = [Collections.Generic.HashSet[int]]::new()
+        Add-LiveWatchExecutables @{100=$true} 7 $seen $paths
+        Add-LiveWatchExecutables @{100=$true} 7 $seen $paths
+        if ($paths.Count -ne 1 -or -not $paths.Contains($eventExe) -or $seen.Count -ne 1) {
+            throw 'Live watch did not restrict executable selection to visible applications in its own session.'
+        }
+    }
     $watchDeltas = @(Compare-LiveWatchSnapshot @{ 'same.dll'=24; 'removed.dll'=32; 'moved.dll'=48 } @{ 'same.dll'=24; 'moved.dll'=64; 'added.dll'=80 } $true)
     if ($watchDeltas.Count -ne 3 -or $watchDeltas.Action -notcontains 'DLL mapping address changed' -or
         @($watchDeltas | Where-Object Native).Count -ne 2 -or $watchDeltas.Path -contains 'same.dll') {
@@ -424,13 +485,32 @@ try {
     foreach ($value in $native,$nativeCopy,'AimAssist | 0x300','AutoClicker | 0x336','UTF-16LE, constant XOR','Decoded x64 entry-block reference at file offset 0x200',$possibleNative,'Possible x64 code reference at file offset 0x200',$unwindNative,'SilentAim | 0x300 | .rdata | ASCII | Decoded x64 entry-block reference at file offset 0x200') {
         if (-not $nativeBlock.Contains($value)) { throw "Missing native review evidence $value. $nativeBlock" }
     }
+    if (-not $nativeBlock.Contains("$largeExe | Review: Aim assist, Possible Minecraft input automation") -or
+        $nativeBlock -notmatch 'AimAssist \| 0x1400040 .*x64 entry-block reference at file offset 0x200' -or
+        $nativeBlock -notmatch 'Partial PE section sample. Full-file SHA-256 and signature were skipped' -or
+        $nativeBlock -notmatch 'External executable candidates \| PE files inspected: [4-9][0-9] .*Section samples: [1-9]') {
+        throw "Large executable sampling or raised candidate coverage failed. $nativeBlock"
+    }
     foreach ($value in 'Image load recorded | Minecraft PID 171','Record 7101','Sysmon event 8 | Record 8101','Same module path independently listed by Sysmon event 7 | Record 7101',
         'Start module lacks a unique corroborating load record','Current file SHA-256 differs from the recorded load',
         "Address in supplied module interval: $native + 0x234 | CSV row 1",'Address matches several supplied module intervals','No supplied module interval covers this process and start address at the recorded time.') {
         if (-not $runtimeBlock.Contains($value)) { throw "Missing runtime evidence $value. $runtimeBlock" }
     }
+    foreach ($path in $inputExe,$inputBlob,$downloadExe,$eventExe) {
+        if (-not $nativeBlock.Contains("$path | Review: Possible Minecraft input automation")) {
+            throw "Automatic executable review missed $path. $nativeBlock"
+        }
+    }
+    if ($nativeBlock -notmatch 'USER32 imports SendInput, FindWindowW' -or $nativeBlock -notmatch 'Sysmon event 10 \| Record 10102' -or
+        $nativeBlock.Contains($otherInput) -or $nativeBlock.Contains($readOnlyInput) -or $runtimeBlock -match '10102') {
+        throw "Executable import evidence was missed or conflated with injection. $nativeBlock"
+    }
     if ($nativeBlock.Contains($cleanNative) -or $nativeBlock -match 'Remote thread|Image load' -or $runtimeBlock -match '8103|10101|AimAssist|AutoClicker') {
         throw 'Native strings, runtime evidence, or unrelated events were conflated.'
+    }
+    $htmlReport = Get-Content -Raw -LiteralPath (Join-Path $downloads 'Rain Check.html')
+    if ($htmlReport -notmatch 'Possible Minecraft input automation' -or $htmlReport -notmatch '10102') {
+        throw 'The HTML report omitted external executable review evidence.'
     }
     $manifest = Join-Path $downloads 'Rain Check.manifest.json'
     $verifiedReports = @(& $scanner -VerifyReportManifest $manifest)
@@ -621,7 +701,7 @@ java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
     if ($removableHistory.Count -ne 1 -or $removableHistory[0].Current -ne $first -or $removableHistory[0].Source -ne 'Windows Prefetch') {
         throw "Expected one validated removable Prefetch record, got $($removableHistory.Count)."
     }
-    'PASS: native strings, module intervals, helper verification, session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, bans, macros, and Prefetch references.'
+    'PASS: automatic executable review, native strings, module intervals, helper verification, session bounds, PCA tickets, inventory attribution, removable volume matches, UUID evidence, bans, macros, and Prefetch references.'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
