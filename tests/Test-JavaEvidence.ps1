@@ -470,7 +470,14 @@ try {
 
 function Get-CimInstance {
     [CmdletBinding()]param($ClassName,$Filter)
-    if (-not $disableFixtureProcess -and $Filter -like "*javaw.exe*") {
+    if ($banFixtureRoots -and $Filter -like "*javaw.exe*") {
+        for ($index = 0; $index -lt $banFixtureRoots.Count; $index++) {
+            [pscustomobject]@{
+                ProcessId=$fixturePid + 1 + $index; CreationDate=$fixtureStarted; ExecutablePath=$null
+                CommandLine=('"C:\Java\bin\javaw.exe" net.minecraft.client.main.Main --gameDir "{0}"' -f $banFixtureRoots[$index])
+            }
+        }
+    } elseif (-not $disableFixtureProcess -and $Filter -like "*javaw.exe*") {
         [pscustomobject]@{
             ProcessId=$fixturePid; CreationDate=$fixtureStarted; ExecutablePath=$null
             CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" -cp "{2}" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
@@ -773,7 +780,45 @@ if ($dispatchReport.Contains("Path: $(Join-Path $dispatchMods 'unresolved-receiv
     throw 'Regular scan attributed an action to an unresolved runtime receiver.'
 }
 
-'PASS: interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
+$primaryBanRoot = Join-Path $workspace 'Normal instance'
+$copyBanRoot = Join-Path $workspace '$Recycle.Bin/Copy'
+$otherBanRoot = Join-Path $workspace 'Other account instance'
+$copyPaths = @(foreach ($root in $primaryBanRoot,$copyBanRoot,$otherBanRoot) {
+    $fixtureLogs = [IO.Directory]::CreateDirectory((Join-Path $root 'logs')).FullName
+    $path = Join-Path $fixtureLogs '2026-07-21-1.log.gz'
+    $stream = [IO.File]::Create($path)
+    try {
+        $gzip = [IO.Compression.GZipStream]::new($stream,[IO.Compression.CompressionMode]::Compress,$true)
+        $writer = [IO.StreamWriter]::new($gzip)
+        try {
+            $account = if ($root -eq $otherBanRoot) { 'OtherAccount' } else { 'FixtureAccount' }
+            $writer.WriteLine("[00:43:55] [Render thread/INFO]: Setting user: $account")
+            $writer.WriteLine('[00:43:56] [Render thread/INFO]: Connecting to mc.example.org, 25565')
+            $writer.WriteLine('[00:43:57] [Render thread/WARN]: Disconnected from server: You are banned from this server.')
+            if ($root -eq $primaryBanRoot) {
+                $writer.WriteLine('[00:45:57] [Render thread/WARN]: Disconnected from server: You are banned from this server.')
+            }
+        } finally { $writer.Dispose() }
+    } finally { $stream.Dispose() }
+    $path
+})
+$banFixtureRoots = @($copyBanRoot,$otherBanRoot)
+$banOutput = Join-Path $workspace 'Copied ban report'
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $primaryBanRoot -DownloadsDirectory $banOutput | Out-Null
+$banLog = Get-Content -Raw -LiteralPath (Join-Path $banOutput 'Rain Check.log')
+$banHtml = Get-Content -Raw -LiteralPath (Join-Path $banOutput 'Rain Check.html')
+if ($banLog -notmatch '3 ban messages across 3 logs checked' -or
+    -not $banLog.Contains("Source: $($copyPaths[0]):3") -or -not $banLog.Contains("Copy: $($copyPaths[1]):3") -or
+    $banLog.Contains("Source: $($copyPaths[1]):3") -or
+    [regex]::Matches($banHtml,'<article class="ban-record"').Count -ne 3 -or
+    -not $banHtml.Contains('Message and sources (2)') -or
+    -not $banHtml.Contains("Copy | $($copyPaths[1]):3") -or
+    -not $banHtml.Contains('data-accounts="OtherAccount"')) {
+    throw "Ban copies were not merged correctly across roots, or separate account and retry records were lost. $banLog"
+}
+$banFixtureRoots = $null
+
+'PASS: copied ban logs, interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue
     $temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')

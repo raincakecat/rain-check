@@ -674,15 +674,36 @@ function Get-ServiceHistory([datetime]$Since, [datetime]$TestWindow) {
         }
     } catch { $currentAvailable = $false }
     if ($currentAvailable -and -not $services['bam']) {
+        $mode = $null
+        $state = $null
+        $driverName = $null
         try {
-            $bamDriver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='bam'" -OperationTimeoutSec 3 -ErrorAction Stop
-            if ($bamDriver) {
-                $services['bam'] = [pscustomobject]@{ StartType=$bamDriver.StartMode; Status=$bamDriver.State }
-                if ($bamDriver.DisplayName) { $displayNames[$bamDriver.DisplayName] = 'bam' }
-            }
-        } catch {
-            $services['bam'] = [pscustomobject]@{ StartType='Unavailable'; Status='Unavailable' }
+            $driver = Get-Service -Name bam -ErrorAction Stop
+            $state = [string]$driver.Status
+            $driverName = $driver.DisplayName
+            $mode = [string]$driver.StartType
+        } catch {}
+        if (-not $mode) {
+            try {
+                $value = Get-ItemPropertyValue -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\bam' -Name Start -ErrorAction Stop
+                $mode = @{ 0='Boot'; 1='System'; 2='Automatic'; 3='Manual'; 4='Disabled' }[[int]$value]
+            } catch {}
         }
+        if (-not $state) {
+            try {
+                $bamDriver = Get-CimInstance -ClassName Win32_SystemDriver -Filter "Name='bam'" -OperationTimeoutSec 3 -ErrorAction Stop
+                if ($bamDriver) {
+                    $state = $bamDriver.State
+                    $driverName = $bamDriver.DisplayName
+                    if (-not $mode) { $mode = $bamDriver.StartMode }
+                }
+            } catch {}
+        }
+        $services['bam'] = [pscustomobject]@{
+            StartType=if ($mode) { $mode } else { 'Unavailable' }
+            Status=if ($state) { $state } else { 'Unavailable' }
+        }
+        if ($driverName) { $displayNames[$driverName] = 'bam' }
     }
     'Windows service history'
     '-----------------------'
@@ -1163,6 +1184,25 @@ function Format-DownloadProvenance([string[]]$Lines) {
     $provider = @($hosts['HostUrl'],$hosts['ReferrerUrl'] | Where-Object { $_ } | Select-Object -Unique) -join ', '
     if (-not $provider) { $provider = 'unrecognized or absent' }
     "Download metadata | Zone $zone | Provider: $provider (recorded by Windows)"
+}
+
+function Merge-BanLogCopies($Records) {
+    $copies = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($ban in ($Records | Sort-Object @{Expression={ $_.Source -match '[\\/]\$Recycle\.Bin[\\/]' }},Debug,Source)) {
+        if (-not $ban.CopyKey -or $ban.AccountSources.Count -ne 1) {
+            $ban
+            continue
+        }
+        $account = @($ban.AccountSources.Keys)[0].ToLowerInvariant()
+        $key = "$account|$($ban.CopyKey)"
+        if ($copies.ContainsKey($key)) {
+            $primary = $copies[$key]
+            if ($ban.Source -ne $primary.Source) { [void]$primary.OtherSources.Add($ban.Source) }
+        } else {
+            $copies.Add($key,$ban)
+            $ban
+        }
+    }
 }
 
 function Format-BanAccount($Ban) {
@@ -2007,8 +2047,15 @@ button:hover { background: var(--hover); }
                 $accountSource = Format-BanAccount $ban
                 $shortBan = "$($ban.Server) | $accountLabel | $($ban.Time)`n$($ban.Reason)`n$kind | $(& $fileReference $ban.Source)"
                 $fullBan = "$($ban.Server) | $($ban.Time)`n$accountSource`n$($ban.Reason)`n$kind | $($ban.Source)"
-                '<details><summary>Message and source</summary><pre>{0}</pre><p class="note">{1}</p></details>' -f
-                    (& $encode $ban.Message),(& $encode "$kind | $($ban.Source) | $accountSource")
+                $otherSources = @($ban.OtherSources | Sort-Object)
+                $sourceLabel = if ($otherSources.Count) { "Message and sources ($($otherSources.Count + 1))" } else { 'Message and source' }
+                '<details><summary>{0}</summary><pre>{1}</pre><p class="note">{2}</p>' -f
+                    $sourceLabel,(& $encode $ban.Message),(& $encode "$kind | $($ban.Source) | $accountSource")
+                foreach ($source in $otherSources) {
+                    '<p class="note">Copy | {0}</p>' -f (& $encode $source)
+                    $fullBan += [Environment]::NewLine + "Copy | $source"
+                }
+                '</details>'
                 '<pre data-short-copy hidden>{0}</pre><pre data-full-copy hidden>{1}</pre>' -f (& $encode $shortBan),(& $encode $fullBan)
                 $copyControls -f 'ban'
                 '</article>'
@@ -7790,12 +7837,18 @@ namespace RainCheck {
                             if ([timespan]::TryParseExact($entry.Time,'hh\:mm\:ss',$dateCulture,[ref]$banClock)) { $at = $day.Add($banClock) }
                             else { $at = [datetime]::MinValue }
                         }
+                        $sourceReference = "$($log.FullName):$($entry.Line)"
+                        # Cross-instance matches require a dated source, known server, and matching archive position.
+                        $copyKey = if ($entry.Host -and $at -ne [datetime]::MinValue -and $dateSource -ne 'estimated from file date') {
+                            "$($entry.Host.ToLowerInvariant())|$($at.Ticks)|$($log.Name.ToLowerInvariant())|$($entry.Line)|$($entry.ChatNotice)|$($entry.Text)"
+                        }
                         $key = "$root|$($entry.Host)|$($at.Ticks)|$($entry.Text)"
                         if ($banRecords.ContainsKey($key)) {
                             $matchingBan = $banRecords[$key]
                             if ($matchingBan.Debug -and $log.Name -ne 'debug.log') {
                                 $matchingBan.Debug = $false
-                                $matchingBan.Source = "$($log.FullName):$($entry.Line)"
+                                $matchingBan.Source = $sourceReference
+                                $matchingBan.CopyKey = $copyKey
                                 $matchingBan.Message = $entry.Message
                                 $matchingBan.ChatNotice = $entry.ChatNotice
                             }
@@ -7808,7 +7861,9 @@ namespace RainCheck {
                                 Message = $entry.Message
                                 Time = $stamp
                                 At = $at
-                                Source = "$($log.FullName):$($entry.Line)"
+                                Source = $sourceReference
+                                CopyKey = $copyKey
+                                OtherSources = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                                 ChatNotice = $entry.ChatNotice
                                 Debug = $log.Name -eq 'debug.log'
                                 AccountSources = @{}
@@ -7826,28 +7881,29 @@ namespace RainCheck {
             }
         }
     }
-    $htmlBanRows = @($banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source)
+    $htmlBanRows = @(Merge-BanLogCopies $banRecords.Values | Sort-Object @{Expression='At';Descending=$true},Source)
     $banRows = @($htmlBanRows | Select-Object -First 20)
-    $banCoverage = if ($banRecords.Count) { "$($banRecords.Count) ban messages across $banFiles logs checked." }
+    $banCoverage = if ($htmlBanRows.Count) { "$($htmlBanRows.Count) ban messages across $banFiles logs checked." }
         else { "No ban messages found in the $banFiles logs checked." }
     if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) {
         $banCoverage += " Incomplete coverage ($banLimitedFiles logs limited, $banSkippedFiles skipped, $banUnreadable read failures)."
         if ($banRecordLimit) { $banCoverage += ' Finding limit reached.' }
     }
-    $htmlBanCoverage = "$($banRecords.Count) retained ban messages. Logs: $banFullFiles fully read | $banLimitedFiles partially read | $banSkippedFiles skipped | $banUnreadable read failures."
+    $htmlBanCoverage = "$($htmlBanRows.Count) retained ban messages. Logs: $banFullFiles fully read | $banLimitedFiles partially read | $banSkippedFiles skipped | $banUnreadable read failures."
     if ($banLimitedFiles -or $banSkippedFiles -or $banUnreadable -or $banRecordLimit) { $htmlBanCoverage += ' Incomplete coverage.' }
     if ($banRecordLimit) { $htmlBanCoverage += ' Ban record limit reached.' }
     if (-not ($banFullFiles -or $banLimitedFiles)) { $htmlBanCoverage = "No ban log was readable within scan limits. $htmlBanCoverage" }
     $banReport = @(
         'Bans'
         '----'
-        if ($banRecords.Count -gt $banRows.Count) { "$banCoverage Showing the latest $($banRows.Count)." } else { $banCoverage }
+        if ($htmlBanRows.Count -gt $banRows.Count) { "$banCoverage Showing the latest $($banRows.Count)." } else { $banCoverage }
         foreach ($ban in $banRows) {
             "$($ban.Server) | $($ban.Time)"
             "  $(Format-BanAccount $ban)"
             "  Reason: $($ban.Reason)"
             $kind = if ($ban.ChatNotice) { 'System chat notice' } else { 'Disconnect record' }
             "  Source: $($ban.Source) | $kind"
+            foreach ($source in ($ban.OtherSources | Sort-Object)) { "  Copy: $source" }
         }
         if ($banRows.Count) { 'Messages describe past log records. Current ban status is unknown.' }
         ''
