@@ -1,6 +1,6 @@
 # Rain Check
 
-Rain Check scans your PC for Minecraft Java accounts, suspicious mods, cheat clients, and injectors.
+Rain Check scans your PC for Minecraft Java accounts, suspicious mods, cheat clients, and injections.
 
 ## How to run it
 
@@ -38,7 +38,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 
 | Option | What it does |
 | --- | --- |
-| `-Offline` | Skip internet lookups and downloaded analyzers. |
+| `-Offline` | Skip internet lookups and downloaded analyzers. | (This lowers the detection ability greatly)
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
