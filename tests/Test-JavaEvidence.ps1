@@ -1,6 +1,7 @@
 # Windows PowerShell or PowerShell 7, plus a JDK with javac.
 $ErrorActionPreference = 'Stop'
 $scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'RainCheck.ps1'
+. (Join-Path $PSScriptRoot 'ReportFixture.ps1')
 $javac = (Get-Command javac.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 $workspace = Join-Path ([IO.Path]::GetTempPath()) ('Rain Check Java Evidence ' + [guid]::NewGuid().ToString('N'))
 $game = Join-Path $workspace 'Moved Instance'
@@ -491,7 +492,7 @@ function Get-Process {
 }
 
 & $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 | Out-Null
-$reportPath = Join-Path $downloads "Rain Check.log"
+$reportPath = Get-FixtureReportLog $downloads
 $report = Get-Content -LiteralPath $reportPath -Raw
 if (-not $report.Contains("Path: $dependencyPath") -or
     -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or
@@ -583,7 +584,7 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
 & $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
-$expandedPath = Join-Path $expandedDownloads "Rain Check.log"
+$expandedPath = Get-FixtureReportLog $expandedDownloads
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
 if (-not $expanded.Contains("Instance: $game | 1 match | 1 differ") -or
     -not $expanded.Contains("SHA-512 differs from reference | $($sameSizeOrdinary.FullName)")) {
@@ -696,7 +697,7 @@ $unexpected = Compare-Object ($launcherLogs | Sort-Object) ($discovered | Sort-O
 if ($unexpected) { throw "Unexpected launcher log discovery: $($unexpected.InputObject -join ', ')" }
 $diagnostic = Join-Path $workspace 'JAR Diagnostic'
 & $scanner -Combined -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
-$drilldown = Get-Content -LiteralPath (Join-Path $diagnostic "Rain Check - JAR inspection.log") -Raw
+$drilldown = Get-Content -LiteralPath (Get-FixtureReportLog $diagnostic 'Rain Check - JAR inspection') -Raw
 if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
     $drilldown -notmatch 'mod entrypoint reaches decrypted class definition' -or
     $drilldown -match 'duplicate-id\.jar|Minecraft accounts') { throw 'Single-file inspection did not stay scoped to the selected JAR.' }
@@ -705,8 +706,9 @@ $recheckSource = Join-Path $workspace 'prior-jar.log'
 $loaderHash = (Get-FileHash -LiteralPath $loader).Hash
 [IO.File]::WriteAllLines($recheckSource,@('Rain Check','Findings that need review (1)','--------------------',
     'F001 | Fixture archive',"  Path: $loader","  Scan SHA-256: $loaderHash"))
-& $scanner -RecheckReport $recheckSource -FindingId F001 -DownloadsDirectory $diagnostic -Offline | Out-Null
-$checkedJar = Get-Content -LiteralPath (Join-Path $diagnostic 'Rain Check - JAR inspection (2).log') -Raw
+$jarRecheckOutput = Join-Path $workspace 'JAR Recheck'
+& $scanner -RecheckReport $recheckSource -FindingId F001 -DownloadsDirectory $jarRecheckOutput -Offline | Out-Null
+$checkedJar = Get-Content -LiteralPath (Get-FixtureReportLog $jarRecheckOutput 'Rain Check - JAR inspection') -Raw
 if ($checkedJar -notmatch 'Identical bytes at the earlier path' -or $checkedJar -notmatch 'mod entrypoint reaches decrypted class definition') {
     throw 'JAR recheck failed to compare the file and inspect its bytecode.'
 }
@@ -714,7 +716,7 @@ if ($checkedJar -notmatch 'Identical bytes at the earlier path' -or $checkedJar 
 $itemFixture = New-FixtureArchive 'item-behavior.jar' 'ItemBehaviorFixture' 'fixture-items'
 $itemReport = Join-Path $workspace 'Item Diagnostic'
 & $scanner -Combined -Offline -InspectJar $itemFixture -DownloadsDirectory $itemReport | Out-Null
-$itemEvidence = Get-Content -LiteralPath (Join-Path $itemReport "Rain Check - JAR inspection.log") -Raw
+$itemEvidence = Get-Content -LiteralPath (Get-FixtureReportLog $itemReport 'Rain Check - JAR inspection') -Raw
 foreach ($pattern in 'end crystal item check.*ItemBehaviorFixture\.place',
     'end crystal entity check.*ItemBehaviorFixture\.breakCrystal',
     'elytra and chest-slot checks.*ItemBehaviorFixture\.armor',
@@ -763,7 +765,7 @@ $dispatchFixtures = @(foreach ($check in $behaviorChecks) {
     $jar = New-BehaviorFixture $check.Name $check.Outer $check.Bundle
     $out = Join-Path $workspace ($check.Name + '-review')
     & $scanner -Combined -Offline -InspectJar $jar -DownloadsDirectory $out | Out-Null
-    $inspection = Get-Content -LiteralPath (Join-Path $out 'Rain Check - JAR inspection.log') -Raw
+    $inspection = Get-Content -LiteralPath (Get-FixtureReportLog $out 'Rain Check - JAR inspection') -Raw
     if ($check.Expected -and $inspection -notmatch $check.Expected) {
         throw "Missing expected evidence for $($check.Name). Report: $inspection"
     }
@@ -779,7 +781,7 @@ foreach ($jar in $dispatchFixtures) { [IO.File]::Copy($jar,(Join-Path $dispatchM
 $dispatchReports = Join-Path $workspace 'Dispatch scan'
 $disableFixtureProcess = $true
 & $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $dispatchGame -DownloadsDirectory $dispatchReports | Out-Null
-$dispatchReport = Get-Content -Raw -LiteralPath (Join-Path $dispatchReports 'Rain Check.log')
+$dispatchReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $dispatchReports)
 foreach ($check in $behaviorChecks | Where-Object Expected) {
     $name = $check.Name
     if (-not $dispatchReport.Contains("Path: $(Join-Path $dispatchMods $name)")) {
@@ -815,8 +817,9 @@ $copyPaths = @(foreach ($root in $primaryBanRoot,$copyBanRoot,$otherBanRoot) {
 $banFixtureRoots = @($copyBanRoot,$otherBanRoot)
 $banOutput = Join-Path $workspace 'Copied ban report'
 & $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $primaryBanRoot -DownloadsDirectory $banOutput | Out-Null
-$banLog = Get-Content -Raw -LiteralPath (Join-Path $banOutput 'Rain Check.log')
-$banHtml = Get-Content -Raw -LiteralPath (Join-Path $banOutput 'Rain Check.html')
+$banReportPath = Get-FixtureReportLog $banOutput
+$banLog = Get-Content -Raw -LiteralPath $banReportPath
+$banHtml = Get-Content -Raw -LiteralPath ([IO.Path]::ChangeExtension($banReportPath, '.html'))
 if ($banLog -notmatch '3 ban messages across 3 logs checked' -or
     -not $banLog.Contains("Source: $($copyPaths[0]):3") -or -not $banLog.Contains("Copy: $($copyPaths[1]):3") -or
     $banLog.Contains("Source: $($copyPaths[1]):3") -or
