@@ -2342,10 +2342,19 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     $encoding = [Text.UTF8Encoding]::new($false)
     $newline = [Environment]::NewLine
     $body = $encoding.GetBytes(($Report -join $newline) + $newline)
+    $hashForName = [Security.Cryptography.SHA256]::Create()
+    try {
+        $contentHash = [BitConverter]::ToString($hashForName.ComputeHash($body)).Replace('-', '')
+        $footerForName = $encoding.GetBytes("SHA-256 (report content): $contentHash$newline")
+        $allReportBytes = [byte[]]::new($body.Length + $footerForName.Length)
+        [Array]::Copy($body, 0, $allReportBytes, 0, $body.Length)
+        [Array]::Copy($footerForName, 0, $allReportBytes, $body.Length, $footerForName.Length)
+        $suffix = ([BitConverter]::ToString($hashForName.ComputeHash($allReportBytes)).Replace('-', '')).Substring(59, 5)
+    } finally { $hashForName.Dispose() }
     [IO.Directory]::CreateDirectory($DownloadsDirectory) | Out-Null
     $index = 1
     while ($true) {
-        $name = if ($index -eq 1) { "${ReportName}.log" } else { "$ReportName ($index).log" }
+        $name = if ($index -eq 1) { "$ReportName - $suffix.log" } else { "$ReportName - $suffix ($index).log" }
         $path = Join-Path $DownloadsDirectory $name
         $htmlPath = [IO.Path]::ChangeExtension($path, '.html')
         $csvPath = [IO.Path]::ChangeExtension($path,'.timeline.csv')
