@@ -408,8 +408,13 @@ try {
     foreach ($value in "CurrentIgn | UUID: $currentUuid",'Former IGN: FormerIgn (UUID match)',"SharedIgn | UUID: $currentUuid","SharedIgn | UUID: $secondUuid",'UUID-backed launch','OfflineIgn | Offline launch','NameOnlyIgn | Last launch seen') {
     if (-not $report.Contains($value)) { throw "Missing account evidence $value. Fixture: $workspace" }
         }
-    if ($report -notmatch '(?ms)^Windows live watch\r?\n[-]+\r?\nNo running Minecraft Java process with a verified start time') {
-        throw 'Live watch must report when its verified Minecraft process is unavailable.'
+    if ($report -notmatch '(?m)^Windows live watch\r?\n[-]+\r?\n' -or
+        $report -notmatch '(?m)^Started: .+\r?\nEnded:   .+$' -or $report -match '(?m)^Watch unavailable:') {
+        throw 'Live watch must report its observation window even when no verified game is seen.'
+    }
+    $matchHtml = [IO.File]::ReadAllText((Join-Path $downloads 'Rain Check.html'))
+    if ($matchHtml -notmatch 'id="match"' -or $matchHtml -notmatch 'data-match-start' -or $matchHtml -notmatch '<li data-match-time="\d+"') {
+        throw 'The report must offer match-window controls and timestamped events.'
     }
     $ownProcess = Get-Process -Id $PID
     try {
@@ -455,6 +460,42 @@ try {
     $modDeltas = @(Compare-LiveWatchSnapshot @{ 'old.jar'='7:1'; 'edit.jar'='8:1' } @{ 'old.jar.disabled'='7:2'; 'edit.jar'='9:1' } $false)
     if ($modDeltas.Count -ne 3 -or $modDeltas.Action -notcontains 'Archive metadata changed') {
         throw 'Live watch missed archive changes.'
+    }
+    & {
+        foreach ($name in 'Invoke-LiveWatch','Add-LiveWatchObservation') {
+            $definition = $scannerAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
+            },$true)
+            . ([scriptblock]::Create($definition.Extent.Text))
+        }
+        $fixtureWatch = @{ Poll=0; Time=Get-Date }
+        function Get-LiveWatchInstances {
+            $fixtureWatch.Poll++
+            if ($fixtureWatch.Poll -eq 2) { [pscustomobject]@{ Pid=500; Start=$fixtureWatch.Time } }
+            if ($fixtureWatch.Poll -ge 3) { [pscustomobject]@{ Pid=501; Start=$fixtureWatch.Time.AddSeconds(1) } }
+        }
+        function Get-LiveWatchSample($GamePid,$Instance) {
+            if ($GamePid -eq 500 -and $fixtureWatch.Poll -ge 3) { return @{ Stopped='Minecraft exited' } }
+            $modules = @{}
+            if ($fixtureWatch.Poll -ge 4) { $modules['C:\Fixture\later.dll'] = 1 }
+            @{ 'Loaded DLL list'=$modules; 'Mods folder'=@{}; Memory=0 }
+        }
+        function Add-LiveWatchExecutables {}
+        function Start-Sleep {}
+        $finish = [Threading.ManualResetEventSlim]::new($false)
+        $native = [Collections.Generic.HashSet[string]]::new()
+        $executables = [Collections.Generic.HashSet[string]]::new()
+        function Get-Date {
+            if ($fixtureWatch.Poll -ge 4) { $finish.Set() }
+            Microsoft.PowerShell.Utility\Get-Date
+        }
+        try { $watch = Invoke-LiveWatch 0 $finish $native $executables }
+        finally { $finish.Dispose() }
+        if ($watch.Processes.Count -ne 2 -or $watch.Processes[0].EndReason -ne 'Minecraft exited' -or
+            $watch.Processes[1].Samples -ne 2 -or $watch.Changes -ne 1 -or -not $native.Contains('C:\Fixture\later.dll')) {
+            throw 'Live watch did not discover a late-starting Minecraft JVM and keep watching after relaunch.'
+        }
     }
     $journalSource = $scannerAst.Find({
         param($node)
@@ -534,6 +575,29 @@ try {
     }
     $renamedBlob = Join-Path $mods 'extension-changed.dat'
     [IO.File]::Copy($native,$renamedBlob)
+    $priorLog = Join-Path $workspace 'previous-findings.log'
+    [IO.File]::WriteAllLines($priorLog,@('Rain Check','Findings that need review (1)','--------------------',
+        'F001 | Review file',"  Path: $native","  Scan SHA-256: $nativeHash"))
+    $priorDigest = (Get-FileHash -LiteralPath $priorLog).Hash
+    $recheckOutput = Join-Path $downloads 'recheck'
+    [void][IO.Directory]::CreateDirectory($recheckOutput)
+    & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath $renamedBlob -Offline -DownloadsDirectory $recheckOutput
+    $recheckResult = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $recheckOutput -Filter '*.log').FullName -Raw
+    if ($recheckResult -notmatch 'Identical bytes at the selected alternate path' -or $recheckResult -notmatch 'AimAssist') {
+        throw 'Finding recheck lost the SHA-256 comparison or skipped static inspection.'
+    }
+    $replacement = Join-Path $workspace 'replacement.dat'
+    [IO.File]::WriteAllText($replacement,'harmless replacement bytes')
+    & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath $replacement -Offline -DownloadsDirectory $recheckOutput
+    $changedReport = Get-ChildItem -LiteralPath $recheckOutput -Filter '*.log' | Where-Object BaseName -Like '*(2)'
+    $changedResult = Get-Content -LiteralPath $changedReport.FullName -Raw
+    if ($changedResult -notmatch 'File contents differ from the earlier report' -or $changedResult -notmatch 'Not a supported PE image') {
+        throw 'Finding recheck failed to hash a replaced native file.'
+    }
+    $missing = & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath (Join-Path $workspace 'missing.dll')
+    if (-not ($missing -match 'missing or inaccessible') -or (Get-FileHash -LiteralPath $priorLog).Hash -ne $priorDigest) {
+        throw 'Missing-path recheck failed or the earlier report changed.'
+    }
     $nativeOutput = Join-Path $downloads 'native-file'
     $stringsPath = Join-Path $workspace 'floss-review.json'
     $stringsReport = @{

@@ -17,11 +17,13 @@ curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakeca
 
 ### Windows live watch
 
-Keep Minecraft open and paste this into Command Prompt for a 30-second watch and a timeline CSV alongside the log and HTML.
+Keep Minecraft open and paste this into Command Prompt to watch for at least 30 seconds and save a timeline CSV alongside the log and HTML.
 
 ```cmd
 curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd" live
 ```
+
+The watch starts alongside the scan and picks up Minecraft Java processes that start or restart before native file review. The report shows the sampled window and any coverage gaps for each observed JVM.
 
 ### Linux or macOS
 
@@ -48,9 +50,19 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-WriteReportManifest` | Save a separate file with both report hashes. Verify it later with `-VerifyReportManifest <path>`. |
 | `-FullScan` | Search local drives on Windows. The Windows CMD launcher already uses this option. |
 
+### Recheck one finding
+
+From a local checkout, run this in PowerShell with the original log and finding ID.
+
+```powershell
+.\RainCheck.ps1 -RecheckReport "$HOME\Downloads\Rain Check.log" -FindingId F001
+```
+
+Add `-RecheckPath "D:\Review\suspect.jar"` to check a file at a different path. Rain Check compares its SHA-256 with the earlier finding when both hashes are available and saves a separate inspection report.
+
 ## What it does
 
-The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML to filter findings and ban messages, see the evidence behind each result, or copy a ticket excerpt with shortened paths. It works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
+The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML to filter findings and ban messages, see the evidence behind each result, or copy a ticket excerpt with shortened paths. The **Match window** tab marks timeline records between the UTC start and end you enter. The report works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
 
 ## How it works
 

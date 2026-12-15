@@ -701,6 +701,16 @@ if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
     $drilldown -notmatch 'mod entrypoint reaches decrypted class definition' -or
     $drilldown -match 'duplicate-id\.jar|Minecraft accounts') { throw 'Single-file inspection did not stay scoped to the selected JAR.' }
 
+$recheckSource = Join-Path $workspace 'prior-jar.log'
+$loaderHash = (Get-FileHash -LiteralPath $loader).Hash
+[IO.File]::WriteAllLines($recheckSource,@('Rain Check','Findings that need review (1)','--------------------',
+    'F001 | Fixture archive',"  Path: $loader","  Scan SHA-256: $loaderHash"))
+& $scanner -RecheckReport $recheckSource -FindingId F001 -DownloadsDirectory $diagnostic -Offline | Out-Null
+$checkedJar = Get-Content -LiteralPath (Join-Path $diagnostic 'Rain Check - JAR inspection (2).log') -Raw
+if ($checkedJar -notmatch 'Identical bytes at the earlier path' -or $checkedJar -notmatch 'mod entrypoint reaches decrypted class definition') {
+    throw 'JAR recheck failed to compare the file and inspect its bytecode.'
+}
+
 $itemFixture = New-FixtureArchive 'item-behavior.jar' 'ItemBehaviorFixture' 'fixture-items'
 $itemReport = Join-Path $workspace 'Item Diagnostic'
 & $scanner -Combined -Offline -InspectJar $itemFixture -DownloadsDirectory $itemReport | Out-Null
