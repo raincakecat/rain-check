@@ -1,6 +1,6 @@
 # Rain Check
 
-Rain Check scans your PC for Minecraft Java accounts, suspicious mods, cheat clients, and injections.
+Rain Check looks for Minecraft Java accounts, suspicious mods, and known cheat clients on your PC. On Windows, it also looks for signs of injection into the running game.
 
 ## How to run it
 
@@ -13,7 +13,7 @@ Rain Check scans your PC for Minecraft Java accounts, suspicious mods, cheat cli
 curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd"
 ```
 
-3. Explorer selects the report in Downloads when the scan finishes. Windows may ask for permission to read BAM or Prefetch. If you decline, check the report to see which sources it couldn't read.
+3. When the scan finishes, Explorer selects the report in Downloads. Windows may ask for permission to read BAM or Prefetch. If you decline, the report lists the sources the scan skipped.
 
 ### Windows live watch
 
@@ -23,7 +23,7 @@ Keep Minecraft open and paste this into Command Prompt to watch for at least 30 
 curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd" live
 ```
 
-The watch starts alongside the scan and picks up Minecraft Java processes that start or restart before native file review. The report shows the sampled window and any coverage gaps for each observed JVM.
+The watch starts with the scan. It picks up Minecraft Java processes that start or restart before native file review. The report lists the time covered and any gaps for each process it found.
 
 ### Linux or macOS
 
@@ -40,7 +40,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 
 | Option | What it does |
 | --- | --- |
-| `-Offline` | Skip internet lookups and downloaded analyzers. | (This lowers the detection ability greatly)
+| `-Offline` | Skip internet lookups and downloaded analyzers. Findings that rely on those checks may be missing. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
@@ -62,11 +62,11 @@ Add `-RecheckPath "D:\Review\suspect.jar"` to check a file at a different path. 
 
 ## What it does
 
-The checker saves a read-only `Rain Check.log` and `Rain Check.html` and prints the SHA-256 of both files. Open the HTML to filter findings and ban messages, see the evidence behind each result, or copy a ticket excerpt with shortened paths. The **Match window** tab marks timeline records between the UTC start and end you enter. The report works offline. In the log, **Ticket excerpt** gives a short list you can paste into a ticket. **Coverage** shows which sources the scanner could read.
+The scan saves read-only log and HTML reports and prints the SHA-256 of each. Both filenames end in the last five characters of the log's hash. Open the HTML offline to filter findings and ban messages, inspect the evidence, or copy a ticket excerpt with shortened paths. Enter UTC start and end times in **Match window** to mark the relevant timeline records. The text log also has a **Ticket excerpt** for sharing and a **Coverage** section that lists which sources the scan could read.
 
 ## How it works
 
-The launcher downloads the scanner from a specific commit and checks its SHA-256. The scanner reads Minecraft files and saved records. It opens mod archives to inspect the Java code without running it. On Windows it can also inspect the running game process and read available execution history.
+The launcher downloads the scanner from a specific commit and verifies its SHA-256. Rain Check reads Minecraft files and saved records, including the Java code inside mod archives, without running the mods. On Windows it can also inspect the running game and read available execution history.
 
 During an online scan, the checker can look up Minecraft names and UUIDs or download reference files and analysis tools. Your files and reports stay on your PC unless you share them.
 
