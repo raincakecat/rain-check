@@ -2067,14 +2067,38 @@ button:hover { background: var(--hover); }
             '<section id="mods" tabindex="-1"><h2>Mods</h2>'
             '<p class="note">{0} mod files found in scanned instances. The list shows files on disk.</p>' -f $Evidence.Mods.Count
             if ($Evidence.Mods.Count) {
-                '<div class="filter-bar" data-enhanced hidden><label class="search">Search mods<input type="search" placeholder="Name, mod ID, or path"></label><span class="result-count" role="status"></span></div>'
+                $findingsByPath = [Collections.Generic.Dictionary[string,object]]::new($(if ($windowsHost) {
+                    [StringComparer]::OrdinalIgnoreCase
+                } else { [StringComparer]::Ordinal }))
+                foreach ($finding in $findings) {
+                    foreach ($path in $finding.Paths) { $findingsByPath[$path] = $finding }
+                }
+                '<div class="filter-bar" role="group" aria-label="Filter mods" data-enhanced hidden>'
+                '<label class="search">Search mods<input type="search" placeholder="Name, mod ID, or path"></label>'
+                '<label>Status<select name="category"><option value="">All mods</option><option value="flagged">Flagged</option><option value="unflagged">Unflagged</option><option value="disabled">Disabled</option></select></label>'
+                '<span class="result-count" role="status"></span></div>'
                 '<p class="no-filter-results" hidden>No mods match your search.</p>'
-                foreach ($mod in $Evidence.Mods | Sort-Object @{Expression={ [IO.Path]::GetFileName($_.File) }}, File) {
+                $modOrder = @(
+                    @{ Expression = { $findingsByPath.ContainsKey($_.File) }; Descending = $true }
+                    @{ Expression = { [IO.Path]::GetFileName($_.File) } }
+                    'File'
+                )
+                foreach ($mod in $Evidence.Mods | Sort-Object -Property $modOrder) {
                     $name = [IO.Path]::GetFileName($mod.File)
-                    $state = if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) { 'Disabled on disk' } else { 'Present on disk' }
+                    $finding = $null
+                    $flagged = $findingsByPath.TryGetValue($mod.File, [ref]$finding)
+                    $category = if ($flagged) { 'flagged' } else { 'unflagged' }
+                    $summary = if ($flagged -and $finding.Headline) { "$name · $($finding.Headline)" }
+                        elseif ($flagged) { "$name · Needs review" } else { $name }
+                    if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) {
+                        $category += ' disabled'
+                        $summary += ' · Disabled on disk'
+                    }
                     $ids = if ($mod.Ids.Count) { "Mod IDs: $($mod.Ids -join ', ')`n" } else { '' }
-                    '<details data-filter-row><summary>{0} · {1}</summary><pre>{2}</pre></details>' -f
-                        (& $encode $name), $state, (& $encode "${ids}Instance: $($mod.Root)`nPath: $($mod.File)")
+                    '<details data-filter-row data-category="{0}"><summary>{1}</summary><pre>{2}</pre>' -f
+                        $category, (& $encode $summary), (& $encode "${ids}Instance: $($mod.Root)`nPath: $($mod.File)")
+                    if ($flagged) { '<p><a href="#{0}">View finding {0}</a></p>' -f (& $encode $finding.Id) }
+                    '</details>'
                 }
             }
             '</section>'
@@ -11332,6 +11356,7 @@ try {
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
             $htmlFinding = [pscustomobject]@{
                 Id = $block.Id
+                Paths = $block.Paths
                 Name = $name
                 Headline = $headline
                 ExactMatch = [bool]@($reasons -match '\(exact hash\)$').Count

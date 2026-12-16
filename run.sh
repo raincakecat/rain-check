@@ -6,8 +6,8 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
-scanner_commit='25155f538bdeea5a4675bd8247032624e9cd848b'
-scanner_sha256='a0ccc6599e3493f84d7805793bcbc049360a8c9843bacff53e3ebc6c99998480'
+scanner_commit='4c3d8360ce00fb9a4787f08a7e6f1f50033d853d'
+scanner_sha256='72520b1160274ce560c57b070b4d77f445835e86bde0713169a59fcfe90d5ec6'
 scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/RainCheck.ps1"; rmdir -- "$scratch"' EXIT
 scanner="$scratch/RainCheck.ps1"
