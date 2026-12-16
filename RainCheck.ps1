@@ -1763,6 +1763,7 @@ button, select { cursor: pointer; }
 button:hover { background: var(--hover); }
 .filter-bar input[type="search"] { width: 100%; }
 .filter-bar select { max-width: 14rem; }
+.mod-activity { display: block; color: var(--muted); margin: .15rem 0 .3rem 1rem; }
 .filter-bar button, .copy-actions { font-size: .8rem; }
 .result-count { flex-basis: 100%; color: var(--muted); font-size: .8rem; }
 .copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; margin-top: .65rem; }
@@ -2063,46 +2064,6 @@ button:hover { background: var(--hover); }
         if ($sections.Contains('bans')) {
             '<dt><a href="#bans">Bans</a></dt><dd>{0}</dd>' -f (& $encode $Evidence.BanCoverage)
         }
-        if ($sections.Contains('mods')) {
-            '<section id="mods" tabindex="-1"><h2>Mods</h2>'
-            '<p class="note">{0} mod files found in scanned instances. The list shows files on disk.</p>' -f $Evidence.Mods.Count
-            if ($Evidence.Mods.Count) {
-                $findingsByPath = [Collections.Generic.Dictionary[string,object]]::new($(if ($windowsHost) {
-                    [StringComparer]::OrdinalIgnoreCase
-                } else { [StringComparer]::Ordinal }))
-                foreach ($finding in $findings) {
-                    foreach ($path in $finding.Paths) { $findingsByPath[$path] = $finding }
-                }
-                '<div class="filter-bar" role="group" aria-label="Filter mods" data-enhanced hidden>'
-                '<label class="search">Search mods<input type="search" placeholder="Name, mod ID, or path"></label>'
-                '<label>Status<select name="category"><option value="">All mods</option><option value="flagged">Flagged</option><option value="unflagged">Unflagged</option><option value="disabled">Disabled</option></select></label>'
-                '<span class="result-count" role="status"></span></div>'
-                '<p class="no-filter-results" hidden>No mods match your search.</p>'
-                $modOrder = @(
-                    @{ Expression = { $findingsByPath.ContainsKey($_.File) }; Descending = $true }
-                    @{ Expression = { [IO.Path]::GetFileName($_.File) } }
-                    'File'
-                )
-                foreach ($mod in $Evidence.Mods | Sort-Object -Property $modOrder) {
-                    $name = [IO.Path]::GetFileName($mod.File)
-                    $finding = $null
-                    $flagged = $findingsByPath.TryGetValue($mod.File, [ref]$finding)
-                    $category = if ($flagged) { 'flagged' } else { 'unflagged' }
-                    $summary = if ($flagged -and $finding.Headline) { "$name · $($finding.Headline)" }
-                        elseif ($flagged) { "$name · Needs review" } else { $name }
-                    if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) {
-                        $category += ' disabled'
-                        $summary += ' · Disabled on disk'
-                    }
-                    $ids = if ($mod.Ids.Count) { "Mod IDs: $($mod.Ids -join ', ')`n" } else { '' }
-                    '<details data-filter-row data-category="{0}"><summary>{1}</summary><pre>{2}</pre>' -f
-                        $category, (& $encode $summary), (& $encode "${ids}Instance: $($mod.Root)`nPath: $($mod.File)")
-                    if ($flagged) { '<p><a href="#{0}">View finding {0}</a></p>' -f (& $encode $finding.Id) }
-                    '</details>'
-                }
-            }
-            '</section>'
-        }
         if ($sections.Contains('accounts')) {
             $accountSummary = if ($Evidence.AccountSummary) { $Evidence.AccountSummary } else { 'View account records.' }
             '<dt><a href="#accounts">Minecraft accounts</a></dt><dd>{0}</dd>' -f (& $encode $accountSummary)
@@ -2209,6 +2170,50 @@ button:hover { background: var(--hover); }
                 '</div>'
             } else {
                 '<p class="note">No file findings in the inspected sources.</p>'
+            }
+            '</section>'
+        }
+        if ($sections.Contains('mods')) {
+            '<section id="mods" tabindex="-1"><h2>Mods</h2>'
+            '<p class="note">{0} mod files found in scanned instances. The list shows files on disk.</p>' -f $Evidence.Mods.Count
+            if ($Evidence.Mods.Count) {
+                $findingsByPath = [Collections.Generic.Dictionary[string,object]]::new($(if ($windowsHost) {
+                    [StringComparer]::OrdinalIgnoreCase
+                } else { [StringComparer]::Ordinal }))
+                foreach ($finding in $findings) {
+                    foreach ($path in $finding.Paths) { $findingsByPath[$path] = $finding }
+                }
+                '<div class="filter-bar" role="group" aria-label="Filter mods" data-enhanced hidden>'
+                '<label class="search">Search mods<input type="search" placeholder="Name, mod ID, or path"></label>'
+                '<label>Status<select name="category"><option value="">All mods</option><option value="flagged">Flagged</option><option value="unflagged">Unflagged</option><option value="disabled">Disabled</option></select></label>'
+                '<span class="result-count" role="status"></span></div>'
+                '<p class="no-filter-results" hidden>No mods match your search.</p>'
+                $modOrder = @(
+                    @{ Expression = { $findingsByPath.ContainsKey($_.File) }; Descending = $true }
+                    @{ Expression = { [IO.Path]::GetFileName($_.File) } }
+                    'File'
+                )
+                foreach ($mod in $Evidence.Mods | Sort-Object -Property $modOrder) {
+                    $name = [IO.Path]::GetFileName($mod.File)
+                    $finding = $null
+                    $flagged = $findingsByPath.TryGetValue($mod.File, [ref]$finding)
+                    $category = if ($flagged) { 'flagged' } else { 'unflagged' }
+                    $summary = if ($flagged -and $finding.Headline) { "$name · $($finding.Headline)" }
+                        elseif ($flagged) { "$name · Needs review" } else { $name }
+                    if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) {
+                        $category += ' disabled'
+                        $summary += ' · Disabled on disk'
+                    }
+                    $ids = if ($mod.Ids.Count) { "Mod IDs: $($mod.Ids -join ', ')`n" } else { '' }
+                    $activity = $mod.Activity
+                    $details = "${ids}Instance: $($mod.Root)`nPath: $($mod.File)"
+                    $details += "`nCurrent instance: $($activity.CurrentEvidence)`nLast seen in logs: $($activity.LastSeen)"
+                    if ($activity.LastSource) { $details += "`n$($activity.LastSource)" }
+                    '<details data-filter-row data-category="{0}"><summary>{1}<small class="mod-activity">Current instance: {2} | Last seen in logs: {3}</small></summary><pre>{4}</pre>' -f
+                        $category, (& $encode $summary), (& $encode $activity.Current), (& $encode $activity.LastSeen), (& $encode $details)
+                    if ($flagged) { '<p><a href="#{0}">View finding {0}</a></p>' -f (& $encode $finding.Id) }
+                    '</details>'
+                }
             }
             '</section>'
         }
@@ -8382,7 +8387,7 @@ namespace RainCheck {
             if ($isTraced) { $traceStage = 'Discovered; archive inspection did not apply to this candidate.' }
             $inventoryItem = $null
             if ($candidate.ModRoot) {
-                $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @() }
+                $inventoryItem = [pscustomobject]@{ File = $path; Root = $candidate.ModRoot; Ids = @(); Activity = $null }
                 $inventory.Add($inventoryItem)
             }
             $filenameLead = $file.Extension -in '.exe','.dll','.msi','.jar','.zip' -and $file.BaseName -match $standaloneNames
@@ -9220,6 +9225,47 @@ namespace RainCheck {
         if ($modified -gt $At.ToUniversalTime()) {
             "File modified after this record | $(Format-LocalTimestamp $modified) | Previously loaded bytes unverified"
         }
+    }
+    function Get-ModInventoryActivity($Mod, [string]$UnavailableStatus) {
+        $unresolved = @{}
+        $currentEvidence = @()
+        if ($Mod.File -like '*.disabled') {
+            $current = 'Disabled on disk'
+        } elseif ($UnavailableStatus) {
+            $current = $UnavailableStatus
+        } else {
+            $currentEvidence = @(Get-CurrentInstanceEvidence $Mod.File $Mod -ModEvidenceOnly -UnresolvedIds $unresolved)
+            $current = if ($currentEvidence -like 'JVM loaded class *') { 'Loaded (JVM class log)' }
+                elseif ($currentEvidence -like '*listed mod ID *') { 'Mod ID listed' }
+                elseif ($currentEvidence -like 'Loader discovered this archive *') { 'Archive discovered by loader' }
+                elseif ($unresolved.Count) { 'Mod ID seen, file unresolved' }
+                else { 'No matching evidence' }
+            $currentEvidence += @($unresolved.Values | Sort-Object)
+        }
+        $origin = $modOriginsByPath["$($Mod.Root)|$($Mod.File)"]
+        $classLoad = $jvmArchiveLoads[$Mod.File]
+        $lastRecord = @(
+            if ($classLoad) { [pscustomobject]@{ At=$classLoad.At; DateSource='JVM log timestamp'; Basis='JVM class-load log named this archive'; Source=$classLoad.Source } }
+            if ($origin) { [pscustomobject]@{ At=$origin.At; DateSource=$origin.DateSource; Basis="Loader discovery named this archive ($($origin.Id))"; Source=$origin.Source } }
+            foreach ($id in $Mod.Ids) {
+                $listing = $loaderRecords["$($Mod.Root)|$id"]
+                if ($listing) {
+                    [pscustomobject]@{ At=$listing.SeenAt; DateSource=$listing.DateSource; Basis="$($listing.Kind) listed mod ID $id (archive path unverified)"; Source=$listing.Source }
+                }
+            }
+        ) | Sort-Object At -Descending | Select-Object -First 1
+        [pscustomobject]@{
+            Current = $current
+            CurrentEvidence = if ($currentEvidence.Count) { $currentEvidence -join "`n" } else { $current }
+            LastSeen = if ($lastRecord.At) { "$(Format-LocalTimestamp $lastRecord.At) ($($lastRecord.DateSource))" }
+                elseif ($lastRecord) { 'Record found, timestamp unavailable' } else { 'No matching record' }
+            LastSource = if ($lastRecord) { "$($lastRecord.Basis): $($lastRecord.Source)" }
+        }
+    }
+    $liveInventoryStatus = if (-not ($windowsHost -or $IsLinux)) { 'Live inspection unavailable' }
+        elseif (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { 'No live Minecraft process identified' }
+    foreach ($mod in $inventory) {
+        $mod.Activity = Get-ModInventoryActivity $mod $liveInventoryStatus
     }
     function Get-ArchiveOriginSummary([string]$Path,$Mod) {
         if ($manifestArchiveSources[$Path]) {
