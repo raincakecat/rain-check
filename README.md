@@ -2,6 +2,8 @@
 
 Rain Check looks for Minecraft Java accounts, suspicious mods, and known cheat clients on your PC. On Windows, it also looks for signs of injection into the running game.
 
+[Visit the Rain Check website](https://ss.raincakecat.com/) for launch commands and an example of how to read a report.
+
 ## How to run it
 
 ### Windows
