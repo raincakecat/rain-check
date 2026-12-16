@@ -1623,6 +1623,7 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     $sections = [ordered]@{}
     if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
     if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Findings' }
+    if ($Evidence.ContainsKey('Mods')) { $sections.mods = 'Mods' }
     if ($Evidence.Accounts) { $sections.accounts = 'Minecraft accounts' }
     if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
     $nativeLines = @(Get-ReportSection $Lines 'Native file review')
@@ -2061,6 +2062,22 @@ button:hover { background: var(--hover); }
         }
         if ($sections.Contains('bans')) {
             '<dt><a href="#bans">Bans</a></dt><dd>{0}</dd>' -f (& $encode $Evidence.BanCoverage)
+        }
+        if ($sections.Contains('mods')) {
+            '<section id="mods" tabindex="-1"><h2>Mods</h2>'
+            '<p class="note">{0} mod files found in scanned instances. The list shows files on disk.</p>' -f $Evidence.Mods.Count
+            if ($Evidence.Mods.Count) {
+                '<div class="filter-bar" data-enhanced hidden><label class="search">Search mods<input type="search" placeholder="Name, mod ID, or path"></label><span class="result-count" role="status"></span></div>'
+                '<p class="no-filter-results" hidden>No mods match your search.</p>'
+                foreach ($mod in $Evidence.Mods | Sort-Object @{Expression={ [IO.Path]::GetFileName($_.File) }}, File) {
+                    $name = [IO.Path]::GetFileName($mod.File)
+                    $state = if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) { 'Disabled on disk' } else { 'Present on disk' }
+                    $ids = if ($mod.Ids.Count) { "Mod IDs: $($mod.Ids -join ', ')`n" } else { '' }
+                    '<details data-filter-row><summary>{0} · {1}</summary><pre>{2}</pre></details>' -f
+                        (& $encode $name), $state, (& $encode "${ids}Instance: $($mod.Root)`nPath: $($mod.File)")
+                }
+            }
+            '</section>'
         }
         if ($sections.Contains('accounts')) {
             $accountSummary = if ($Evidence.AccountSummary) { $Evidence.AccountSummary } else { 'View account records.' }
@@ -2940,11 +2957,38 @@ if (-not $singleFileReview -and -not $PSBoundParameters.ContainsKey('MinecraftDi
     }
 }
 
-if (-not $windowsHost -and (-not $CheatScan -or $Combined)) {
+function Read-LauncherProfileMetadata($File, [string]$Launcher) {
+    if ($File.PSIsContainer -or $File.Length -gt 4MB -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $document = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+    if ($document.accounts -is [array]) {
+        $accounts = $document.accounts
+    } elseif ($document.accounts -is [pscustomobject]) {
+        $accounts = @($document.accounts.PSObject.Properties | ForEach-Object Value)
+    } else { return }
+    foreach ($account in $accounts) {
+        $profile = switch ($Launcher) {
+            'Prism' { $account.profile }
+            'Essential account manager' { @{ name = $account.name; id = $account.uuid } }
+            default { $account.minecraftProfile }
+        }
+        $uuid = [guid]::Empty
+        if ($profile.name -isnot [string] -or $profile.name -cnotmatch '^[A-Za-z0-9_]{1,16}$' -or
+            -not [guid]::TryParse([string]$profile.id, [ref]$uuid) -or $uuid -eq [guid]::Empty) { continue }
+        $id = $uuid.ToString('N')
+        $kind = if ($account.type -ieq 'offline' -or $id[12] -eq '3') { "Offline $Launcher profile" }
+            else { "$Launcher profile listed" }
+        Add-IdentityRecord $profile.name $id $File.FullName 0 $kind
+    }
+}
+
+if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
     $profileSources = @(
         @{ Path = (Join-Path $MinecraftDirectory 'launcher_accounts.json'); Launcher = 'Minecraft Launcher' }
+        @{ Path = (Join-Path $MinecraftDirectory 'launcher_accounts_microsoft_store.json'); Launcher = 'Minecraft Launcher (Microsoft Store)' }
         if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
             foreach ($root in $prismRoots) { @{ Path = (Join-Path $root 'accounts.json'); Launcher = 'Prism' } }
+            @{ Path = (Join-Path $HOME '.lunarclient/settings/game/accounts.json'); Launcher = 'Lunar Client account manager' }
+            @{ Path = (Join-Path $dataHome 'gg.essential.mod/microsoft_accounts.json'); Launcher = 'Essential account manager' }
         }
     )
     foreach ($source in $profileSources) {
@@ -2952,18 +2996,7 @@ if (-not $windowsHost -and (-not $CheatScan -or $Combined)) {
             $file = Get-Item -LiteralPath $source.Path -ErrorAction SilentlyContinue
             if (-not $file -or $file.PSIsContainer -or $file.Length -gt 4MB -or
                 ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
-            $document = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -AsHashtable
-            $accounts = if ($source.Launcher -eq 'Prism') { $document.accounts } else { $document.accounts.Values }
-            foreach ($account in $accounts) {
-                $profile = if ($source.Launcher -eq 'Prism') { $account.profile } else { $account.minecraftProfile }
-                $uuid = [guid]::Empty
-                if ($profile.name -isnot [string] -or $profile.name -cnotmatch '^[A-Za-z0-9_]{1,16}$' -or
-                    -not [guid]::TryParse([string]$profile.id, [ref]$uuid) -or $uuid -eq [guid]::Empty) { continue }
-                $id = $uuid.ToString('N')
-                $kind = if ($account.type -ieq 'offline' -or $id[12] -eq '3') { "Offline $($source.Launcher) profile" }
-                    else { "$($source.Launcher) profile listed" }
-                Add-IdentityRecord $profile.name $id $file.FullName 0 $kind
-            }
+            Read-LauncherProfileMetadata $file $source.Launcher
         } catch { $issues.Add("$($source.Launcher) profile metadata could not be read.") }
     }
 }
@@ -3350,6 +3383,24 @@ $iasStores = [Collections.Generic.List[string]]::new()
 if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
     $gameRoots = @($MinecraftDirectory) + @($logDirectories | ForEach-Object { Split-Path -Parent $_ })
     foreach ($root in $gameRoots | Where-Object { $_ } | Sort-Object -Unique) {
+        try {
+            $essentialPath = Join-Path $root 'essential/microsoft_accounts.json'
+            $essentialFile = Get-Item -LiteralPath $essentialPath -Force -ErrorAction SilentlyContinue
+            if ($essentialFile) { Read-LauncherProfileMetadata $essentialFile 'Essential account manager' }
+        } catch { $issues.Add("Essential account manager metadata could not be read: $root") }
+        try {
+            $altPath = Join-Path $root 'config/altmanager.json'
+            $altFile = Get-Item -LiteralPath $altPath -Force -ErrorAction SilentlyContinue
+            if ($altFile -and -not $altFile.PSIsContainer -and $altFile.Length -le 1MB -and
+                -not ($altFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $alts = (Get-Content -LiteralPath $altFile.FullName -Raw | ConvertFrom-Json -ErrorAction Stop).alts
+                foreach ($name in $alts) {
+                    if ($name -is [string] -and $name -cmatch '^[A-Za-z0-9_]{1,16}$') {
+                        Add-IdentityRecord $name '' $altFile.FullName 0 'Offline AltManager profile'
+                    }
+                }
+            }
+        } catch { $issues.Add("AltManager profile metadata could not be read: $root") }
         $store = Join-Path $root '_IAS_ACCOUNTS_DO_NOT_SEND_TO_ANYONE/.hidden/accounts_v1.do_not_send_to_anyone'
         if (-not [IO.File]::Exists($store)) { continue }
         $iasStores.Add($root)
@@ -11973,6 +12024,7 @@ try {
         $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
+            Mods = $inventory
             Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
             Watch = $liveWatch
             Timeline = @(Get-ReportTimelineEntries); TimelineCount = $timeline.Count
@@ -12402,6 +12454,7 @@ $progressSection = ''
 if ($Combined) {
     Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
         Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
+        Mods = $inventory
         Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
         Watch = $liveWatch
         Timeline = @(Get-ReportTimelineEntries); TimelineCount = $timeline.Count
