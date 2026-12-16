@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 if (-not ($IsLinux -or $IsMacOS)) { throw 'Run this test on Linux or macOS.' }
 $scanner = Join-Path (Split-Path -Parent $PSScriptRoot) 'RainCheck.ps1'
+. (Join-Path $PSScriptRoot 'ReportFixture.ps1')
 $scratch = [IO.Directory]::CreateTempSubdirectory('rain-check-portable-')
 $gameProcess = $null
 try {
@@ -61,7 +62,7 @@ public class Main {
         if (-not $ready.Wait(5000) -or $ready.Result -ne 'fixture ready') { throw 'Portable process fixture did not start.' }
     }
     & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $download -JvmClassLog $classLog
-    $path = Join-Path $download "Rain Check.log"
+    $path = Get-FixtureReportLog $download
     $report = Get-Content -LiteralPath $path -Raw
     foreach ($expected in 'PortableIGN', 'latest.log:3', 'e81444539cb34edb8723d815c55d069a', 'Wurst (mod ID)', 'Loader listed wurst', 'Platform coverage',
         'portable-fixture.example', 'Session account: PortableIGN', 'Reason: Fixture', 'Archives referenced by logs: 1 added to inspection', 'Java 8 class-load log names this archive for PortableFixture', $outside) {
@@ -80,9 +81,10 @@ public class Main {
     $launcher = Join-Path (Split-Path -Parent $scanner) 'run.sh'
     $launcherDownloads = Join-Path $scratch.FullName 'Launcher Downloads'
     & bash $launcher -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $launcherDownloads
-    if ($LASTEXITCODE -or -not (Test-Path -LiteralPath (Join-Path $launcherDownloads 'Rain Check.log')) -or
-        -not (Test-Path -LiteralPath (Join-Path $launcherDownloads 'Rain Check.html'))) {
-        throw 'The portable launcher failed to save the report.'
+    if ($LASTEXITCODE) { throw 'The portable launcher failed.' }
+    $launcherLog = Get-FixtureReportLog $launcherDownloads
+    if (-not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($launcherLog, '.html')) -PathType Leaf)) {
+        throw 'The portable launcher failed to save the HTML companion.'
     }
     'PASS: account evidence, JAR catalog, launch evidence, local report permissions, and the GitHub launcher.'
 } finally {

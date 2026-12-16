@@ -2,6 +2,7 @@ param([string]$TestReportPath)
 
 $ErrorActionPreference = 'Stop'
 $scanner = Join-Path $PSScriptRoot '..\RainCheck.ps1'
+. (Join-Path $PSScriptRoot 'ReportFixture.ps1')
 $workspace = Join-Path ([IO.Path]::GetTempPath()) ('CheckerSessionTest-' + [guid]::NewGuid())
 $game = Join-Path $workspace 'game'
 $downloads = Join-Path $workspace 'reports'
@@ -363,7 +364,10 @@ try {
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='Unrelated'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\Windows\System32\cmd.exe'; Arguments='/c echo normal' }) }
     }
     & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
-    $report = [IO.File]::ReadAllText((Join-Path $downloads "Rain Check.log"))
+    $reportPath = Get-FixtureReportLog $downloads
+    $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
+    $timelinePath = [IO.Path]::ChangeExtension($reportPath, '.timeline.csv')
+    $report = [IO.File]::ReadAllText($reportPath)
     $incidentSections = ($report -split '(?m)^Test-window timeline\r?$', 2)[0]
     foreach ($event in 'Restart after an unclean shutdown | System event 41',
         'Java application crash | javaw.exe | Application event 1000 (game attribution unknown)',
@@ -384,7 +388,7 @@ try {
     if ($report -match 'UnrelatedUpdate|Record 740[56]|ignored-task-secret|zone-fixture-secret|cdn\.modrinth\.com/file') {
         throw 'The report included unrelated audit records or raw private metadata.'
     }
-    $timelineCsv = @(Import-Csv -LiteralPath (Join-Path $downloads 'Rain Check.timeline.csv'))
+    $timelineCsv = @(Import-Csv -LiteralPath $timelinePath)
     if ($timelineCsv.Event -notcontains 'Scheduled task created' -or $timelineCsv.Event -notcontains 'BAM registry value deleted' -or
         $timelineCsv[0].TimestampUtc -notmatch 'Z$') { throw 'The optional timeline CSV lost source events or UTC timestamps.' }
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
@@ -412,7 +416,7 @@ try {
         $report -notmatch '(?m)^Started: .+\r?\nEnded:   .+$' -or $report -match '(?m)^Watch unavailable:') {
         throw 'Live watch must report its observation window even when no verified game is seen.'
     }
-    $matchHtml = [IO.File]::ReadAllText((Join-Path $downloads 'Rain Check.html'))
+    $matchHtml = [IO.File]::ReadAllText($htmlPath)
     if ($matchHtml -notmatch 'id="match"' -or $matchHtml -notmatch 'data-match-start' -or $matchHtml -notmatch '<li data-match-time="\d+"') {
         throw 'The report must offer match-window controls and timestamped events.'
     }
@@ -549,27 +553,30 @@ try {
     if ($nativeBlock.Contains($cleanNative) -or $nativeBlock -match 'Remote thread|Image load' -or $runtimeBlock -match '8103|10101|AimAssist|AutoClicker') {
         throw 'Native strings, runtime evidence, or unrelated events were conflated.'
     }
-    $htmlReport = Get-Content -Raw -LiteralPath (Join-Path $downloads 'Rain Check.html')
+    $htmlReport = Get-Content -Raw -LiteralPath $htmlPath
     if ($htmlReport -notmatch 'Possible Minecraft input automation' -or $htmlReport -notmatch '10102') {
         throw 'The HTML report omitted external executable review evidence.'
     }
-    $manifest = Join-Path $downloads 'Rain Check.manifest.json'
+    $manifest = [IO.Path]::ChangeExtension($reportPath, '.manifest.json')
     $verifiedReports = @(& $scanner -VerifyReportManifest $manifest)
     if (@($verifiedReports -match '^Verified SHA-256').Count -ne 2) { throw 'The saved report pair was not verified.' }
     $editedReportFolder = Join-Path $workspace 'edited-report'
     [void][IO.Directory]::CreateDirectory($editedReportFolder)
-    foreach ($name in 'Rain Check.log','Rain Check.html','Rain Check.manifest.json') {
-        [IO.File]::Copy((Join-Path $downloads $name),(Join-Path $editedReportFolder $name))
+    foreach ($file in $reportPath,$htmlPath,$manifest) {
+        [IO.File]::Copy($file,(Join-Path $editedReportFolder ([IO.Path]::GetFileName($file))))
     }
-    $editedHtml = Get-Item -LiteralPath (Join-Path $editedReportFolder 'Rain Check.html')
+    $htmlName = [IO.Path]::GetFileName($htmlPath)
+    $editedHtml = Get-Item -LiteralPath (Join-Path $editedReportFolder $htmlName)
+    $editedManifest = Join-Path $editedReportFolder ([IO.Path]::GetFileName($manifest))
     $editedHtml.IsReadOnly = $false
     [IO.File]::AppendAllText($editedHtml.FullName,'fixture modification')
     $rejectedModification = $false
-    try { & $scanner -VerifyReportManifest (Join-Path $editedReportFolder 'Rain Check.manifest.json') | Out-Null }
-    catch { $rejectedModification = $_.Exception.Message -like 'SHA-256 mismatch: Rain Check.html*' }
+    try { & $scanner -VerifyReportManifest $editedManifest | Out-Null }
+    catch { $rejectedModification = $_.Exception.Message -eq "SHA-256 mismatch: $htmlName" }
     if (-not $rejectedModification) { throw 'The verifier did not detect a modified HTML report.' }
-    $nativeHtml = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
-    if ($nativeHtml -notmatch 'href="Rain%20Check.timeline.csv"') { throw 'The HTML live watch did not link to the saved timeline CSV.' }
+    $nativeHtml = Get-Content -LiteralPath $htmlPath -Raw
+    $timelineHref = [uri]::EscapeDataString([IO.Path]::GetFileName($timelinePath))
+    if (-not $nativeHtml.Contains(('href="{0}"' -f $timelineHref))) { throw 'The HTML live watch did not link to the saved timeline CSV.' }
     if ($nativeHtml -notmatch 'id="native"' -or $nativeHtml -notmatch 'id="runtime"' -or $nativeHtml -notmatch 'id="watch"') {
         throw 'The HTML report does not expose separate native and runtime sections.'
     }
@@ -582,15 +589,15 @@ try {
     $recheckOutput = Join-Path $downloads 'recheck'
     [void][IO.Directory]::CreateDirectory($recheckOutput)
     & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath $renamedBlob -Offline -DownloadsDirectory $recheckOutput
-    $recheckResult = Get-Content -LiteralPath (Get-ChildItem -LiteralPath $recheckOutput -Filter '*.log').FullName -Raw
+    $recheckResult = Get-Content -LiteralPath (Get-FixtureReportLog $recheckOutput 'Rain Check - Native file inspection') -Raw
     if ($recheckResult -notmatch 'Identical bytes at the selected alternate path' -or $recheckResult -notmatch 'AimAssist') {
         throw 'Finding recheck lost the SHA-256 comparison or skipped static inspection.'
     }
     $replacement = Join-Path $workspace 'replacement.dat'
     [IO.File]::WriteAllText($replacement,'harmless replacement bytes')
-    & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath $replacement -Offline -DownloadsDirectory $recheckOutput
-    $changedReport = Get-ChildItem -LiteralPath $recheckOutput -Filter '*.log' | Where-Object BaseName -Like '*(2)'
-    $changedResult = Get-Content -LiteralPath $changedReport.FullName -Raw
+    $changedOutput = Join-Path $downloads 'recheck-changed'
+    & $scanner -RecheckReport $priorLog -FindingId F001 -RecheckPath $replacement -Offline -DownloadsDirectory $changedOutput
+    $changedResult = Get-Content -LiteralPath (Get-FixtureReportLog $changedOutput 'Rain Check - Native file inspection') -Raw
     if ($changedResult -notmatch 'File contents differ from the earlier report' -or $changedResult -notmatch 'Not a supported PE image') {
         throw 'Finding recheck failed to hash a replaced native file.'
     }
@@ -606,7 +613,7 @@ try {
     }
     [IO.File]::WriteAllText($stringsPath, ($stringsReport | ConvertTo-Json -Depth 6))
     & $scanner -InspectNativeFile $renamedBlob -NativeStringsJson $stringsPath -DownloadsDirectory $nativeOutput -Offline | Out-Null
-    $solo = Get-Content -LiteralPath (Join-Path $nativeOutput 'Rain Check - Native file inspection.log') -Raw
+    $solo = Get-Content -LiteralPath (Get-FixtureReportLog $nativeOutput 'Rain Check - Native file inspection') -Raw
     if ($solo -notmatch 'Status: Inspected' -or $solo -notmatch 'AimAssist' -or
         $solo -notmatch 'UTF-16LE, constant XOR' -or $solo -notmatch 'Imported decoded string \| CrystalAura \| Crystal automation \| Decoder image address 0x1000' -or
         $solo -match 'Remote thread recorded|fixture_private_secret') {
@@ -616,7 +623,7 @@ try {
     [IO.File]::WriteAllText($stringsPath, ($stringsReport | ConvertTo-Json -Depth 6))
     $mismatchFolder = Join-Path $downloads 'mismatch'
     & $scanner -InspectNativeFile $renamedBlob -NativeStringsJson $stringsPath -DownloadsDirectory $mismatchFolder -Offline | Out-Null
-    $mismatch = Get-Content -LiteralPath (Join-Path $mismatchFolder 'Rain Check - Native file inspection.log') -Raw
+    $mismatch = Get-Content -LiteralPath (Get-FixtureReportLog $mismatchFolder 'Rain Check - Native file inspection') -Raw
     if ($mismatch -notmatch 'declared sample SHA-256 differs' -or $mismatch -match 'CrystalAura') {
         throw 'Imported decoded strings were attributed without a matching file hash.'
     }
@@ -644,18 +651,18 @@ class Fixture {
     $helperHash = (Get-FileHash -LiteralPath $helper).Hash
     $deepFolder = Join-Path $downloads 'deep'
     & $scanner -InspectNativeFile $renamedBlob -NativeFlossTool $helper -NativeFlossSha256 $helperHash -DownloadsDirectory $deepFolder -Offline | Out-Null
-    $deepReport = Get-Content -LiteralPath (Join-Path $deepFolder 'Rain Check - Native file inspection.log') -Raw
+    $deepReport = Get-Content -LiteralPath (Get-FixtureReportLog $deepFolder 'Rain Check - Native file inspection') -Raw
     if ($deepReport -notmatch 'Recovered by the verified local helper' -or
         $deepReport -notmatch 'Imported stack string \| SilentAim \| Aim assist \| Function image address 0x2000' -or
         $deepReport -match 'fixture_private_secret') { throw "Unexpected local helper results. $deepReport" }
     $rejectedFolder = Join-Path $downloads 'helper-rejected'
     & $scanner -InspectNativeFile $renamedBlob -NativeFlossTool $helper -NativeFlossSha256 ('B' * 64) -DownloadsDirectory $rejectedFolder -Offline | Out-Null
-    $rejected = Get-Content -LiteralPath (Join-Path $rejectedFolder 'Rain Check - Native file inspection.log') -Raw
+    $rejected = Get-Content -LiteralPath (Get-FixtureReportLog $rejectedFolder 'Rain Check - Native file inspection') -Raw
     if ($rejected -notmatch 'FLOSS helper SHA-256 verification failed' -or $rejected -match 'SilentAim') {
         throw 'Unverified helper output was accepted.'
     }
     $bans = [regex]::Match($report,'(?ms)^Bans\r?\n----\r?\n.*?(?=^Mods and tools)').Value
-    $html = Get-Content -LiteralPath (Join-Path $downloads 'Rain Check.html') -Raw
+    $html = Get-Content -LiteralPath $htmlPath -Raw
     foreach ($expected in '7 ban messages across 3 logs checked', 'json-fixture.example', 'Session account: JsonBanIgn', 'Combat fixture | Duration: 2 days', 'latency-practice.example', 'Server unknown', 'Private server', 'multiplayer.disconnect.banned_ip.reason',
         'You are banned for 90 days', 'ranked-fixture.example', 'System chat notice',
         'Reason: Combat automation <fixture> | Duration: 7 days', 'Hypixel (mc.hypixel.net)', '2026-06-01-1.log.gz:4',
@@ -689,7 +696,7 @@ class Fixture {
     if ($report -match 'Vape (?:Lite|V4)\.exe' -or $report -notmatch 'Filename lead: .*Slinky Client\.exe') {
         throw 'Expected a filename lead only for the valid PE fixture.'
     }
-    $reportItem = Get-Item -LiteralPath (Join-Path $downloads "Rain Check.log")
+    $reportItem = Get-Item -LiteralPath $reportPath
     if (-not $reportItem.IsReadOnly) { throw 'Expected a read-only report.' }
     if ($TestReportPath) {
         $target = [IO.Path]::GetFullPath($TestReportPath)
