@@ -2749,6 +2749,67 @@ function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Lin
     }
 }
 
+function Read-IasProfileMetadata([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $file) { return }
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -gt 16MB) {
+        throw 'Unsupported IAS account store.'
+    }
+    $stream = [IO.File]::OpenRead($file.FullName)
+    try {
+        # Java's InflaterInputStream uses zlib. Windows PowerShell's DeflateStream reads raw DEFLATE.
+        $method = $stream.ReadByte()
+        $flags = $stream.ReadByte()
+        if ($method -lt 0 -or $flags -lt 0 -or ($method -band 15) -ne 8 -or
+            ($flags -band 32) -or ((256 * $method + $flags) % 31)) { throw 'Unsupported IAS compression header.' }
+        $deflate = [IO.Compression.DeflateStream]::new($stream, [IO.Compression.CompressionMode]::Decompress)
+        $reader = [IO.BinaryReader]::new($deflate)
+        try {
+            $count = 256 * [int]$reader.ReadByte() + [int]$reader.ReadByte()
+            if ($count -gt 512) { throw 'IAS record limit reached.' }
+            $discard = [byte[]]::new(4096)
+            for ($i = 0; $i -lt $count; $i++) {
+                $typeLength = 256 * [int]$reader.ReadByte() + [int]$reader.ReadByte()
+                if ($typeLength -gt 32) { throw 'Unknown IAS record type.' }
+                $type = [Text.Encoding]::ASCII.GetString($reader.ReadBytes($typeLength))
+                $id = ''
+                switch -CaseSensitive ($type) {
+                    'ias:microsoft_v1' {
+                        $null = $reader.ReadByte()
+                        $uuid = $reader.ReadBytes(16)
+                        if ($uuid.Length -ne 16) { throw 'Truncated IAS UUID.' }
+                        $id = [BitConverter]::ToString($uuid).Replace('-', '').ToLowerInvariant()
+                    }
+                    'ias:offline_v1' {}
+                    'ias:offline_v2' {}
+                    default { throw 'Unknown IAS record type.' }
+                }
+                $nameLength = 256 * [int]$reader.ReadByte() + [int]$reader.ReadByte()
+                if ($nameLength -gt 256) { throw 'Unsupported IAS profile name.' }
+                $nameBytes = $reader.ReadBytes($nameLength)
+                if ($nameBytes.Length -ne $nameLength) { throw 'Truncated IAS profile name.' }
+                $name = [Text.Encoding]::UTF8.GetString($nameBytes)
+                $skip = 0
+                if ($type -eq 'ias:microsoft_v1') {
+                    $skip = 256 * [int]$reader.ReadByte() + [int]$reader.ReadByte()
+                } elseif ($type -eq 'ias:offline_v2' -and $reader.ReadBoolean()) { $skip = 16 }
+                # Discard private fields without decoding or reporting them.
+                try {
+                    while ($skip -gt 0) {
+                        $read = $reader.Read($discard, 0, [Math]::Min($skip, $discard.Length))
+                        if (-not $read) { throw 'Truncated IAS record.' }
+                        $skip -= $read
+                    }
+                } finally { [Array]::Clear($discard, 0, $discard.Length) }
+                if ($name -cmatch '^[A-Za-z0-9_]{1,16}$' -and $id -ne ('0' * 32)) {
+                    $kind = if ($id) { 'In-Game Account Switcher profile listed' } else { 'Offline In-Game Account Switcher profile' }
+                    Add-IdentityRecord $name $id $file.FullName 0 $kind
+                }
+            }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
 function Resolve-ConfiguredDirectory([string]$Path) {
     if (-not $windowsHost) {
         if ($Path.StartsWith('/') -and -not $Path.StartsWith('//') -and $Path -notmatch '[\x00-\x1f|]') { [IO.Path]::GetFullPath($Path) }
@@ -3285,6 +3346,17 @@ namespace RainCheck {
 }
 
 $logDirectories = @($logDirectories | Sort-Object -Unique)
+$iasStores = [Collections.Generic.List[string]]::new()
+if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
+    $gameRoots = @($MinecraftDirectory) + @($logDirectories | ForEach-Object { Split-Path -Parent $_ })
+    foreach ($root in $gameRoots | Where-Object { $_ } | Sort-Object -Unique) {
+        $store = Join-Path $root '_IAS_ACCOUNTS_DO_NOT_SEND_TO_ANYONE/.hidden/accounts_v1.do_not_send_to_anyone'
+        if (-not [IO.File]::Exists($store)) { continue }
+        $iasStores.Add($root)
+        try { Read-IasProfileMetadata $store }
+        catch { $issues.Add("In-Game Account Switcher profile metadata could not be fully read: $root") }
+    }
+}
 if ($CheatScan) {
     if ($Combined) {
         $progressSection = 'Mods'
@@ -12258,10 +12330,15 @@ $accountReport = @(
         foreach ($ign in $offlineNames) {
             $hit = $offlineLaunches[$ign]
             if ($hit) { "$ign | Offline launch at $(Format-LocalTimestamp $hit.SeenAt) | $($hit.File):$($hit.Line)" }
-            foreach ($record in $identityRecords[$ign].Values | Where-Object Kind -eq 'Offline Modrinth profile') {
-                "$ign | Offline Modrinth profile | $($record.File)"
+            foreach ($record in $identityRecords[$ign].Values | Where-Object { $_.Kind -like 'Offline *' -and -not $_.Line }) {
+                "$ign | $($record.Kind) | $($record.File)"
             }
         }
+    }
+    if ($iasStores.Count) {
+        ''
+        'In-Game Account Switcher storage found'
+        $iasStores
     }
     if (-not $minecraft.Count -and -not $identityRecords.Count) {
         ''
