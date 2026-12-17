@@ -3,6 +3,7 @@
 param(
     [string]$MinecraftDirectory,
     [switch]$Offline,
+    [switch]$NoModrinth,
     [switch]$FullScan,
     [switch]$Combined,
     [switch]$CheatScan,
@@ -1164,6 +1165,82 @@ function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
         if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { return $legacyPath }
     }
     $currentPath
+}
+
+function Get-ModrinthReleaseEvidence([object[]]$Archives) {
+    $result = @{}
+    $byHash = @{}
+    $releaseByHash = @{}
+    $byteBudget = 512MB
+    foreach ($archive in $Archives) {
+        if (-not $archive.Path) { continue }
+        $path = $archive.Path
+        if ($Offline -or $NoModrinth) { $result[$path] = 'Skipped by scan options.'; continue }
+        if (-not $archive.Sha256) { $result[$path] = 'Skipped because the scan hash was unavailable.'; continue }
+        if ($byHash.Count -ge 250) { $result[$path] = 'Skipped after reaching the lookup limit.'; continue }
+        $stream = $sha256 = $sha512 = $null
+        try {
+            $file = Get-Item -LiteralPath $path -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Not a regular file' }
+            $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+            if ($stream.Length -gt $byteBudget) { $result[$path] = 'Skipped after reaching the hashing byte limit.'; continue }
+            $byteBudget -= $stream.Length
+            $sha256 = [Security.Cryptography.SHA256]::Create()
+            $sha512 = [Security.Cryptography.SHA512]::Create()
+            $buffer = [byte[]]::new(65536)
+            $remaining = $stream.Length
+            while ($remaining -gt 0 -and ($count = $stream.Read($buffer, 0, [int][Math]::Min($remaining, $buffer.Length))) -gt 0) {
+                [void]$sha256.TransformBlock($buffer, 0, $count, $null, 0)
+                [void]$sha512.TransformBlock($buffer, 0, $count, $null, 0)
+                $remaining -= $count
+            }
+            [void]$sha256.TransformFinalBlock($buffer, 0, 0)
+            [void]$sha512.TransformFinalBlock($buffer, 0, 0)
+            $original = [BitConverter]::ToString($sha256.Hash).Replace('-', '')
+            if ($remaining -or $stream.ReadByte() -ne -1 -or $original -ine $archive.Sha256) {
+                $result[$path] = 'Skipped because the file no longer matched the scan hash.'
+                continue
+            }
+            $byHash[$path] = [BitConverter]::ToString($sha512.Hash).Replace('-', '').ToLowerInvariant()
+        } catch {
+            $result[$path] = 'Unavailable because the file could not be verified.'
+        } finally {
+            if ($stream) { $stream.Dispose() }
+            if ($sha256) { $sha256.Dispose() }
+            if ($sha512) { $sha512.Dispose() }
+        }
+    }
+    $hashes = @($byHash.Values | Sort-Object -Unique)
+    for ($offset = 0; $offset -lt $hashes.Count; $offset += 50) {
+        $batch = @($hashes | Select-Object -Skip $offset -First 50)
+        try {
+            $response = Invoke-RestMethod -UseBasicParsing -Method Post -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop `
+                -Uri 'https://api.modrinth.com/v2/version_files' -UserAgent 'raincakecat/rain-check (+https://ss.raincakecat.com/)' `
+                -ContentType 'application/json' -Body (@{ hashes = $batch; algorithm = 'sha512' } | ConvertTo-Json -Compress)
+            if ($null -eq $response -or $response -isnot [pscustomobject]) { throw 'Unexpected Modrinth response' }
+            foreach ($hash in $batch) {
+                $version = $response.PSObject.Properties[$hash].Value
+                if (-not $version) { $releaseByHash[$hash] = 'No published release matched this file hash.'; continue }
+                $matchingFile = $version.files | Where-Object { $_.hashes.sha512 -ieq $hash } | Select-Object -First 1
+                if (-not $matchingFile -or $version.project_id -cnotmatch '^[A-Za-z0-9]{1,32}$' -or
+                    $version.id -cnotmatch '^[A-Za-z0-9]{1,32}$') {
+                    $releaseByHash[$hash] = 'Unavailable because Modrinth returned an unverifiable match.'
+                    continue
+                }
+                $name = [string]$version.version_number -replace '[\x00-\x1f\x7f|]', ' '
+                if ($name.Length -gt 120) { $name = $name.Substring(0, 120) }
+                $releaseByHash[$hash] = "Exact release match ($name) | https://modrinth.com/project/$($version.project_id)/version/$($version.id)"
+            }
+        } catch {
+            foreach ($hash in $batch) { $releaseByHash[$hash] = 'Lookup unavailable (Modrinth request failed).' }
+            break
+        }
+    }
+    foreach ($path in $byHash.Keys) {
+        $status = $releaseByHash[$byHash[$path]]
+        $result[$path] = if ($status) { $status } else { 'Skipped after a Modrinth request failed.' }
+    }
+    return $result
 }
 
 function Wait-ScanProcess($Process,[int]$Timeout,[int]$Percent,[string]$Activity) {
@@ -8833,6 +8910,7 @@ namespace RainCheck {
     }
     if ($InspectJar) {
         if ($moduleWorker) { $moduleWorker.Dispose() }
+        $release = Get-ModrinthReleaseEvidence @(@{ Path = $jarToInspect.FullName; Sha256 = $diagnosticHash })
         $detail = @(
             "$productName | JAR inspection"
             $buildDescription
@@ -8840,6 +8918,7 @@ namespace RainCheck {
             Format-FindingRecheck $previousFinding $jarToInspect.FullName $diagnosticHash
             if ($diagnosticHash) { "File SHA-256: $diagnosticHash" }
             else { 'File SHA-256 unavailable.' }
+            "Modrinth: $($release[$jarToInspect.FullName])"
             if ($diagnosticOpened) { 'Archive checked for catalog matches, metadata, class behavior, and supported bundles.' }
             elseif ($verifiedPublisherFiles.Count) { 'Exact publisher reference matched.' }
             else { 'Archive inspection incomplete. See read issues.' }
@@ -11215,6 +11294,12 @@ try {
         $paths = @($findingGroups[$index].Group | Sort-Object)
         [pscustomobject]@{ Id=('F{0:D3}' -f ($index + 1)); Paths=$paths }
     })
+    $modrinthEvidence = Get-ModrinthReleaseEvidence @(foreach ($block in $findingBlocks) {
+        $path = $block.Paths[0]
+        if ($inventoryByFile[$path] -or $path -match '\.jar(?:\.disabled)?$') {
+            @{ Path = $path; Sha256 = $archiveFingerprints[$path] }
+        }
+    })
     function Format-Overlap($Row) {
         if ($Row.To) { "Overlapped Minecraft | $(Format-LocalTimestamp $Row.From) to $(Format-LocalTimestamp $Row.To)" }
         else { 'Session overlap unknown (missing process endpoint)' }
@@ -11567,6 +11652,7 @@ try {
             foreach ($running in $runningTools[$file]) { "  Running executable: $running" }
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
+            if ($modrinthEvidence.ContainsKey($file)) { "  Modrinth: $($modrinthEvidence[$file])" }
             if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $latest = if ($mod) {

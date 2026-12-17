@@ -27,7 +27,9 @@ jobs:
         run: bash -n run.sh
       - name: Test portable Minecraft evidence
         shell: pwsh
-        run: ./tests/Test-Portable.ps1
+        run: |
+          ./tests/Test-Portable.ps1
+          ./tests/Test-Modrinth.ps1
 
   evidence:
     runs-on: windows-latest
@@ -45,6 +47,7 @@ jobs:
         run: |
           .\tests\Test-JavaEvidence.ps1
           .\tests\Test-SessionEvidence.ps1
+          .\tests\Test-Modrinth.ps1
       - name: Test PowerShell 7
         shell: pwsh
         run: .\tests\Test-JavaEvidence.ps1

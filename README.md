@@ -43,6 +43,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | Option | What it does |
 | --- | --- |
 | `-Offline` | Skip internet lookups and downloaded analyzers. Findings that rely on those checks may be missing. |
+| `-NoModrinth` | Skip Modrinth release lookups while keeping other online checks enabled. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
@@ -63,6 +64,8 @@ From a local checkout, run this in PowerShell with the original log and finding 
 Add `-RecheckPath "D:\Review\suspect.jar"` to check a file at a different path. Rain Check compares its SHA-256 with the earlier finding when both hashes are available and saves a separate inspection report.
 
 ## What it does
+
+For reviewed JARs, Rain Check sends only SHA-512 file hashes to Modrinth and lists any exact published release in the report. A release match leaves the scan findings in place. No match can also mean the mod was published somewhere else.
 
 The scan saves read-only log and HTML reports and prints the SHA-256 of each. Both filenames end in the last five characters of the log's hash. Open the HTML offline to filter findings and ban messages, inspect the evidence, or copy a ticket excerpt with shortened paths. Enter UTC start and end times in **Match window** to mark the relevant timeline records. The text log also has a **Ticket excerpt** for sharing and a **Coverage** section that lists which sources the scan could read.
 
