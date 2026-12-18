@@ -4,6 +4,7 @@ param(
     [string]$MinecraftDirectory,
     [switch]$Offline,
     [switch]$NoModrinth,
+    [switch]$NoMegabase,
     [string]$CurseForgeReferences,
     [switch]$FullScan,
     [switch]$Combined,
@@ -1241,50 +1242,57 @@ function Get-CheckerConfigPath([string]$FileName, [string]$LegacyFolder) {
     $currentPath
 }
 
-function Get-ModrinthReleaseEvidence([object[]]$Archives) {
+function Get-ModrinthReleaseEvidence([object[]]$Archives, [hashtable]$Megabase) {
     $result = @{}
     $byHash = @{}
     $releaseByHash = @{}
-    $byteBudget = 512MB
+    $sha1ByPath = @{}
     foreach ($archive in $Archives) {
         if (-not $archive.Path) { continue }
         $path = $archive.Path
-        if ($Offline -or $NoModrinth) { $result[$path] = 'Skipped by scan options.'; continue }
-        if (-not $archive.Sha256) { $result[$path] = 'Skipped because the scan hash was unavailable.'; continue }
-        if ($byHash.Count -ge 250) { $result[$path] = 'Skipped after reaching the lookup limit.'; continue }
-        $stream = $sha256 = $sha512 = $null
+        if ($Offline -or ($NoModrinth -and ($null -eq $Megabase -or $NoMegabase))) {
+            $result[$path] = 'Skipped by scan options.'
+            if ($null -ne $Megabase) { $Megabase[$path] = 'Skipped by scan options.' }
+            continue
+        }
+        $stream = $sha256 = $sha512 = $sha1 = $null
         try {
             $file = Get-Item -LiteralPath $path -Force
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Not a regular file' }
             $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
-            if ($stream.Length -gt $byteBudget) { $result[$path] = 'Skipped after reaching the hashing byte limit.'; continue }
-            $byteBudget -= $stream.Length
             $sha256 = [Security.Cryptography.SHA256]::Create()
             $sha512 = [Security.Cryptography.SHA512]::Create()
+            if ($null -ne $Megabase -and -not $NoMegabase) { $sha1 = [Security.Cryptography.SHA1]::Create() }
             $buffer = [byte[]]::new(65536)
             $remaining = $stream.Length
             while ($remaining -gt 0 -and ($count = $stream.Read($buffer, 0, [int][Math]::Min($remaining, $buffer.Length))) -gt 0) {
                 [void]$sha256.TransformBlock($buffer, 0, $count, $null, 0)
                 [void]$sha512.TransformBlock($buffer, 0, $count, $null, 0)
+                if ($sha1) { [void]$sha1.TransformBlock($buffer, 0, $count, $null, 0) }
                 $remaining -= $count
             }
             [void]$sha256.TransformFinalBlock($buffer, 0, 0)
             [void]$sha512.TransformFinalBlock($buffer, 0, 0)
             $original = [BitConverter]::ToString($sha256.Hash).Replace('-', '')
-            if ($remaining -or $stream.ReadByte() -ne -1 -or $original -ine $archive.Sha256) {
+            if ($remaining -or $stream.ReadByte() -ne -1 -or ($archive.Sha256 -and $original -ine $archive.Sha256)) {
                 $result[$path] = 'Skipped because the file no longer matched the scan hash.'
                 continue
             }
             $byHash[$path] = [BitConverter]::ToString($sha512.Hash).Replace('-', '').ToLowerInvariant()
+            if ($sha1) {
+                [void]$sha1.TransformFinalBlock($buffer, 0, 0)
+                $sha1ByPath[$path] = [BitConverter]::ToString($sha1.Hash).Replace('-', '').ToLowerInvariant()
+            }
         } catch {
             $result[$path] = 'Unavailable because the file could not be verified.'
         } finally {
             if ($stream) { $stream.Dispose() }
             if ($sha256) { $sha256.Dispose() }
             if ($sha512) { $sha512.Dispose() }
+            if ($sha1) { $sha1.Dispose() }
         }
     }
-    $hashes = @($byHash.Values | Sort-Object -Unique)
+    $hashes = @(if (-not $NoModrinth) { $byHash.Values | Sort-Object -Unique })
     for ($offset = 0; $offset -lt $hashes.Count; $offset += 50) {
         $batch = @($hashes | Select-Object -Skip $offset -First 50)
         try {
@@ -1312,9 +1320,56 @@ function Get-ModrinthReleaseEvidence([object[]]$Archives) {
     }
     foreach ($path in $byHash.Keys) {
         $status = $releaseByHash[$byHash[$path]]
-        $result[$path] = if ($status) { $status } else { 'Skipped after a Modrinth request failed.' }
+        $result[$path] = if ($NoModrinth) { 'Skipped by scan options.' } elseif ($status) { $status } else { 'Skipped after a Modrinth request failed.' }
+    }
+    if ($null -ne $Megabase -and -not $Offline) {
+        $megabaseResults = if (-not $NoMegabase -and $sha1ByPath.Count) { Get-MegabaseHashEvidence @($sha1ByPath.Values | Sort-Object -Unique) }
+        foreach ($path in $result.Keys) {
+            $Megabase[$path] = if ($NoMegabase) { 'Skipped by scan options.' }
+                elseif ($sha1ByPath.ContainsKey($path) -and $megabaseResults[$sha1ByPath[$path]]) { $megabaseResults[$sha1ByPath[$path]] }
+                else { 'Lookup unavailable.' }
+        }
     }
     return $result
+}
+
+function Get-MegabaseHashEvidence([string[]]$Hashes) {
+    $results = @{}
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(5)
+    $client.MaxResponseContentBufferSize = 64KB
+    [void]$client.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'raincakecat/rain-check')
+    try {
+        for ($offset = 0; $offset -lt $Hashes.Count; $offset += 12) {
+            $pending = @{}
+            foreach ($hash in ($Hashes | Select-Object -Skip $offset -First 12)) {
+                if ($hash -cmatch '^[a-f0-9]{40}$') { $pending[$hash] = $client.GetAsync("https://megabase.vercel.app/api/query?hash=$hash") }
+            }
+            $unavailable = 0
+            foreach ($hash in $pending.Keys) {
+                $response = $null
+                try {
+                    $response = $pending[$hash].GetAwaiter().GetResult()
+                    if (-not $response.IsSuccessStatusCode) { throw 'HTTP error' }
+                    $info = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+                    if ($info.error -eq $true -and $info.message -eq 'Mod not found') {
+                        $results[$hash] = 'No database match.'
+                    } elseif (($null -eq $info.error -or $info.error -eq $false) -and $info.data.name -is [string] -and $info.data.name.Trim()) {
+                        $name = $info.data.name -replace '[\p{C}|]', ' '
+                        $results[$hash] = 'SHA-1 database match (' + $name.Substring(0,[Math]::Min(100,$name.Length)) + ').'
+                    } else { throw 'Unexpected response' }
+                } catch {
+                    $unavailable++
+                    $results[$hash] = 'Lookup unavailable.'
+                } finally { if ($response) { $response.Dispose() } }
+            }
+            if ($unavailable -eq $pending.Count) { break }
+        }
+    } finally { $client.Dispose() }
+    return $results
 }
 
 function Wait-ScanProcess($Process,[int]$Timeout,[int]$Percent,[string]$Activity) {
@@ -2436,10 +2491,26 @@ button:hover { background: var(--hover); }
                     $details = "${ids}Instance: $($mod.Root)`nPath: $($mod.File)"
                     $details += "`nCurrent instance: $($activity.CurrentEvidence)`nLast seen in logs: $($activity.LastSeen)"
                     if ($activity.LastSource) { $details += "`n$($activity.LastSource)" }
+                    foreach ($provider in 'Modrinth','Megabase') {
+                        $catalog = $Evidence[$provider]
+                        if ($catalog -and $catalog.ContainsKey($mod.File)) { $details += "`n${provider}: $($catalog[$mod.File])" }
+                    }
                     '<details data-filter-row data-category="{0}"><summary>{1}<small class="mod-activity">Current instance: {2} | Last seen in logs: {3}</small></summary><pre>{4}</pre>' -f
                         $category, (& $encode $summary), (& $encode $activity.Current), (& $encode $activity.LastSeen), (& $encode $details)
                     if ($flagged) { '<p><a href="#{0}">View finding {0}</a></p>' -f (& $encode $finding.Id) }
                     '</details>'
+                }
+            }
+            if ($Evidence.Modrinth) {
+                $instancePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                foreach ($mod in $Evidence.Mods) { [void]$instancePaths.Add($mod.File) }
+                $loose = @($Evidence.Modrinth.Keys | Where-Object { -not $instancePaths.Contains($_) } | Sort-Object)
+                if ($loose.Count) {
+                    '<details><summary>Other discovered JARs ({0})</summary><pre>' -f $loose.Count
+                    foreach ($path in $loose) {
+                        & $encode "$path`nModrinth: $($Evidence.Modrinth[$path])`nMegabase: $($Evidence.Megabase[$path])`n`n"
+                    }
+                    '</pre></details>'
                 }
             }
             '</section>'
@@ -9078,7 +9149,8 @@ namespace RainCheck {
     }
     if ($InspectJar) {
         if ($moduleWorker) { $moduleWorker.Dispose() }
-        $release = Get-ModrinthReleaseEvidence @(@{ Path = $jarToInspect.FullName; Sha256 = $diagnosticHash })
+        $megabaseEvidence = @{}
+        $release = Get-ModrinthReleaseEvidence @(@{ Path = $jarToInspect.FullName; Sha256 = $diagnosticHash }) $megabaseEvidence
         $detail = @(
             "$productName | JAR inspection"
             $buildDescription
@@ -9087,6 +9159,7 @@ namespace RainCheck {
             if ($diagnosticHash) { "File SHA-256: $diagnosticHash" }
             else { 'File SHA-256 unavailable.' }
             "Modrinth: $($release[$jarToInspect.FullName])"
+            "Megabase: $($megabaseEvidence[$jarToInspect.FullName])"
             if ($diagnosticOpened) { 'Archive checked for catalog matches, metadata, class behavior, and supported bundles.' }
             elseif ($verifiedPublisherFiles.Count) { 'Exact publisher reference matched.' }
             else { 'Archive inspection incomplete. See read issues.' }
@@ -11518,7 +11591,11 @@ try {
             @{ Path = $path; Sha256 = $archiveFingerprints[$path] }
         }
     })
-    $modrinthEvidence = Get-ModrinthReleaseEvidence $reviewedJars
+    $megabaseEvidence = @{}
+    $verificationPaths = @($reviewedJars | ForEach-Object Path) + @($files.Keys | Where-Object { $_ -match '\.jar(?:\.disabled)?$' })
+    $modrinthEvidence = Get-ModrinthReleaseEvidence @(foreach ($path in ($verificationPaths | Sort-Object -Unique)) {
+        @{Path=$path; Sha256=$archiveFingerprints[$path]}
+    }) $megabaseEvidence
     $curseForgeReferenceIds = @{}
     if ($CurseForgeReferences -and -not $Offline) {
         try {
@@ -11834,6 +11911,11 @@ try {
             $buildDescription
         }
         "Catalog SHA-256: $catalogFingerprint"
+        if ($verificationPaths.Count) {
+            $modrinthMatches = @($modrinthEvidence.Values -like 'Exact release match*').Count
+            $megabaseMatches = @($megabaseEvidence.Values -like 'SHA-1 database match*').Count
+            "JAR release checks: $($modrinthEvidence.Count) paths | Modrinth matches: $modrinthMatches | Megabase matches: $megabaseMatches | See Mods in the HTML report."
+        }
         foreach ($instancePid in ($liveInstances.Keys | Sort-Object)) {
             $game = $liveInstances[$instancePid]
             $version = if ($game.Version) { $game.Version } else { 'unknown' }
@@ -11888,6 +11970,7 @@ try {
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
             if ($modrinthEvidence.ContainsKey($file)) { "  Modrinth: $($modrinthEvidence[$file])" }
+            if ($megabaseEvidence.ContainsKey($file)) { "  Megabase: $($megabaseEvidence[$file])" }
             if ($curseForgeEvidence.ContainsKey($file)) { "  CurseForge: $($curseForgeEvidence[$file])" }
             if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
@@ -12418,6 +12501,8 @@ try {
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
             Mods = $inventory
+            Modrinth = $modrinthEvidence
+            Megabase = $megabaseEvidence
             Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
             Watch = $liveWatch
             Timeline = @(Get-ReportTimelineEntries); TimelineCount = $timeline.Count
@@ -12848,6 +12933,8 @@ if ($Combined) {
     Save-ScanReport $title $report $consoleDetails $liveInstances -HtmlEvidence @{
         Current = $currentModSummary; Findings = $htmlFindings; Accounts = $accountReport
         Mods = $inventory
+        Modrinth = $modrinthEvidence
+        Megabase = $megabaseEvidence
         Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
         Watch = $liveWatch
         Timeline = @(Get-ReportTimelineEntries); TimelineCount = $timeline.Count
