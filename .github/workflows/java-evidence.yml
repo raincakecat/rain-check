@@ -30,6 +30,7 @@ jobs:
         run: |
           ./tests/Test-Portable.ps1
           ./tests/Test-Modrinth.ps1
+          ./tests/Test-GuideEvidence.ps1
 
   evidence:
     runs-on: windows-latest
@@ -48,6 +49,7 @@ jobs:
           .\tests\Test-JavaEvidence.ps1
           .\tests\Test-SessionEvidence.ps1
           .\tests\Test-Modrinth.ps1
+          .\tests\Test-GuideEvidence.ps1
       - name: Test PowerShell 7
         shell: pwsh
         run: .\tests\Test-JavaEvidence.ps1

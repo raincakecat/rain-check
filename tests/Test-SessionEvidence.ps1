@@ -126,6 +126,11 @@ try {
     if ($PSVersionTable.PSEdition -eq 'Desktop') { $streamWrite.Encoding = 'Byte' }
     else { $streamWrite.AsByteStream = $true }
     Set-Content @streamWrite
+    $benignJar = Join-Path $mods 'neutral-stream-fixture.jar'
+    [IO.File]::WriteAllBytes($benignJar, $streamFixture)
+    $streamWrite.LiteralPath = $benignJar
+    $streamWrite.Stream = 'neutral-archive-stream'
+    Set-Content @streamWrite
     $sha = (Get-FileHash -LiteralPath $first -Algorithm SHA256).Hash
     $pcaOnly = Join-Path $mods 'pca-only-fixture.exe'
     [IO.File]::WriteAllText($pcaOnly,'Harmless PCA-only fixture')
@@ -382,7 +387,8 @@ try {
         "Scheduled task updated | \Fixture\ChangedTask | $first | Security event 4702 | Record 7402",
         "BAM registry value deleted | $first | Security event 4657 | Record 7404",
         "Scheduled task updated | \Fixture\MacroTask | $(Join-Path $macros 'real-keyboard.ahk') | Security event 4702 | Record 7407",
-        'Download metadata | Zone 3 | Provider: Modrinth', 'fixture-archive | 22 bytes | ZIP header in NTFS stream (review only)') {
+        'Download metadata | Zone 3 | Provider: Modrinth', 'fixture-archive | 22 bytes | ZIP header in NTFS stream (review only)',
+        'neutral-stream-fixture.jar | neutral-archive-stream | 22 bytes | ZIP header in NTFS stream (review only)') {
         if (-not $report.Contains($value)) { throw "Missing SS-Utils evidence: $value" }
     }
     if ($report -match 'UnrelatedUpdate|Record 740[56]|ignored-task-secret|zone-fixture-secret|cdn\.modrinth\.com/file') {

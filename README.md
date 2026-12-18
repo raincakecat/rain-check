@@ -44,6 +44,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | --- | --- |
 | `-Offline` | Skip internet lookups and downloaded analyzers. Findings that rely on those checks may be missing. |
 | `-NoModrinth` | Skip Modrinth release lookups while keeping other online checks enabled. |
+| `-CurseForgeReferences "D:\Review\curseforge.csv"` | Supply reviewed JAR SHA-256 and CurseForge FileId pairs. Set `RAIN_CHECK_CURSEFORGE_API_KEY` to check those releases and eligible Windows download references. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |

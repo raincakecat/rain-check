@@ -4,6 +4,7 @@ param(
     [string]$MinecraftDirectory,
     [switch]$Offline,
     [switch]$NoModrinth,
+    [string]$CurseForgeReferences,
     [switch]$FullScan,
     [switch]$Combined,
     [switch]$CheatScan,
@@ -882,6 +883,26 @@ function Get-ServiceHistory([datetime]$Since, [datetime]$TestWindow) {
         else { $auditCoverage = 'Security log unavailable' }
     }
     "Security audit log clear history: $auditCoverage"
+    foreach ($spec in @(
+        @{LogName='System';ProviderName='Service Control Manager';Id=7036;StartTime=$TestWindow}
+        @{LogName='Security';ProviderName='Microsoft-Windows-Security-Auditing';Id=4616;StartTime=$TestWindow}
+    )) {
+        $source = "$($spec.LogName) | $($spec.ProviderName) | event $($spec.Id)"
+        try {
+            $rows = @(Get-WinEvent -FilterHashtable $spec -MaxEvents 256 -ErrorAction Stop)
+            $shown = 0
+            foreach ($event in $rows) {
+                if (-not $event.TimeCreated -or $event.ProviderName -ne $spec.ProviderName -or $event.Id -ne $spec.Id) { continue }
+                $detail = Get-SessionContextDetail ([xml]$event.ToXml()) $event.Id $displayNames $tracked
+                if (-not $detail) { continue }
+                Add-Timeline $event.TimeCreated $detail.Kind $detail.Subject $source
+                if ($shown++ -lt 6) { "$(Format-LocalTimestamp $event.TimeCreated) | $($detail.Subject) | $source" }
+            }
+            if ($shown -gt 6 -or $rows.Count -eq 256) { "Match-window $($spec.Id) history limited (showing up to six records; read cap 256)." }
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { "Match-window history unavailable | $source" }
+        }
+    }
     $changes | Select-Object -First 60
     if (-not $changes.Count) { 'No tracked startup changes or log clears found in the available System log.' }
     if ($changes.Count -gt 60) { "Showing 60 of $($changes.Count) matching events." }
@@ -907,6 +928,28 @@ function Get-ServiceHistory([datetime]$Since, [datetime]$TestWindow) {
         }
     }
     'Service settings and log gaps describe evidence coverage. They do not establish why a change was made.'
+}
+
+function Get-SessionContextDetail([xml]$EventXml, [int]$Id, [hashtable]$DisplayNames, [string[]]$Tracked) {
+    $fields = @{}
+    foreach ($field in $EventXml.Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+    if ($Id -eq 7036) {
+        if (-not $fields['param1']) { return }
+        $name = $DisplayNames[$fields['param1']]
+        if (-not $name) { $name = $fields['param1'] }
+        if ($name -in $Tracked -and $fields['param2']) {
+            $state = ($fields['param2'] -replace '[\p{C}|]', ' ').Trim()
+            return @{Kind='Service state changed';Subject="$name | $state"}
+        }
+    }
+    if ($Id -eq 4616) {
+        $previous = [datetimeoffset]::MinValue
+        $current = [datetimeoffset]::MinValue
+        if ([datetimeoffset]::TryParse($fields['PreviousTime'], [ref]$previous) -and
+            [datetimeoffset]::TryParse($fields['NewTime'], [ref]$current)) {
+            return @{Kind='System clock changed';Subject="Clock adjusted | $($previous.UtcDateTime.ToString('o')) -> $($current.UtcDateTime.ToString('o'))"}
+        }
+    }
 }
 
 function Read-LocalShortcutTarget([byte[]]$Bytes) {
@@ -945,6 +988,37 @@ function Read-LocalShortcutTarget([byte[]]$Bytes) {
         return $segments[0]
     }
     $segments[0].TrimEnd('\') + '\' + $segments[1].TrimStart('\')
+}
+
+function Read-JumpListShortcutTargets([byte[]]$Bytes) {
+    if ($Bytes.Length -gt 512KB -or $Bytes.Length -lt 104) { return }
+    $marker = [Text.Encoding]::Latin1
+    if (-not $marker) { $marker = [Text.Encoding]::GetEncoding(28591) }
+    $content = $marker.GetString($Bytes)
+    $header = $marker.GetString([byte[]](76,0,0,0,1,20,2,0,0,0,0,0,192,0,0,0,0,0,0,70))
+    $offset = 0
+    for ($index = 0; $index -lt 32; $index++) {
+        $found = $content.IndexOf($header, $offset, [StringComparison]::Ordinal)
+        if ($found -lt 0) { break }
+        $offset = $found + $header.Length
+        $length = [Math]::Min(16KB, $Bytes.Length - $found)
+        $buffer = [byte[]]::new($length)
+        [Array]::Copy($Bytes, $found, $buffer, 0, $length)
+        Read-LocalShortcutTarget $buffer
+    }
+}
+
+function Test-RelevantShortcutTarget([string]$Path, [hashtable]$Findings, [string[]]$Roots, [string]$CatalogNames) {
+    if (-not $Path -or $Path -notmatch '^[A-Z]:\\' -or $Path -match '(?:^|\\)\.{1,2}(?:\\|$)') { return $false }
+    if ($Findings.ContainsKey($Path)) { return $true }
+    $leaf = ($Path -split '\\')[-1]
+    if ($CatalogNames -and $leaf -match $CatalogNames) { return $true }
+    if ($leaf -notmatch '\.jar(?:\.disabled)?$') { return $false }
+    foreach ($root in $Roots) {
+        $mods = $root.TrimEnd('\','/') + '\mods\'
+        if ($Path.StartsWith($mods, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
 }
 
 function Get-MinecraftCrashEvidence([string[]]$Roots, [datetime]$Since) {
@@ -1364,6 +1438,82 @@ function Format-DownloadProvenance([string[]]$Lines) {
     $provider = @($hosts['HostUrl'],$hosts['ReferrerUrl'] | Where-Object { $_ } | Select-Object -Unique) -join ', '
     if (-not $provider) { $provider = 'unrecognized or absent' }
     "Download metadata | Zone $zone | Provider: $provider (recorded by Windows)"
+}
+
+function Get-CurseForgeDownloadId([string[]]$Lines) {
+    foreach ($line in $Lines) {
+        if ($line -notmatch '^\s*(?:HostUrl|ReferrerUrl)\s*=\s*(.{1,2048})$') { continue }
+        $url = $null
+        if (-not [uri]::TryCreate($Matches[1], [UriKind]::Absolute, [ref]$url) -or $url.Scheme -ne 'https') { continue }
+        if ($url.Host -in 'curseforge.com','www.curseforge.com' -and $url.AbsolutePath -match '^/minecraft/[^/]+/[^/]+/files/([1-9]\d{0,8})/?$') {
+            return $Matches[1]
+        }
+        if ($url.Host -in 'edge.forgecdn.net','media.forgecdn.net','mediafilez.forgecdn.net' -and
+            $url.AbsolutePath -match '^/files/([1-9]\d{0,5})/(\d{1,3})/[^/]+$') {
+            return $Matches[1] + ([int]$Matches[2]).ToString('D3')
+        }
+    }
+}
+
+function Get-CurseForgeReleaseEvidence([object[]]$Archives, [string]$ApiKey) {
+    $result = @{}
+    $candidates = @($Archives | Where-Object { $_.Id -match '^[1-9]\d{0,8}$' } | Select-Object -First 30)
+    if (-not $candidates.Count -or $Offline) { return $result }
+    $response = $null
+    if ($ApiKey) {
+        try {
+            $ids = @($candidates.Id | Sort-Object -Unique | ForEach-Object { [int]$_ })
+            $response = Invoke-RestMethod -UseBasicParsing -Method Post -TimeoutSec 5 -MaximumRedirection 0 -ErrorAction Stop `
+                -Uri 'https://api.curseforge.com/v1/mods/files' -Headers @{'x-api-key'=$ApiKey} -ContentType 'application/json' `
+                -Body (@{fileIds=$ids} | ConvertTo-Json -Compress)
+        } catch {}
+    }
+    $remaining = 128MB
+    foreach ($item in $candidates) {
+        if (-not $ApiKey) { $result[$item.Path] = "Release $($item.Id) referenced (API key unavailable)."; continue }
+        if (-not $response) { $result[$item.Path] = 'Lookup unavailable.'; continue }
+        $release = $response.data | Where-Object { [string]$_.id -ceq [string]$item.Id -and $_.gameId -eq 432 } | Select-Object -First 1
+        $expected = $release.hashes | Where-Object { $_.algo -eq 1 -and $_.value -match '^[a-f0-9]{40}$' } | Select-Object -First 1
+        if (-not $expected) { $result[$item.Path] = "Release $($item.Id) has no usable SHA-1."; continue }
+        $stream = $null
+        try {
+            $file = Get-Item -LiteralPath $item.Path -Force
+            if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsupported file' }
+            $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+            $length = $stream.Length
+            if ($length -gt $remaining) { $result[$item.Path] = 'Skipped after reaching the hashing limit.'; continue }
+            $remaining -= $length
+            if (-not $item.Sha256 -or (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $item.Sha256) {
+                $result[$item.Path] = 'Skipped because the file no longer matched the scan hash.'
+                continue
+            }
+            $stream.Position = 0
+            $hash = (Get-FileHash -InputStream $stream -Algorithm SHA1).Hash
+            $result[$item.Path] = if ($hash -ieq $expected.value -and $length -eq $release.fileLength) {
+                "Published release $($item.Id) matched by SHA-1 and size."
+            } else { "File differs from referenced release $($item.Id)." }
+        } catch { $result[$item.Path] = 'Local file could not be verified.' }
+        finally { if ($stream) { $stream.Dispose() } }
+    }
+    return $result
+}
+
+function Get-PuloverMacroDetails([string]$Text) {
+    $groups = @([regex]::Split($Text, '(?im)(?=^\uFEFF?\[PMC Code v[\d.]+\]\|)') | Select-Object -First 24)
+    foreach ($group in $groups) {
+        if ($group -notmatch '(?i)^\uFEFF?\[PMC Code v[\d.]+\]\|([^|\r\n]*)\|([^|\r\n]*)\|') { continue }
+        $binds = @($Matches[1],$Matches[2] | Where-Object { $_ -match '^[+!^#~*$<>]*[A-Za-z0-9_]{1,24}$' } | Select-Object -Unique)
+        $steps = @(foreach ($line in ($group -split '\r?\n' | Select-Object -First 1024)) {
+            if ($line -match '(?i)^\d+\|[^|]*\|[^|]*\|\d+\|(\d{1,8})\|(Click|MouseClick|Send(?:Input|Event|Play|Raw)?|ControlSend(?:Raw)?|Sleep)\|') {
+                $action = $Matches[2]
+                if ($action -eq 'Sleep') { "$action $($Matches[1]) ms" } else { $action }
+            }
+        })
+        if (@($steps -notmatch '^Sleep ').Count -lt 2) { continue }
+        $binding = if ($binds.Count) { ' | Saved bind: ' + ($binds -join ', ') } else { '' }
+        'Pulover Macro Creator saved input sequence' + $binding + ' | ' + (($steps | Select-Object -First 10) -join ' -> ') +
+            $(if ($steps.Count -gt 10) { ' ...' } else { '' })
+    }
 }
 
 function Merge-BanLogCopies($Records) {
@@ -6757,6 +6907,7 @@ namespace RainCheck {
     $incompleteDeclaredBundles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $archiveFingerprints = @{}
     $downloadProvenance = @{}
+    $curseForgeIds = @{}
     $archiveCodeContexts = @{}
     $changedSourceFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $mojangManifest = @{ Attempted = $false; Versions = @{}; Clients = @{} }
@@ -7817,6 +7968,7 @@ namespace RainCheck {
         $DownloadsDirectory
         [Environment]::GetFolderPath('DesktopDirectory')
         if ([Environment]::GetFolderPath('MyDocuments')) { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AutoHotkey' }
+        if ($env:APPDATA) { Join-Path $env:APPDATA 'MacroCreator'; Join-Path $env:APPDATA 'MacroGamer' }
         foreach ($root in $roots) { $root; Join-Path $root 'macros'; Join-Path $root 'config' }
     ) | Where-Object { $_ } | Sort-Object -Unique
     $macroCandidates = @(
@@ -7824,7 +7976,7 @@ namespace RainCheck {
         foreach ($folder in $macroFolders) {
             try {
                 if (Test-Path -LiteralPath $folder -PathType Container) {
-                    Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.au3','.lua','.xml' | Select-Object -ExpandProperty FullName
+                    Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.au3','.lua','.xml','.pmc','.mgi','.mg' | Select-Object -ExpandProperty FullName
                 }
             } catch { $issues.Add("Macro scripts could not be listed: $folder") }
         }
@@ -7841,6 +7993,17 @@ namespace RainCheck {
             $script = Get-Item -LiteralPath $scriptPath
             if ($script.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $macroFiles.Add($script.FullName)) { continue }
             if ($script.Length -gt 256KB) { $issues.Add("Macro script skipped above 256 KiB: $($script.FullName)"); continue }
+            if ($script.Extension -in '.mgi','.mg') {
+                if ((Split-Path -Leaf $script.DirectoryName) -eq 'MacroGamer') {
+                    Add-MacroEvidence $script 'MacroGamer profile candidate (extension and location only; actions and binding unverified).'
+                }
+                continue
+            }
+            if ($script.Extension -eq '.pmc') {
+                $details = @(Get-PuloverMacroDetails (Get-Content -LiteralPath $script.FullName -Raw) | Select-Object -First 3)
+                if ($details.Count) { Add-MacroEvidence $script ($details -join ' / ') }
+                continue
+            }
             if ($script.Extension -ieq '.xml') {
                 $settings = [Xml.XmlReaderSettings]::new()
                 $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
@@ -7856,7 +8019,12 @@ namespace RainCheck {
                         $razerInputs = @($razerEvents | Where-Object { $_.SelectSingleNode('KeyEvent[Makecode and State] | MouseEvent[MouseButton or Button]') })
                         $razerDelay = $razerEvents | Where-Object { $_.SelectSingleNode('Delay[number(.) > 0]') } | Select-Object -First 1
                         if ($razerInputs.Count -ge 4 -and $razerDelay) {
-                            Add-MacroEvidence $script "Razer Synapse XML contains $($razerInputs.Count) recorded keyboard or mouse events and a delay."
+                            $sequence = @($razerEvents | ForEach-Object {
+                                if ($_.SelectSingleNode('KeyEvent[Makecode and State]')) { 'Key' }
+                                elseif ($_.SelectSingleNode('MouseEvent[MouseButton or Button]')) { 'Mouse button' }
+                                elseif ($_.SelectSingleNode('Delay[number(.) > 0]')) { 'Delay' }
+                            } | Select-Object -First 10) -join ' -> '
+                            Add-MacroEvidence $script "Razer Synapse saved sequence ($($razerInputs.Count) inputs): $sequence"
                         }
                         foreach ($profile in $document.SelectNodes("//*[local-name()='profile' and namespace-uri()='http://www.logitech.com/Cassandra/2010.1/Profile']")) {
                             foreach ($macro in $profile.SelectNodes(".//*[local-name()='macro']")) {
@@ -10964,9 +11132,17 @@ try {
     $streamEvidence = [Collections.Generic.List[string]]::new()
     $streamTargets = @($suspects.Keys | Sort-Object)
     if ($streamTargets.Count -gt 100) { $issues.Add('Alternate stream checks were capped at 100 flagged files.') }
+    $extraStreams = @($files.Values | Where-Object {
+        $_.File -and -not $suspects.ContainsKey($_.File.FullName) -and
+        ($_.ModRoot -or $_.UnexpectedExtension -or $_.File.Name -match $knownArchiveNames)
+    } | Sort-Object @{Expression={$_.File.LastWriteTimeUtc};Descending=$true} | Select-Object -First 101)
+    if ($extraStreams.Count -gt 100) { $issues.Add('Alternate stream checks were capped at 100 additional Minecraft candidates.') }
+    $streamTargets = @($streamTargets | Select-Object -First 100) + @($extraStreams | Select-Object -First 100 | ForEach-Object {$_.File.FullName})
+    $streamBudget = 32MB
+    $streamReadLimited = $false
     $streamHasher = [Security.Cryptography.SHA256]::Create()
     try {
-        foreach ($path in ($streamTargets | Select-Object -First 100)) {
+        foreach ($path in $streamTargets) {
             if ($path -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
             try {
                 foreach ($streamInfo in (Get-Item -LiteralPath $path -Stream '*')) {
@@ -10975,12 +11151,18 @@ try {
                             $zone = Get-Content -LiteralPath $path -Stream 'Zone.Identifier' -TotalCount 24
                             $origin = Format-DownloadProvenance $zone
                             if ($origin) { $downloadProvenance[$path] = $origin }
+                            $curseId = Get-CurseForgeDownloadId $zone
+                            if ($curseId) { $curseForgeIds[$path] = $curseId }
                         }
                         continue
                     }
                     if ($streamInfo.Stream -eq ':$DATA' -or $streamInfo.Stream -notmatch '^[A-Za-z0-9_. -]{1,128}$') { continue }
                     $label = 'Additional NTFS stream (review only)'
-                    if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB) {
+                    if ($streamInfo.Length -gt 0 -and ($streamInfo.Length -gt 4MB -or $streamInfo.Length -gt $streamBudget)) {
+                        $streamReadLimited = $true
+                    }
+                    if ($streamInfo.Length -gt 0 -and $streamInfo.Length -le 4MB -and $streamInfo.Length -le $streamBudget) {
+                        $streamBudget -= $streamInfo.Length
                         $readStream = @{LiteralPath=$path;Stream=$streamInfo.Stream;TotalCount=4194305;ReadCount=0}
                         if ($PSVersionTable.PSEdition -eq 'Desktop') { $readStream.Encoding = 'Byte' }
                         else { $readStream.AsByteStream = $true }
@@ -10998,11 +11180,15 @@ try {
                             if ($signatures.ContainsKey($digest)) { $label = "Exact catalog hash in stream ($($signatures[$digest].Name))" }
                         }
                     }
-                    $streamEvidence.Add("$path | $($streamInfo.Stream) | $($streamInfo.Length) bytes | $label | Observed $(Format-LocalTimestamp (Get-Date))")
+                    if ($suspects.ContainsKey($path) -or $label -ne 'Additional NTFS stream (review only)') {
+                        if ($streamEvidence.Count -lt 40) { $streamEvidence.Add("$path | $($streamInfo.Stream) | $($streamInfo.Length) bytes | $label | Observed $(Format-LocalTimestamp (Get-Date))") }
+                    }
                 }
             } catch { $issues.Add("NTFS streams could not be read: $path") }
         }
     } finally { $streamHasher.Dispose() }
+    if ($streamReadLimited) { $issues.Add('One or more alternate streams exceeded the read limits.') }
+    if ($streamEvidence.Count -eq 40) { $issues.Add('Alternate stream results reached the 40-row report limit.') }
     }
     $postLaunchChanges = @{}
     $hardLinksByPath = @{}
@@ -11023,7 +11209,10 @@ try {
             } | Sort-Object At -Descending | Select-Object -First 20)
         }
         $changesByPath = @{}
-        foreach ($change in $journalChanges) {
+        foreach ($change in ($history | Where-Object {
+            $_.Source -in 'NTFS USN Journal','Imported file history' -and
+            $_.Action -match '(?i)renam|(?:previous|new) name recorded|delet|creat|replac|overwrit|truncat|data (?:extend|writ)'
+        })) {
             foreach ($path in @($change.Path,$change.PreviousPath) | Where-Object { $_ -and $suspects.ContainsKey($_) } | Select-Object -Unique) {
                 if (-not $changesByPath.ContainsKey($path)) { $changesByPath[$path] = [Collections.Generic.List[object]]::new() }
                 $changesByPath[$path].Add($change)
@@ -11038,6 +11227,15 @@ try {
             $launchRows = @($launchesByPath[$path])
             if ($jvmArchiveLoads[$path].At) {
                 $launchRows += [pscustomobject]@{ At=$jvmArchiveLoads[$path].At; Path=$path; Source='JVM class-load log' }
+            }
+            $modAtPath = $inventoryByFile[$path]
+            if ($modAtPath) {
+                foreach ($modId in $modAtPath.Ids) {
+                    $record = $loaderRecords["$($modAtPath.Root)|$modId"]
+                    if ($record.SeenAt) { $launchRows += [pscustomobject]@{
+                        At=$record.SeenAt; Path=$path; Source="Loader listed ID $modId in $($record.Source) ($($record.DateSource); file bytes unverified)"
+                    } }
+                }
             }
             $match = Get-PostLaunchFileChange $path $launchRows @($changesByPath[$path].ToArray())
             if ($match) { $postLaunchChanges[$path] = $match }
@@ -11074,7 +11272,7 @@ try {
     }
     $scanIssues = @($issues | Sort-Object -Unique)
     $recentShortcutEvidence = [Collections.Generic.List[string]]::new()
-    if ($windowsHost -and $findingPaths.Count) {
+    if ($windowsHost) {
         try {
             $recent = Get-Item -LiteralPath ([Environment]::GetFolderPath('Recent')) -ErrorAction Stop
             if ($recent.PSIsContainer -and -not ($recent.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -11085,11 +11283,31 @@ try {
                     try {
                         $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($shortcut.FullName))
                         $target = Read-LocalShortcutTarget $reader.ReadBytes(131073)
-                        if ($target -and $findingPaths -contains $target) {
+                        if (Test-RelevantShortcutTarget $target $suspects $roots "$knownArchiveNames|$standaloneNames") {
                             $recentShortcutEvidence.Add("Shell shortcut target | $target | Shortcut modified $(Format-LocalTimestamp $shortcut.LastWriteTime) | $($shortcut.FullName)")
                             if ($recentShortcutEvidence.Count -ge 16) { break }
                         }
                     } catch {} finally { if ($reader) { $reader.Dispose() } }
+                }
+            }
+            foreach ($folderName in 'CustomDestinations','AutomaticDestinations') {
+                if ($recentShortcutEvidence.Count -ge 24) { break }
+                $folder = Get-Item -LiteralPath (Join-Path $recent.FullName $folderName) -ErrorAction SilentlyContinue
+                if (-not $folder -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                foreach ($list in (Get-ChildItem -LiteralPath $folder.FullName -File -Filter ('*.' + $folderName + '-ms') -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -le 512KB -and $_.LastWriteTime -ge $since -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                    Sort-Object LastWriteTime -Descending | Select-Object -First 12)) {
+                    try {
+                        $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($list.FullName))
+                        try { $bytes = $reader.ReadBytes(524289) } finally { $reader.Dispose() }
+                        foreach ($target in (Read-JumpListShortcutTargets $bytes | Select-Object -Unique)) {
+                            if (Test-RelevantShortcutTarget $target $suspects $roots "$knownArchiveNames|$standaloneNames") {
+                                $recentShortcutEvidence.Add("Jump List embedded shortcut | $target | Container modified $(Format-LocalTimestamp $list.LastWriteTime) | $($list.FullName)")
+                                if ($recentShortcutEvidence.Count -ge 24) { break }
+                            }
+                        }
+                    } catch {}
+                    if ($recentShortcutEvidence.Count -ge 24) { break }
                 }
             }
         } catch {}
@@ -11294,12 +11512,29 @@ try {
         $paths = @($findingGroups[$index].Group | Sort-Object)
         [pscustomobject]@{ Id=('F{0:D3}' -f ($index + 1)); Paths=$paths }
     })
-    $modrinthEvidence = Get-ModrinthReleaseEvidence @(foreach ($block in $findingBlocks) {
+    $reviewedJars = @(foreach ($block in $findingBlocks) {
         $path = $block.Paths[0]
         if ($inventoryByFile[$path] -or $path -match '\.jar(?:\.disabled)?$') {
             @{ Path = $path; Sha256 = $archiveFingerprints[$path] }
         }
     })
+    $modrinthEvidence = Get-ModrinthReleaseEvidence $reviewedJars
+    $curseForgeReferenceIds = @{}
+    if ($CurseForgeReferences -and -not $Offline) {
+        try {
+            $referenceFile = Get-Item -LiteralPath $CurseForgeReferences
+            if ($referenceFile.PSIsContainer -or $referenceFile.Length -gt 128KB) { throw 'Unsupported reference file' }
+            foreach ($row in (Import-Csv -LiteralPath $referenceFile.FullName)) {
+                if ($row.SHA256 -match '^[a-f0-9]{64}$' -and $row.FileId -match '^[1-9]\d{0,8}$') {
+                    $curseForgeReferenceIds[$row.SHA256] = $row.FileId
+                }
+            }
+        } catch { $issues.Add('CurseForge reference CSV could not be read.') }
+    }
+    $curseForgeEvidence = Get-CurseForgeReleaseEvidence @(foreach ($item in $reviewedJars) {
+        $id = if ($item.Sha256 -and $curseForgeReferenceIds[$item.Sha256]) { $curseForgeReferenceIds[$item.Sha256] } else { $curseForgeIds[$item.Path] }
+        if ($id) { @{Path=$item.Path; Sha256=$item.Sha256; Id=$id} }
+    }) $env:RAIN_CHECK_CURSEFORGE_API_KEY
     function Format-Overlap($Row) {
         if ($Row.To) { "Overlapped Minecraft | $(Format-LocalTimestamp $Row.From) to $(Format-LocalTimestamp $Row.To)" }
         else { 'Session overlap unknown (missing process endpoint)' }
@@ -11653,6 +11888,7 @@ try {
             if ($javaArchivePaths.ContainsKey($file)) { "  Live Java reference: $($javaArchivePaths[$file].Role)" }
             if ($archiveFingerprints.ContainsKey($file)) { "  Scan SHA-256: $($archiveFingerprints[$file])" }
             if ($modrinthEvidence.ContainsKey($file)) { "  Modrinth: $($modrinthEvidence[$file])" }
+            if ($curseForgeEvidence.ContainsKey($file)) { "  CurseForge: $($curseForgeEvidence[$file])" }
             if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $latest = if ($mod) {
