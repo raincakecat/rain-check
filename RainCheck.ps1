@@ -33,10 +33,12 @@ param(
     [string]$JfrRecording,
     [switch]$NoBamPrompt,
     [switch]$NoPrefetchPrompt,
+    [switch]$NoAdminPrompt,
     [switch]$ShowAllSkippedArchives,
     [switch]$ShowCoverageDetails,
     [switch]$ShowGenericReviewDetails,
     [ValidatePattern('^[a-f0-9]{40}$')] [string]$ScannerCommit,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')] [string]$ExpectedScannerSha256,
     [switch]$OpenDownloads,
     [string]$DownloadsDirectory,
     [ValidateCount(2,2)] [string[]]$CompareReports,
@@ -1176,6 +1178,85 @@ if ([bool]$NativeFlossTool -ne [bool]$NativeFlossSha256) { throw 'Supply both -N
 if ($NativeFlossTool -and -not ($Combined -or $CheatScan -or $InspectNativeFile)) { throw 'Use -NativeFlossTool with -Combined, -CheatScan or -InspectNativeFile.' }
 if ($NativeModuleHistory -and -not ($Combined -or $CheatScan)) { throw 'Use -NativeModuleHistory with -Combined or -CheatScan.' }
 $singleFileReview = $InspectJar -or $InspectNativeFile
+$elevationStatus = ''
+function Start-AdministratorScan([string]$Path, [string]$OriginalSid, [System.Collections.IDictionary]$Parameters) {
+    $options = @{}
+    foreach ($name in $Parameters.Keys) {
+        $value = $Parameters[$name]
+        if ($value -is [Management.Automation.SwitchParameter]) { $value = [bool]$value }
+        $options[$name] = $value
+    }
+    $options.NoAdminPrompt = $true
+    $request = @{
+        Path = $Path
+        Location = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
+        Sid = $OriginalSid
+        Hash = if ($ExpectedScannerSha256) { $ExpectedScannerSha256 } else { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
+        Options = $options
+    } | ConvertTo-Json -Depth 6 -Compress
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
+    $command = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$request = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__REQUEST__')) | ConvertFrom-Json
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try {
+    if ($identity.User.Value -ne $request.Sid -or
+        -not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 65 }
+} finally { $identity.Dispose() }
+try {
+    $stream = [IO.File]::OpenRead($request.Path)
+    try {
+        if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $request.Hash) { exit 66 }
+        $options = @{}
+        foreach ($property in $request.Options.PSObject.Properties) { $options[$property.Name] = $property.Value }
+        Set-Location -LiteralPath $request.Location
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        & $request.Path @options
+    } finally { $stream.Dispose() }
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+exit 0
+'@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command.Replace('__REQUEST__',$payload)))
+    $exe = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
+    $arguments = '-NoLogo','-NoProfile','-ExecutionPolicy',(Get-ExecutionPolicy),'-EncodedCommand',$encoded
+    Start-Process -FilePath $exe -WorkingDirectory $PSHOME -Verb RunAs -PassThru -ErrorAction Stop -ArgumentList $arguments
+}
+if ($windowsHost -and ($Combined -or $CheatScan) -and -not $singleFileReview -and $interactive -and
+    -not ($NoAdminPrompt -or $NoBamPrompt -or $NoPrefetchPrompt)) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $originalSid = $identity.User.Value
+        $alreadyAdmin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+    if (-not $alreadyAdmin) {
+        Write-Host '  Windows may ask for Administrator access to read protected history. Choose No to continue with standard access.'
+        $administratorProcess = $null
+        try { $administratorProcess = Start-AdministratorScan $PSCommandPath $originalSid $PSBoundParameters }
+        catch {
+            $cause = $_.Exception.GetBaseException()
+            $elevationStatus = if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {
+                'Administrator access declined'
+            } else { 'Administrator launch unavailable' }
+        }
+        if ($administratorProcess) {
+            try {
+                $administratorProcess.WaitForExit()
+                $result = $administratorProcess.ExitCode
+            } finally { $administratorProcess.Dispose() }
+            switch ($result) {
+                0 { return }
+                65 { $elevationStatus = 'Administrator session did not match the current Windows account' }
+                66 { $elevationStatus = 'Administrator launch could not verify the scanner file' }
+                default { throw "The Administrator scan ended with exit code $result." }
+            }
+        }
+        Write-Host "  $elevationStatus. Continuing with standard access."
+    }
+}
 if ($InspectNativeFile) { $FullScan = $false }
 if ($Combined -or $InspectNativeFile) { $CheatScan = $true }
 if ($InspectJar) {
@@ -10640,96 +10721,6 @@ namespace RainCheck {
         [pscustomobject]@{ Candidates=($candidates.Count + $javaCandidates.Count); Records=$records }
     }
 
-    function Read-ProtectedPrefetch([string[]]$ExeNames) {
-        $pipeName = 'RainCheckPrefetch-' + [guid]::NewGuid().ToString('N')
-        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-        try { $user = $identity.User } finally { $identity.Dispose() }
-        $acl = [IO.Pipes.PipeSecurity]::new()
-        foreach ($sid in $user,([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
-            $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($sid,'ReadWrite','Allow'))
-        }
-        $pipe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            [IO.Pipes.NamedPipeServerStream]::new($pipeName,'In',1,'Byte','Asynchronous',0,0,$acl)
-        } else {
-            [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName,'In',1,'Byte','Asynchronous',0,0,$acl)
-        }
-        $filterNames = @($ExeNames | Select-Object -First 256)
-        $json = ConvertTo-Json -InputObject @{ Names=$filterNames; Pattern=$standaloneNames } -Compress
-        while ([Text.Encoding]::UTF8.GetByteCount($json) -gt 4500) {
-            $filterNames = @($filterNames | Select-Object -First ([int]($filterNames.Count / 2)))
-            $json = ConvertTo-Json -InputObject @{ Names=$filterNames; Pattern=$standaloneNames } -Compress
-        }
-        $filters = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
-        # The elevated process can only read matching Prefetch files, and never runs the parser or writes files.
-        $command = @"
-`$ErrorActionPreference = 'Stop'
-`$client = [IO.Pipes.NamedPipeClientStream]::new('.', '$pipeName', 'Out')
-try {
-    `$client.Connect(8000)
-    `$writer = [IO.BinaryWriter]::new(`$client)
-    try {
-        `$filter = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$filters')) | ConvertFrom-Json
-        `$dir = Join-Path ([Environment]::GetFolderPath('Windows')) 'Prefetch'
-        try {
-            `$snapshot = & { $readPrefetchFiles } `$dir ([string[]]`$filter.Names) `$filter.Pattern
-        } catch {
-            `$cause = `$_.Exception.GetBaseException()
-            if (`$cause -is [UnauthorizedAccessException]) { `$writer.Write([int]-1) }
-            elseif (`$cause -is [IO.DirectoryNotFoundException]) { `$writer.Write([int]-2) }
-            else { `$writer.Write([int]-3) }
-            return
-        }
-        `$writer.Write([int]`$snapshot.Candidates)
-        `$writer.Write([int]`$snapshot.Records.Count)
-        foreach (`$row in `$snapshot.Records) {
-            `$writer.Write([string]`$row.Name)
-            `$writer.Write([int]`$row.Bytes.Length)
-            `$writer.Write([byte[]]`$row.Bytes)
-        }
-    } finally { `$writer.Dispose() }
-} finally { `$client.Dispose() }
-"@
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $memory = [IO.MemoryStream]::new()
-        try {
-            $connection = $pipe.WaitForConnectionAsync()
-            $hostPath = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
-            Start-Process -FilePath $hostPath -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
-            if (-not $connection.Wait(10000)) { throw 'The elevated Prefetch reader did not connect.' }
-            $timer = [Diagnostics.Stopwatch]::StartNew()
-            $buffer = New-Object byte[] 65536
-            while ($true) {
-                $remaining = 25000 - [int]$timer.ElapsedMilliseconds
-                if ($remaining -le 0) { throw 'The elevated Prefetch reader timed out.' }
-                $read = $pipe.ReadAsync($buffer,0,$buffer.Length)
-                if (-not $read.Wait($remaining)) { throw 'The elevated Prefetch reader timed out.' }
-                $count = $read.Result
-                if (-not $count) { break }
-                if ($memory.Length + $count -gt 41MB) { throw 'Invalid Prefetch reader output size.' }
-                $memory.Write($buffer,0,$count)
-            }
-            $memory.Position = 0
-            $reader = [IO.BinaryReader]::new($memory)
-            $candidates = $reader.ReadInt32()
-            switch ($candidates) {
-                -1 { throw 'The elevated reader was denied access to the Prefetch folder.' }
-                -2 { throw 'The elevated reader could not find the Prefetch folder.' }
-                -3 { throw 'The elevated reader could not list the Prefetch folder.' }
-            }
-            $count = $reader.ReadInt32()
-            if ($count -lt 0 -or $count -gt 288 -or $candidates -lt $count) { throw 'Invalid Prefetch reader record count.' }
-            $records = @(for ($i=0; $i -lt $count; $i++) {
-                $name = $reader.ReadString()
-                $size = $reader.ReadInt32()
-                if ($name -notmatch '^[^\\/:\p{C}|]+\.exe-[a-f0-9]{8}\.pf$' -or $size -lt 1 -or $size -gt 4MB) { throw 'Invalid Prefetch reader record.' }
-                $bytes = $reader.ReadBytes($size)
-                if ($bytes.Length -ne $size) { throw 'Incomplete Prefetch reader record.' }
-                [pscustomobject]@{ Name=$name; Bytes=$bytes }
-            })
-            [pscustomobject]@{ Candidates=$candidates; Records=$records; FilterLimited=($filterNames.Count -lt $ExeNames.Count) }
-        } finally { $pipe.Dispose(); $memory.Dispose() }
-    }
-
     function Add-JavaPrefetchReferences($Row) {
         if ($Row.ExecutableName -notin 'java.exe','javaw.exe' -or
             ($Row.ParsingError -and $Row.ParsingError -ne 'False') -or
@@ -10819,35 +10810,10 @@ try {
         try {
             $names = [string[]]@($suspects.Keys | Where-Object { $_ -like '*.exe' } | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
             if ($Offline) { return 'Unavailable in offline mode (Prefetch parser download skipped)' }
-            $elevatedRead = $false
-            try { $snapshot = & $readPrefetchFiles $directory $names $standaloneNames }
-            catch {
-                if ($_.Exception.GetBaseException() -isnot [UnauthorizedAccessException] -or -not $interactive -or $NoPrefetchPrompt) { throw }
-                Write-Host "`n  Prefetch is protected. Approve the Windows prompt to let the checker read matching Prefetch files."
-                try {
-                    $snapshot = Read-ProtectedPrefetch $names
-                    $elevatedRead = $true
-                } catch {
-                    $cause = $_.Exception.GetBaseException()
-                    if ($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -eq 1223) {
-                        return 'Access denied by Windows (Prefetch permission was declined)'
-                    }
-                    if ($cause -is [ComponentModel.Win32Exception]) { return "Unavailable (could not start the elevated Prefetch reader, Windows error $($cause.NativeErrorCode))" }
-                    if ($cause -is [UnauthorizedAccessException]) { return 'Unavailable (access denied while opening the elevated Prefetch reader)' }
-                    if ($cause -is [IO.EndOfStreamException]) { return 'Unavailable (the elevated Prefetch reader closed before sending a complete response)' }
-                    if ($cause.Message -in 'The elevated Prefetch reader did not connect.','The elevated Prefetch reader timed out.',
-                        'The elevated reader was denied access to the Prefetch folder.','The elevated reader could not find the Prefetch folder.',
-                        'The elevated reader could not list the Prefetch folder.',
-                        'Invalid Prefetch reader output size.','Invalid Prefetch reader record count.','Invalid Prefetch reader record.','Incomplete Prefetch reader record.') {
-                        return "Unavailable ($($cause.Message.TrimEnd('.')))"
-                    }
-                    return 'Unavailable (could not read the elevated Prefetch response)'
-                }
-            }
-            $access = if ($elevatedRead) { ' via the elevated reader' } else { '' }
+            $snapshot = & $readPrefetchFiles $directory $names $standaloneNames
             $filterNote = if ($snapshot.FilterLimited) { ' Candidate executable names were capped.' } else { '' }
-            if (-not $snapshot.Candidates) { return "No matching Prefetch files found$access.$filterNote" }
-            if (-not $snapshot.Records.Count) { return "Matching Prefetch files could not be read within the scan limits$access.$filterNote" }
+            if (-not $snapshot.Candidates) { return "No matching Prefetch files found.$filterNote" }
+            if (-not $snapshot.Records.Count) { return "Matching Prefetch files could not be read within the scan limits.$filterNote" }
             $stage = 'preparing temporary files'
             $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:TEMP ('RainCheck-Prefetch-' + [guid]::NewGuid().ToString('N')))).FullName
             $inputDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'input')).FullName
@@ -10921,7 +10887,7 @@ try {
                 }
             }
             $parserNote = if ($parserNotes.Count) { " $($parserNotes -join ' | ')." } else { '' }
-            "Parsed $($results.Count) matching files$access. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors.$filterNote$parserNote"
+            "Parsed $($results.Count) matching files. Skipped or unreadable: $($skipped + [Math]::Max(0,$copied - $results.Count)). Parser warnings: $errors.$filterNote$parserNote"
         } catch {
             $cause = $_.Exception.GetBaseException()
             if ($stage -eq 'listing Prefetch files' -and $cause -is [UnauthorizedAccessException]) {
@@ -11031,62 +10997,6 @@ try {
         })
         $result
     }
-    function Read-ElevatedBam([string]$UserSid) {
-        $pipeName = 'RainCheckBam-' + [guid]::NewGuid().ToString('N')
-        $acl = [IO.Pipes.PipeSecurity]::new()
-        foreach ($sid in $UserSid,'S-1-5-32-544') {
-            $identity = [Security.Principal.SecurityIdentifier]::new($sid)
-            $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($identity, 'ReadWrite', 'Allow'))
-        }
-        $pipe = if ($PSVersionTable.PSEdition -eq 'Desktop') {
-            [IO.Pipes.NamedPipeServerStream]::new($pipeName, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $acl)
-        } else {
-            [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName, 'In', 1, 'Byte', 'Asynchronous', 0, 0, $acl)
-        }
-        # The elevated process runs only the read-only registry query for the original user's SID.
-        $command = @"
-`$ErrorActionPreference = 'Stop'
-`$client = [IO.Pipes.NamedPipeClientStream]::new('.', '$pipeName', 'Out')
-try {
-    `$client.Connect(8000)
-    `$writer = [IO.StreamWriter]::new(`$client)
-    try {
-        `$result = & { $readBamRegistry } '$UserSid'
-        `$fields = @([int]`$result.Read; [int]`$result.Denied; foreach (`$record in `$result.Records) {
-            `$path = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(`$record.DevicePath))
-            '{0},{1}' -f `$path, `$record.FileTime
-        })
-        `$writer.WriteLine((`$fields -join ';'))
-    } finally { `$writer.Dispose() }
-} finally { `$client.Dispose() }
-"@
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-        $reader = $null
-        try {
-            $connect = $pipe.WaitForConnectionAsync()
-            $hostPath = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            Start-Process -FilePath $hostPath -ArgumentList '-NoProfile','-NonInteractive','-EncodedCommand',$encoded -Verb RunAs -WindowStyle Hidden -ErrorAction Stop
-            if (-not $connect.Wait(10000)) { throw 'The BAM reader did not connect.' }
-            $reader = [IO.StreamReader]::new($pipe)
-            $line = $reader.ReadLineAsync()
-            if (-not $line.Wait(10000) -or -not $line.Result) { throw 'The BAM reader did not return data.' }
-            $read, $denied, $records = $line.Result -split ';'
-            @{
-                Read = $read -eq '1'
-                Denied = $denied -eq '1'
-                Records = @(foreach ($record in $records) {
-                    $path, $fileTime = $record -split ',',2
-                    @{
-                        DevicePath = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($path))
-                        FileTime = [long]$fileTime
-                    }
-                })
-            }
-        } finally {
-            if ($reader) { $reader.Dispose() }
-            $pipe.Dispose()
-        }
-    }
     Start-ScanPhase 'BAM and Recycle Bin'
     Show-ScanStatus 96 'Reading Windows BAM and Recycle Bin history' -Stage:$interactive
     $userSid = $null
@@ -11099,14 +11009,6 @@ try {
             $scanPrivileges = if ($isElevated) { 'Windows privileges: Administrator' } else { 'Windows privileges: Standard session' }
         } finally { $identity.Dispose() }
         $bam = & $readBamRegistry $userSid
-        if ($bam.Denied -and -not $bam.Read -and -not $isElevated -and $interactive -and -not $NoBamPrompt) {
-            Write-Host "`n  BAM history is protected. Approve the Windows prompt to include it."
-            try { $bam = Read-ElevatedBam $userSid }
-            catch {
-                $bamStatus = if ($_.Exception.GetBaseException() -is [ComponentModel.Win32Exception] -and
-                    $_.Exception.GetBaseException().NativeErrorCode -eq 1223) { 'Elevation declined' } else { 'Elevated reader did not complete' }
-            }
-        }
         $driveMap = @{}
         foreach ($drive in $systemDrives | Where-Object DriveType -eq 'Fixed') {
             $letter = $drive.Name.TrimEnd('\')
@@ -12579,6 +12481,7 @@ try {
         ''
         if ($windowsHost) {
         'Windows history'
+        if ($elevationStatus) { "Windows elevation: $elevationStatus" }
         '---------------'
         $scanPrivileges
         "Lookback: $HistoryHours hours | Test window: last $TestWindowMinutes minutes"

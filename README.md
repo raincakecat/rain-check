@@ -15,7 +15,8 @@ Visit the [Rain Check SS Tool](https://ss.raincakecat.com/) website for launch c
 curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd"
 ```
 
-3. When the scan finishes, Explorer selects the report in Downloads. Windows may ask for permission to read BAM or Prefetch. If you decline, the report lists the sources the scan skipped.
+3. Windows can ask once for Administrator access when the scan starts. Choose **Yes** to include protected sources such as BAM and Prefetch. Choose **No** to finish with standard access. The report lists any sources the scan could not read.
+4. When the scan finishes, Explorer selects the report in Downloads.
 
 ### Windows live watch
 
@@ -45,6 +46,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-Offline` | Skip internet lookups and downloaded analyzers. Findings that rely on those checks may be missing. |
 | `-NoModrinth` | Skip Modrinth release lookups while keeping other online checks enabled. |
 | `-NoMegabase` | Skip Megabase lookups while keeping other online checks enabled. |
+| `-NoAdminPrompt` | Skip the startup Administrator prompt and scan with the current Windows permissions. |
 | `-SrumCsv "D:\Review\srum.csv"` | On Windows, check an existing SRUM export for activity tied to relevant executable paths. The CSV needs `ExeInfo` or `AppId` and `EventTimestamp` or `Timestamp`. |
 | `-CurseForgeReferences "D:\Review\curseforge.csv"` | Supply reviewed JAR SHA-256 and CurseForge FileId pairs. Set `RAIN_CHECK_CURSEFORGE_API_KEY` to check those releases and eligible Windows download references. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
