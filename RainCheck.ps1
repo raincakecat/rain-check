@@ -12006,7 +12006,7 @@ try {
         "Catalog SHA-256: $catalogFingerprint"
         if ($verificationPaths.Count) {
             foreach ($provider in 'Modrinth','Megabase') {
-                $states = if ($provider -eq 'Modrinth') { $modrinthEvidence.Values } else { $megabaseEvidence.Values }
+                $states = @(if ($provider -eq 'Modrinth') { $modrinthEvidence.Values } else { $megabaseEvidence.Values })
                 $matched = @($states -match '^(?:Exact release match|SHA-1 database match)').Count
                 $missed = @($states -match '^No (?:published release|database match)').Count
                 $skipped = @($states -match '^Skipped').Count
