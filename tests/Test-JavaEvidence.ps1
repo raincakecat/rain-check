@@ -804,6 +804,29 @@ Test-ArchiveStructure 'input-library-control' @{id='fixture'} @{
     'imgui/Fixture.class'='DifferentEntity.class'
 } ''
 
+foreach ($mode in 'main','named-section') {
+    $variant = Join-Path $workspace "multi-release-$mode.jar"
+    $archive = [IO.Compression.ZipFile]::Open($variant,'Create')
+    try {
+        $manifest = [IO.StreamWriter]::new($archive.CreateEntry('META-INF/MANIFEST.MF').Open())
+        try {
+            if ($mode -eq 'main') { $manifest.Write("Manifest-Version: 1.0`r`nMulti-Release: true`r`n`r`n") }
+            else { $manifest.Write("Manifest-Version: 1.0`r`n`r`nName: TracedAttack.class`r`nMulti-Release: true`r`n`r`n") }
+        } finally { $manifest.Dispose() }
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $classes 'DifferentEntity.class'),'DifferentEntity.class')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $classes 'TracedAttack.class'),'META-INF/versions/21/TracedAttack.class')
+    } finally { $archive.Dispose() }
+    $output = Join-Path $workspace "Multi-release $mode"
+    & $scanner -Combined -Offline -InspectJar $variant -DownloadsDirectory $output | Out-Null
+    $variantReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection')
+    if ($mode -eq 'main' -and ($variantReport -notmatch 'Java 21\+ class view > META-INF/versions/21/TracedAttack\.class' -or
+        $variantReport -notmatch 'Views inspected: base, Java 21\+')) { throw 'Versioned combat evidence lost its effective class view.' }
+    if ($mode -eq 'named-section' -and $variantReport -match 'class view >|Views inspected:') { throw 'A manifest named section enabled multi-release selection.' }
+    if ($variantReport -notmatch 'Bytecode behavior: entity from a hit result flows into an attack') {
+        throw 'The existing raw class scan lost versioned bytecode evidence.'
+    }
+}
+
 function New-BehaviorFixture([string]$Name, [string[]]$OuterClasses, [string[]]$BundleClasses) {
     $path = Join-Path $workspace $Name
     $archive = [IO.Compression.ZipFile]::Open($path,'Create')

@@ -368,11 +368,23 @@ try {
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='ScanTask'; State='Ready'; Actions=@([pscustomobject]@{ Execute=$first; Arguments='' }) }
         [pscustomobject]@{ TaskPath='\Fixture\'; TaskName='Unrelated'; State='Ready'; Actions=@([pscustomobject]@{ Execute='C:\Windows\System32\cmd.exe'; Arguments='/c echo normal' }) }
     }
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
+    $srumPath = Join-Path $workspace 'fixture-srum.csv'
+    @(
+        @{ AppId=$first; EventTimestamp=(Get-Date).AddMinutes(-2).ToUniversalTime().ToString('o') }
+        @{ AppId=$first; EventTimestamp=(Get-Date).AddMinutes(-1).ToFileTimeUtc() }
+        @{ AppId=$first; EventTimestamp=(Get-Date).AddDays(-40).ToUniversalTime().ToString('o') }
+        @{ AppId='C:\Fixtures\unrelated-srum.exe'; EventTimestamp=(Get-Date).ToUniversalTime().ToString('o') }
+    ) | ForEach-Object { [pscustomobject]$_ } | Export-Csv -LiteralPath $srumPath -NoTypeInformation
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -SrumCsv $srumPath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
     $reportPath = Get-FixtureReportLog $downloads
     $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
     $timelinePath = [IO.Path]::ChangeExtension($reportPath, '.timeline.csv')
     $report = [IO.File]::ReadAllText($reportPath)
+    if ($report -notmatch 'SRUM: Imported SRUM CSV \| 1 relevant executable paths' -or
+        $report -notmatch ('(?m)^SRUM activity \| ' + [regex]::Escape($first) + ' \| .+ \| 2 records') -or
+        $report -match 'unrelated-srum\.exe' -or (Get-Content -Raw -LiteralPath $htmlPath) -notmatch 'SRUM activity') {
+        throw 'SRUM activity was missing or leaked an unrelated row.'
+    }
     $incidentSections = ($report -split '(?m)^Test-window timeline\r?$', 2)[0]
     foreach ($event in 'Restart after an unclean shutdown | System event 41',
         'Java application crash | javaw.exe | Application event 1000 (game attribution unknown)',

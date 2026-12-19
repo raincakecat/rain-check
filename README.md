@@ -45,6 +45,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-Offline` | Skip internet lookups and downloaded analyzers. Findings that rely on those checks may be missing. |
 | `-NoModrinth` | Skip Modrinth release lookups while keeping other online checks enabled. |
 | `-NoMegabase` | Skip Megabase lookups while keeping other online checks enabled. |
+| `-SrumCsv "D:\Review\srum.csv"` | On Windows, check an existing SRUM export for activity tied to relevant executable paths. The CSV needs `ExeInfo` or `AppId` and `EventTimestamp` or `Timestamp`. |
 | `-CurseForgeReferences "D:\Review\curseforge.csv"` | Supply reviewed JAR SHA-256 and CurseForge FileId pairs. Set `RAIN_CHECK_CURSEFORGE_API_KEY` to check those releases and eligible Windows download references. |
 | `-MinecraftDirectory "D:\Games\My Instance"` | Check the Minecraft instance at the path you give it. |
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
@@ -74,6 +75,8 @@ The scan saves read-only log and HTML reports and prints the SHA-256 of each. Bo
 ## How it works
 
 The launcher downloads the scanner from a specific commit and verifies its SHA-256. Rain Check reads Minecraft files and saved records, including the Java code inside mod archives, without running the mods. On Windows it can also inspect the running game and read available execution history.
+
+When launch history is sparse, an Administrator scan can use Windows' SRUM energy export in the same run. The report keeps only activity tied to relevant executable paths. An imported SRUM CSV works in offline mode. [Microsoft Powercfg documentation](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options#option_srumutil)
 
 During an online scan, the checker can look up Minecraft names and UUIDs or download reference files and analysis tools. Your files and reports stay on your PC unless you share them.
 

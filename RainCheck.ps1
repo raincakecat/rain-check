@@ -46,7 +46,8 @@ param(
     [switch]$WriteReportManifest,
     [switch]$WriteTimelineCsv,
     [string]$VerifyReportManifest,
-    [string]$AmcacheCsv
+    [string]$AmcacheCsv,
+    [string]$SrumCsv
 )
 
 $ErrorActionPreference = 'Stop'
@@ -3466,6 +3467,9 @@ $archiveLeadNames = "^(?:$archiveFilenameLeads)$archiveNameSuffix"
 $knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
 $shippedSignatures = @{
     # Release hashes and public sample references. Sources are recorded in the coverage guide.
+    '757637796ab34d8d0de62d55d001c2305975ca7d09a8349a8fcaa00e50c730b5' = @{ Name = 'ThunderHack 1.6 for 1.20.6'; Kind = 'Jar'; Bytes = 6339918; Source = 'Pan4ur GitHub release 1.20.6' }
+    '91f16a43f85db7726e2694df12db7bc85156e9ba8047fe6eedfefda37f244ed3' = @{ Name = 'BleachHack 1.2.5 for 1.17.1'; Kind = 'Jar'; Bytes = 1494693; Source = 'BleachDev GitHub release 1.2.5' }
+    '9c5d85a0fd41f6090d437dd49b7ecb9c3b314b4bac21012cf4487e72d33417c5' = @{ Name = 'BleachHack 1.2.5 for 1.18.1'; Kind = 'Jar'; Bytes = 1493941; Source = 'BleachDev GitHub release 1.2.5' }
     '6EA5F7A24865D755AC789568B9B946889335DD270F364C8D994FD3A948EE20C3' = @{ Name = 'Disguised Clumps sample'; Kind = 'Jar'; Bytes = 6733004; Source = 'Inspected local sample' }
     '559f58c61bc2a82731ac7029626179ffc5eded4f1c203f6e84db23aeb4d75fb2' = @{ Name = 'RavenBS Fabric 1.1.0'; Kind = 'Jar'; Bytes = 369181; Source = 'ByteFlipper-58 release v1.1.0' }
     '2b580b3746034581d736e48da5b23b39f8b2e7a0b5820ed9ceed67cea2007a9e' = @{ Name = 'RavenBS Fabric 1.0.1'; Kind = 'Jar'; Bytes = 297937; Source = 'ByteFlipper-58 release v1.0.1' }
@@ -4030,7 +4034,7 @@ if ($CheatScan) {
             }
             $liveInstances[$gamePid] = [pscustomobject]@{
                 Root=$instance; Start=$processStart; StartTolerance=[TimeSpan]::TicksPerMillisecond; Observed=$observedAt; Invalid=$false
-                Launcher=$launcher; Version=$versionId; Runtime=$runtimeVersion
+                Launcher=$launcher; Version=$versionId; Runtime=$runtimeVersion; Executable=$game.ExecutablePath
             }
             Add-DeclaredJvmLog $launch.Args $gamePid
             foreach ($argument in $launch.Args) {
@@ -6245,6 +6249,79 @@ namespace RainCheck {
 
         public static CombatAnalysis AnalyzeCombatCode(ZipArchive archive) { return InspectCombatCode(archive, null, null, false); }
 
+        public sealed class MultiReleaseView {
+            public int Java;
+            public string[] Hits;
+        }
+
+        public static List<MultiReleaseView> AnalyzeMultiReleaseCode(ZipArchive archive, int preferredJava) {
+            var views = new List<MultiReleaseView>();
+            var manifest = archive.GetEntry("META-INF/MANIFEST.MF");
+            if (manifest == null || manifest.Length > 65536) return views;
+            const string prefix = "META-INF/versions/";
+            var versions = new SortedDictionary<int, Dictionary<string, ZipArchiveEntry>>();
+            bool duplicate = false;
+            int entries = 0;
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if (!path.StartsWith(prefix, StringComparison.Ordinal) || !path.EndsWith(".class", StringComparison.Ordinal)) continue;
+                int slash = path.IndexOf('/', prefix.Length);
+                int version;
+                if (slash < 0 || !Int32.TryParse(path.Substring(prefix.Length, slash - prefix.Length), out version) ||
+                    version < 9 || prefix + version + "/" != path.Substring(0, slash + 1)) continue;
+                if (++entries > 8000) break;
+                string logical = path.Substring(slash + 1);
+                if (logical.StartsWith("META-INF/", StringComparison.Ordinal)) continue;
+                Dictionary<string, ZipArchiveEntry> layer;
+                if (!versions.TryGetValue(version, out layer))
+                    versions.Add(version, layer = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal));
+                if (layer.ContainsKey(logical)) duplicate = true;
+                else layer.Add(logical, entry);
+            }
+            if (versions.Count == 0) return views;
+            using (var reader = new BinaryReader(manifest.Open())) {
+                var bytes = reader.ReadBytes(65537);
+                if (bytes.Length != manifest.Length) return views;
+                string main = Encoding.UTF8.GetString(bytes).Replace("\r\n", "\n").Replace('\r', '\n').Split(new[] { "\n\n" }, 2, StringSplitOptions.None)[0];
+                main = main.Replace("\n ", "");
+                int enabled = 0, headers = 0;
+                foreach (string line in main.Split('\n')) {
+                    if (!line.StartsWith("Multi-Release:", StringComparison.OrdinalIgnoreCase)) continue;
+                    headers++;
+                    if (line.Equals("Multi-Release: true", StringComparison.OrdinalIgnoreCase)) enabled++;
+                }
+                if (headers != 1 || enabled != 1) return views;
+            }
+            var effective = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+            foreach (var entry in archive.Entries) {
+                string path = entry.FullName;
+                if (path.StartsWith(prefix, StringComparison.Ordinal) || !path.EndsWith(".class", StringComparison.Ordinal)) continue;
+                if (effective.ContainsKey(path)) duplicate = true;
+                else if (effective.Count < 8000) effective.Add(path, entry);
+                else { entries = 8001; break; }
+            }
+            if (duplicate || entries > 8000) {
+                views.Add(new MultiReleaseView { Java = -1, Hits = new string[0] });
+                return views;
+            }
+            var targets = new SortedSet<int>();
+            int preferredLayer = 0;
+            foreach (int version in versions.Keys) if (version <= preferredJava) preferredLayer = version;
+            if (preferredLayer != 0) targets.Add(preferredLayer);
+            foreach (int version in versions.Keys) {
+                if (targets.Count >= 4) break;
+                targets.Add(version);
+            }
+            views.Add(new MultiReleaseView { Java = 8, Hits = InspectCombatCode(archive, null, null, false, effective.Values).Hits });
+            foreach (var layer in versions) {
+                foreach (var entry in layer.Value) effective[entry.Key] = entry.Value;
+                if (targets.Contains(layer.Key))
+                    views.Add(new MultiReleaseView { Java = layer.Key, Hits = InspectCombatCode(archive, null, null, false, effective.Values).Hits });
+            }
+            if (versions.Count > targets.Count) views.Add(new MultiReleaseView { Java = -1, Hits = new string[0] });
+            return views;
+        }
+
         public static string[] CollectBehaviorFingerprints(ZipArchive archive) { return InspectCombatCode(archive, null, null, true).Hits; }
 
         private static readonly string[][] BehaviorReferenceRules = new string[][] {
@@ -6260,7 +6337,7 @@ namespace RainCheck {
             return rows;
         }
 
-        private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints) {
+        private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints, IEnumerable<ZipArchiveEntry> entries = null) {
             var hits = new List<string>();
             var methods = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             var tickTargets = new HashSet<string>(StringComparer.Ordinal);
@@ -6268,7 +6345,7 @@ namespace RainCheck {
             bool methodLimit = false;
             long bytes = 0;
             int classes = 0;
-            foreach (var entry in archive.Entries) {
+            foreach (var entry in entries ?? archive.Entries) {
                 string path = entry.FullName;
                 if (!path.EndsWith(".class", StringComparison.Ordinal)) continue;
                 if (graph != null && !graph.Reserve(entry.Length)) break;
@@ -6875,6 +6952,9 @@ namespace RainCheck {
         [Array]::IndexOf($classSelectors, $_)
     })
     $compiledReferences = @{
+        '6de1cd1b47595288812e91853bda0008aaa9bf11b62dda8708247779b4f74790' = @{ Name = 'ThunderHack 1.6 for 1.20.6'; Classes = 1006 }
+        '61fb5a0ad970104a00f7d0910f7d608d11880b682e272688f0fdde16fc3df89b' = @{ Name = 'BleachHack 1.2.5 for 1.17.1'; Classes = 400 }
+        '642802c3d2d0e7c6d1cd3a6996e72a1e25006261db85bfb29ea1b736953b920c' = @{ Name = 'BleachHack 1.2.5 for 1.18.1'; Classes = 399 }
         'CE76C5230C2F600DD6375D117AABD39ABD13F677DD1F2F335D8B9B36B3D11EB9' = @{ Name = 'Inertia 3.1.3 for 1.12.2'; Classes = 1892 }
         '9675F09753F0A047C794234100E52A3458FDECFBA4DA5BA0143D85916E8F8553' = @{ Name = 'Inertia 3.1.3 for 1.14.4'; Classes = 1187 }
         'A62BAEFBDF57B9395440FD7468C727C4B3BD91EE7946F0CB699794B4F3092E7B' = @{ Name = 'Inertia 3.1.3 for 1.16.5'; Classes = 1416 }
@@ -6928,6 +7008,12 @@ namespace RainCheck {
             Matches = @{
                 '7d792e271add1f1812a6030b7214f0cca0061351b8f491b6b2276ce606c1d39c' = 'BleachHack 1.2.6 for 1.19.4'
                 'e0d577676105d3466e67302d0677507e4f42cc0fd06f73552c99620b89e2e71d' = 'BleachHack 1.2.6 for 1.18.2'
+            }
+        }
+        @{
+            Paths = [string[]]@('thunder/hack/ThunderHack.class', 'thunder/hack/modules/combat/Aura.class', 'thunder/hack/modules/combat/AutoTotem.class')
+            Matches = @{
+                '67a047e957a2aa1f4e4dc8006d8672d5d3c1f52eb25933390b9678057325ab1b' = 'ThunderHack 1.6 for 1.20.6'
             }
         }
         @{
@@ -7822,6 +7908,38 @@ namespace RainCheck {
         if ($Hash -and $archiveContentCache.Count -lt 1024) { $archiveContentCache[$Hash] = $content }
         return $content
     }
+    $multiReleaseByPath = @{}
+    function Add-MultiReleaseEvidence($Archive, [string]$Path, [string]$Location, [string]$Root, [string[]]$OriginalHits) {
+        $java = 0
+        if ($Root) {
+            $jvms = @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root -eq $Root })
+            if ($jvms.Count -eq 1 -and $jvms[0].Runtime -match '^(?:1\.)?(\d+)(?:[.+_-]|$)') { $java = [int]$Matches[1] }
+        }
+        $views = [RainCheck.ArchiveIndicators]::AnalyzeMultiReleaseCode($Archive, $java)
+        if (-not $views.Count) { return }
+        $usable = @($views | Where-Object { $_.Java -gt 0 })
+        $viewNames = @($usable | ForEach-Object { if ($_.Java -eq 8) { 'base' } else { "Java $($_.Java)+" } })
+        $scope = if ($Location) { "Bundled $Location | " } else { '' }
+        $context = if ($viewNames.Count) { "Views inspected: $($viewNames -join ', ')." } else { 'Effective class views unavailable.' }
+        if ($java) { $context += " Linked instance reports Java $java. Loader selection and execution remain unverified." }
+        else { $context += ' No Java version attributed to this archive.' }
+        if (-not $multiReleaseByPath.ContainsKey($Path)) { $multiReleaseByPath[$Path] = [Collections.Generic.List[string]]::new() }
+        $multiReleaseByPath[$Path].Add("Multi-release JAR | $scope$context")
+        foreach ($view in $views) {
+            if ($view.Java -lt 0 -or $view.Hits -match '^(?:LIMIT|SKIP|METHODLIMIT)(?:\||$)') {
+                $issues.Add("Multi-release class inspection incomplete: $Path" + $(if ($Location) { " > $Location" }))
+            }
+            $label = if ($view.Java -eq 8) { 'base class view' } else { "Java $($view.Java)+ class view" }
+            foreach ($hit in $view.Hits) {
+                $kind,$class,$method = $hit.Split('|',3)
+                if (-not $codeLabels.ContainsKey($kind) -or
+                    ($hit -cin $OriginalHits -and $class -cnotlike 'META-INF/versions/*')) { continue }
+                $origin = if ($Location) { "Bundled $Location > " } else { '' }
+                $detail = "$class [$method]" -replace '[\p{C}|]', '_'
+                $codeReview.Add("$($codeLabels[$kind]) | $origin$label > $detail | $Path")
+            }
+        }
+    }
     function Inspect-NestedArchives($Archive, [string]$OuterPath, [string]$Prefix, [int]$Depth, $Budget, $DeclaredArchives,
         [int]$ReservedCount = 0, [long]$ReservedBytes = 0, [bool]$DeclaredChain = $true) {
         $pendingDeclared = [Collections.Generic.Dictionary[string,long]]::new([StringComparer]::Ordinal)
@@ -7949,8 +8067,9 @@ namespace RainCheck {
                         if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
                     }
+                    Add-MultiReleaseEvidence $nested $OuterPath $location '' $nestedHits
                     $classMatches = $content.ClassMatches
-                    for ($i = 0; $i -lt $classMatches.Length; $i++) {
+                    for ($i = 0; $i -lt $catalog.Count; $i++) {
                         if (-not $classMatches[$i]) { continue }
                         $rule = $catalog[$i]
                         if ($rule.Id -eq 'liquidbounce' -and ($classMatches[$crossSineIndex] -or $classMatches[$meteorBounceIndex])) { continue }
@@ -9016,6 +9135,7 @@ namespace RainCheck {
                         }
                     }
                 }
+                if (-not $knownLibrary) { Add-MultiReleaseEvidence $archive $path '' $candidate.ModRoot $bytecodeHits }
                 $modIds = @()
                 $entrypoints = @()
                 $meteorEntrypoints = @()
@@ -9302,6 +9422,7 @@ namespace RainCheck {
             $identifiers.ToArray()
             $review.ToArray()
             $codeReview.ToArray()
+            $multiReleaseByPath[$jarToInspect.FullName]
             $verifiedLibraries.ToArray()
             $verifiedPublisherFiles.ToArray()
             if ($diagnosticOpened -and -not ($found.Count + $identifiers.Count + $review.Count + $codeReview.Count + $verifiedLibraries.Count)) {
@@ -11473,6 +11594,99 @@ try {
             }
         }
     }
+    function Read-SrumEvidence {
+        $srumRows = @{}
+        $srumStatus = 'Fallback skipped because launch history is available'
+        $recentLaunchCount = @($history | Where-Object { $_.Source -in 'Windows BAM','Windows PCA','Windows Prefetch' -or $_.Action -like 'Recorded process start*' } | Select-Object -First 3).Count
+        if ($SrumCsv -or $recentLaunchCount -lt 3) {
+            $srumScratch = $null
+            $srumProcess = $null
+            try {
+                $srumSource = if ($SrumCsv) { 'Imported SRUM CSV' } else { 'Windows powercfg energy export' }
+                $srumPath = $SrumCsv
+                if (-not $srumPath -and $Offline) { $srumStatus = 'Automatic export skipped in offline mode' }
+                elseif (-not $srumPath -and -not $isElevated) { $srumStatus = 'Automatic export requires an Administrator session or a supplied SRUM CSV' }
+                elseif (-not $srumPath) {
+                    $srumScratch = Join-Path $tempDirectory ('RainCheck-SRUM-' + [guid]::NewGuid().ToString('N') + '.csv')
+                    $systemDir = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { 'Sysnative' } else { 'System32' }
+                    $config = [Diagnostics.ProcessStartInfo]::new()
+                    $config.FileName = Join-Path $env:WINDIR "$systemDir\powercfg.exe"
+                    $config.Arguments = '/srumutil /output "' + $srumScratch + '" /csv'
+                    $config.UseShellExecute = $false
+                    $config.CreateNoWindow = $true
+                    $config.RedirectStandardOutput = $true
+                    $config.RedirectStandardError = $true
+                    $srumProcess = [Diagnostics.Process]::Start($config)
+                    $srumProcess.BeginOutputReadLine()
+                    $srumProcess.BeginErrorReadLine()
+                    if (-not $srumProcess.WaitForExit(6000)) { throw 'Export timed out' }
+                    if ($srumProcess.ExitCode -ne 0) { throw 'Export failed' }
+                    $srumPath = $srumScratch
+                }
+                if ($srumPath) {
+                    $file = Get-Item -LiteralPath $srumPath -Force -ErrorAction Stop
+                    if ($file.PSIsContainer -or $file.Length -gt 32MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsupported CSV' }
+                    $gameExecutables = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($game in $liveInstances.Values) {
+                        if (-not $game.Invalid -and $game.Executable) { [void]$gameExecutables.Add($game.Executable) }
+                    }
+                    $srumDevices = @{}
+                    foreach ($drive in $systemDrives | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' }) {
+                        $letter = $drive.Name.TrimEnd('\')
+                        $device = [RainCheck.ArchiveIndicators]::DevicePath($letter)
+                        if ($device -and -not $srumDevices.ContainsKey($device)) { $srumDevices[$device] = $letter }
+                    }
+                    $rowsRead = 0
+                    $knownSchema = $false
+                    $scanEnd = (Get-Date).AddMinutes(5)
+                    Import-Csv -LiteralPath $file.FullName -ErrorAction Stop | Select-Object -First 50001 | ForEach-Object {
+                        $rowsRead++
+                        if ($rowsRead -gt 50000) { return }
+                        $path = if ($_.ExeInfo) { [string]$_.ExeInfo } else { [string]$_.AppId }
+                        $rawTime = if ($_.EventTimestamp) { [string]$_.EventTimestamp } else { [string]$_.Timestamp }
+                        if (-not $knownSchema) {
+                            $columns = $_.PSObject.Properties.Name
+                            $knownSchema = ('ExeInfo' -in $columns -or 'AppId' -in $columns) -and ('EventTimestamp' -in $columns -or 'Timestamp' -in $columns)
+                        }
+                        if ($path -match '^(\\Device\\[^\\]+)(\\[^|\p{C}]+)$' -and $srumDevices.ContainsKey($Matches[1])) {
+                            $path = $srumDevices[$Matches[1]] + $Matches[2]
+                        }
+                        if ($path -notmatch '^[A-Z]:\\[^|\p{C}<>:"?*]{1,1500}\.exe$' -or
+                            -not ($gameExecutables.Contains($path) -or (Test-TrackedPath $path))) { return }
+                        $stamp = [datetimeoffset]::MinValue
+                        $filetime = 0L
+                        if ($rawTime -match '^\d{16,19}$' -and [long]::TryParse($rawTime, [ref]$filetime)) {
+                            try { $stamp = [datetimeoffset]([datetime]::FromFileTimeUtc($filetime)) } catch [ArgumentOutOfRangeException] { return }
+                        } elseif (-not [datetimeoffset]::TryParse($rawTime, $dateCulture, 'AssumeUniversal', [ref]$stamp)) { return }
+                        $at = $stamp.LocalDateTime
+                        if ($at -lt $since -or $at -gt $scanEnd) { return }
+                        $row = $srumRows[$path]
+                        if ($row) {
+                            if ($at -lt $row.First) { $row.First = $at }
+                            if ($at -gt $row.Last) { $row.Last = $at }
+                            $row.Count++
+                        } elseif ($srumRows.Count -lt 256) {
+                            $srumRows[$path] = [pscustomobject]@{ Path=$path; First=$at; Last=$at; Count=1 }
+                        }
+                    }
+                    $srumStatus = if (-not $rowsRead) { "$srumSource returned no data rows" }
+                        elseif (-not $knownSchema) { "$srumSource returned an unsupported column layout" }
+                        else { "$srumSource | $($srumRows.Count) relevant executable paths in the lookback" }
+                    if ($rowsRead -gt 50000 -or $srumRows.Count -ge 256) { $srumStatus += ' | Read or path limit reached' }
+                }
+            } catch {
+                $srumStatus = if ($SrumCsv) { 'Supplied CSV could not be read within scan limits' } else { 'Automatic energy export unavailable or timed out' }
+            } finally {
+                if ($srumProcess) {
+                    try { if (-not $srumProcess.HasExited) { $srumProcess.Kill(); [void]$srumProcess.WaitForExit(1000) } }
+                    catch {} finally { $srumProcess.Dispose() }
+                }
+                if ($srumScratch) { Remove-Item -LiteralPath $srumScratch -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        [pscustomobject]@{ Status=$srumStatus; Rows=$srumRows }
+    }
+    $srum = if ($windowsHost) { Read-SrumEvidence }
     if ($history.Count -gt 150) { $issues.Add('The report shows only the 150 most recent matching history records.') }
     $history = @($history | Sort-Object At -Descending | Select-Object -First 150)
     Start-ScanPhase 'Assemble mod findings'
@@ -12130,6 +12344,7 @@ try {
                     "    Recycle Bin: Original path $($recycledCopy.Path) | Moved $(Format-LocalTimestamp $recycledCopy.At) | Recycle Bin `$I metadata"
                 }
                 foreach ($running in $runningTools[$copy]) { "    Running executable: $running" }
+                foreach ($view in $multiReleaseByPath[$copy]) { "    $view" }
                 "    Latest log: $(Get-LatestModLogStatus $inventoryByFile[$copy])"
                 "    Current instance: $(Get-CurrentInstanceStatus $copy $inventoryByFile[$copy])"
                 foreach ($reason in ($suspects[$copy] | Where-Object { -not $suspects[$file].Contains($_) } | Sort-Object)) { "    Additional finding: $reason" }
@@ -12153,6 +12368,7 @@ try {
             if ($megabaseEvidence.ContainsKey($file)) { "  Megabase: $($megabaseEvidence[$file])" }
             if ($curseForgeEvidence.ContainsKey($file)) { "  CurseForge: $($curseForgeEvidence[$file])" }
             if ($archiveCodeContexts.ContainsKey($file)) { "  Archive build: $($archiveCodeContexts[$file])" }
+            foreach ($view in $multiReleaseByPath[$file]) { "  $view" }
             if ($changedSourceFiles.Contains($file)) { '  Source review: Withheld because the scanned file could no longer be verified.' }
             $latest = if ($mod) {
                 $mod.Ids | ForEach-Object { $loaderRecords["$($mod.Root)|$_"] } | Where-Object { $_ } |
@@ -12385,6 +12601,14 @@ try {
             'Prefetch file history: The journal or the Prefetch directory could not be resolved in this scan.'
         }
         "Windows PCA: $pcaStatus"
+        "SRUM: $($srum.Status)"
+        if ($srum.Rows.Count) {
+            'SRUM timestamps describe recorded application activity. Execution time and the file bytes at that path remain unverified.'
+            foreach ($row in ($srum.Rows.Values | Sort-Object Last -Descending | Select-Object -First 20)) {
+                "SRUM activity | $($row.Path) | First $(Format-LocalTimestamp $row.First) | Last $(Format-LocalTimestamp $row.Last) | $($row.Count) records"
+            }
+            if ($srum.Rows.Count -gt 20) { "Additional SRUM paths: $($srum.Rows.Count - 20)" }
+        }
         "UserAssist: $userAssistStatus"
         $userAssistEvidence.ToArray()
         "Amcache: $amcacheStatus"
