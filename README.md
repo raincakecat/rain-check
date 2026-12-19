@@ -67,7 +67,7 @@ Add `-RecheckPath "D:\Review\suspect.jar"` to check a file at a different path. 
 
 ## What it does
 
-Rain Check checks discovered JARs, including unflagged and disabled mods, against Modrinth (SHA-512) and Megabase (SHA-1). It sends file hashes. Expand a mod or open **Other discovered JARs** in the HTML report for both results. A database match leaves the scan findings in place. `-Offline` skips both services.
+Rain Check checks discovered JARs, including unflagged and disabled mods, against Modrinth (SHA-512) and Megabase (SHA-1). It sends file hashes. The **Mods** tab shows green verification text under matching JARs and keeps their findings visible. Expand a mod or open **Other discovered JARs** for the provider results. A match identifies a release or database entry. `-Offline` skips both services.
 
 The scan saves read-only log and HTML reports and prints the SHA-256 of each. Both filenames end in the last five characters of the log's hash. Open the HTML offline to filter findings and ban messages, inspect the evidence, or copy a ticket excerpt with shortened paths. Enter UTC start and end times in **Match window** to mark the relevant timeline records. The text log also has a **Ticket excerpt** for sharing and a **Coverage** section that lists which sources the scan could read.
 

@@ -1259,7 +1259,27 @@ function Get-ModrinthReleaseEvidence([object[]]$Archives, [hashtable]$Megabase) 
         try {
             $file = Get-Item -LiteralPath $path -Force
             if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Not a regular file' }
+            $snapshot = $archive.Snapshot
+            if ($snapshot -and -not $archive.Sha256 -and $snapshot.Length -eq $file.Length -and
+                $snapshot.Written -eq $file.LastWriteTimeUtc -and $snapshot.Created -eq $file.CreationTimeUtc -and
+                $snapshot.Hashes.Sha512) {
+                $byHash[$path] = $snapshot.Hashes.Sha512
+                if ($snapshot.Hashes.Sha1 -and $null -ne $Megabase -and -not $NoMegabase) {
+                    $sha1ByPath[$path] = $snapshot.Hashes.Sha1
+                }
+                continue
+            }
             $stream = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Read')
+            if ('RainCheck.ArchiveIndicators+ReleaseDigests' -as [type]) {
+                $digests = [RainCheck.ArchiveIndicators+ReleaseDigests]::Read($stream, ($null -ne $Megabase -and -not $NoMegabase))
+                if ($archive.Sha256 -and $digests.Sha256 -ine $archive.Sha256) {
+                    $result[$path] = 'Skipped because the file no longer matched the scan hash.'
+                    continue
+                }
+                $byHash[$path] = $digests.Sha512
+                if ($digests.Sha1) { $sha1ByPath[$path] = $digests.Sha1 }
+                continue
+            }
             $sha256 = [Security.Cryptography.SHA256]::Create()
             $sha512 = [Security.Cryptography.SHA512]::Create()
             if ($null -ne $Megabase -and -not $NoMegabase) { $sha1 = [Security.Cryptography.SHA1]::Create() }
@@ -2046,6 +2066,8 @@ button:hover { background: var(--hover); }
 .filter-bar input[type="search"] { width: 100%; }
 .filter-bar select { max-width: 14rem; }
 .mod-activity { display: block; color: var(--muted); margin: .15rem 0 .3rem 1rem; }
+.mod-verification { display: flex; flex-wrap: wrap; column-gap: .8rem; margin: .2rem 0 0 1rem; color: #79d49b; }
+.mod-finding { display: block; margin: .2rem 0 0 1rem; }
 .filter-bar button, .copy-actions { font-size: .8rem; }
 .result-count { flex-basis: 100%; color: var(--muted); font-size: .8rem; }
 .copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; margin-top: .65rem; }
@@ -2480,8 +2502,9 @@ button:hover { background: var(--hover); }
                     $finding = $null
                     $flagged = $findingsByPath.TryGetValue($mod.File, [ref]$finding)
                     $category = if ($flagged) { 'flagged' } else { 'unflagged' }
-                    $summary = if ($flagged -and $finding.Headline) { "$name · $($finding.Headline)" }
-                        elseif ($flagged) { "$name · Needs review" } else { $name }
+                    $summary = $name
+                    $findingLabel = if ($flagged -and $finding.Headline) { $finding.Headline }
+                        elseif ($flagged) { 'Needs review' } else { '' }
                     if ($name.EndsWith('.disabled', [StringComparison]::OrdinalIgnoreCase)) {
                         $category += ' disabled'
                         $summary += ' · Disabled on disk'
@@ -2491,12 +2514,19 @@ button:hover { background: var(--hover); }
                     $details = "${ids}Instance: $($mod.Root)`nPath: $($mod.File)"
                     $details += "`nCurrent instance: $($activity.CurrentEvidence)`nLast seen in logs: $($activity.LastSeen)"
                     if ($activity.LastSource) { $details += "`n$($activity.LastSource)" }
-                    foreach ($provider in 'Modrinth','Megabase') {
+                    $verificationLabels = @(foreach ($provider in 'Modrinth','Megabase') {
                         $catalog = $Evidence[$provider]
-                        if ($catalog -and $catalog.ContainsKey($mod.File)) { $details += "`n${provider}: $($catalog[$mod.File])" }
-                    }
-                    '<details data-filter-row data-category="{0}"><summary>{1}<small class="mod-activity">Current instance: {2} | Last seen in logs: {3}</small></summary><pre>{4}</pre>' -f
-                        $category, (& $encode $summary), (& $encode $activity.Current), (& $encode $activity.LastSeen), (& $encode $details)
+                        $status = if ($catalog -and $catalog.ContainsKey($mod.File)) { $catalog[$mod.File] }
+                        if ($status) { $details += "`n${provider}: $status" }
+                        if (($provider -eq 'Modrinth' -and $status -like 'Exact release match*') -or
+                            ($provider -eq 'Megabase' -and $status -like 'SHA-1 database match*')) {
+                            '<span>Verified on {0}</span>' -f $provider
+                        }
+                    })
+                    $verification = if ($verificationLabels.Count) { '<small class="mod-verification">' + ($verificationLabels -join '') + '</small>' } else { '' }
+                    $findingText = if ($findingLabel) { '<small class="mod-finding">' + (& $encode $findingLabel) + '</small>' } else { '' }
+                    '<details data-filter-row data-category="{0}"><summary>{1}{2}{3}<small class="mod-activity">Current instance: {4} | Last seen in logs: {5}</small></summary><pre>{6}</pre>' -f
+                        $category, (& $encode $summary), $verification, $findingText, (& $encode $activity.Current), (& $encode $activity.LastSeen), (& $encode $details)
                     if ($flagged) { '<p><a href="#{0}">View finding {0}</a></p>' -f (& $encode $finding.Id) }
                     '</details>'
                 }
@@ -5833,18 +5863,25 @@ namespace RainCheck {
                 !Has(observed, GameAction.PacketWrite) && !Has(observed, GameAction.DepthOutline | GameAction.EntityList) &&
                 !Has(observed, GameAction.VelocityPacket | GameAction.Movement) &&
                 !Has(observed, GameAction.ReadHitbox | GameAction.ExpandHitbox | GameAction.CallbackReturn)) return;
-            // Three synchronous passes keep cycles bounded and allow helpers in other classes of the same archive.
-            for (int depth = 0; depth < 3; depth++) {
+            // General leads keep their existing reach. Carry direct combat evidence through one extra helper.
+            GameAction directEvidence = GameAction.TotemOffhandButton | GameAction.TracedEntityAttack;
+            for (int depth = 0; depth < 4; depth++) {
+                bool changed = false;
                 var next = new Dictionary<string, GameAction>(methods.Count, StringComparer.Ordinal);
                 foreach (var method in methods.Values) {
                     GameAction combined = actions[method.Key];
                     GameAction called;
                     if (method.Calls != null) {
-                        foreach (var call in method.Calls) if (actions.TryGetValue(call, out called)) combined |= called & ~(GameAction.Tick | GameAction.TickRegister | GameAction.TickHandler);
+                        foreach (var call in method.Calls) if (actions.TryGetValue(call, out called)) {
+                            combined |= depth == 3 ? called & directEvidence :
+                                called & ~(GameAction.Tick | GameAction.TickRegister | GameAction.TickHandler);
+                        }
                     }
+                    changed |= combined != actions[method.Key];
                     next.Add(method.Key, combined);
                 }
                 actions = next;
+                if (!changed) break;
             }
             var reported = new HashSet<string>(StringComparer.Ordinal);
             foreach (var method in methods.Values) {
@@ -5918,13 +5955,50 @@ namespace RainCheck {
             }
         }
 
+        public sealed class ReleaseDigests {
+            public string Sha256 { get; private set; }
+            public string Sha512 { get; private set; }
+            public string Sha1 { get; private set; }
+
+            public static ReleaseDigests Read(Stream stream, bool includeSha1) {
+                long position = stream.Position;
+                long remaining = stream.Length;
+                try {
+                    stream.Position = 0;
+                    using (var sha256 = SHA256.Create())
+                    using (var sha512 = SHA512.Create())
+                    using (var sha1 = includeSha1 ? SHA1.Create() : null) {
+                        var buffer = new byte[65536];
+                        while (remaining > 0) {
+                            int count = stream.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                            if (count == 0) throw new IOException("Archive changed while hashing.");
+                            sha256.TransformBlock(buffer, 0, count, null, 0);
+                            sha512.TransformBlock(buffer, 0, count, null, 0);
+                            if (sha1 != null) sha1.TransformBlock(buffer, 0, count, null, 0);
+                            remaining -= count;
+                        }
+                        if (stream.ReadByte() != -1) throw new IOException("Archive changed while hashing.");
+                        sha256.TransformFinalBlock(buffer, 0, 0);
+                        sha512.TransformFinalBlock(buffer, 0, 0);
+                        if (sha1 != null) sha1.TransformFinalBlock(buffer, 0, 0);
+                        return new ReleaseDigests {
+                            Sha256 = BitConverter.ToString(sha256.Hash).Replace("-", ""),
+                            Sha512 = BitConverter.ToString(sha512.Hash).Replace("-", "").ToLowerInvariant(),
+                            Sha1 = sha1 == null ? null : BitConverter.ToString(sha1.Hash).Replace("-", "").ToLowerInvariant()
+                        };
+                    }
+                } finally { stream.Position = position; }
+            }
+        }
+
         public sealed class PreparedArchive : IDisposable {
             public FileStream Stream { get; private set; }
             public ZipArchive Archive { get; private set; }
             public CombatAnalysis Analysis { get; private set; }
             public string Hash { get; private set; }
+            public ReleaseDigests Digests { get; private set; }
 
-            public static Task<PreparedArchive> Start(string path, bool repeatedLength) {
+            public static Task<PreparedArchive> Start(string path, bool repeatedLength, bool releaseLookup, bool includeSha1) {
                 return Task.Run(() => {
                     var work = new PreparedArchive();
                     try {
@@ -5934,7 +6008,10 @@ namespace RainCheck {
                             if (work.Archive.Entries.Count <= 50000) {
                                 if (repeatedLength) {
                                     work.Stream.Position = 0;
-                                    using (var hash = SHA256.Create()) {
+                                    if (releaseLookup) {
+                                        work.Digests = ReleaseDigests.Read(work.Stream, includeSha1);
+                                        work.Hash = work.Digests.Sha256;
+                                    } else using (var hash = SHA256.Create()) {
                                         work.Hash = BitConverter.ToString(hash.ComputeHash(work.Stream)).Replace("-", "");
                                     }
                                 } else {
@@ -7839,7 +7916,6 @@ namespace RainCheck {
                 $publisherRelease = $publisherReleases[$nestedHash]
                 if ($publisherRelease -and $publisherRelease.Bytes -eq $memory.Length) {
                     $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
-                    continue
                 }
                 $nestedAnalysis = Get-CombatAnalysis $nested $nestedHash
                 $nestedHits = $nestedAnalysis.Hits
@@ -8651,6 +8727,8 @@ namespace RainCheck {
     )
     if ($logArchiveLimit.Reached) { $issues.Add('Log-referenced archive inspection reached the 512-path limit.') }
     Start-ScanPhase 'Inspect mods and tools'
+    $releaseSnapshots = @{}
+    $onlineReleaseLookup = -not ($Offline -or ($NoModrinth -and $NoMegabase))
     $combatCache = @{}
     $combatCacheStats = @{ Bytes = [long]0; Methods = 0; Hits = 0 }
     function Get-CombatAnalysis($Archive, [string]$Hash, $PreparedAnalysis) {
@@ -8693,7 +8771,9 @@ namespace RainCheck {
                         $libraryHashes[[string]$queuedFile.Length] -or
                         $publisherSizes.Contains($queuedFile.Length) -or $queuedFile.Directory.Parent.Name -eq 'versions') { continue }
                     $repeatedLength = $archiveLengths[$queuedFile.Length] -gt 1
-                    $archiveJobs[$queuedFile.FullName] = [RainCheck.ArchiveIndicators+PreparedArchive]::Start($queuedFile.FullName, $repeatedLength)
+                    $lookupCandidate = $onlineReleaseLookup -and $queuedFile.Name -match '\.jar(?:\.disabled)?$'
+                    $archiveJobs[$queuedFile.FullName] = [RainCheck.ArchiveIndicators+PreparedArchive]::Start(
+                        $queuedFile.FullName, $repeatedLength, $lookupCandidate, (-not $NoMegabase))
                 }
             }
             Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
@@ -8746,6 +8826,8 @@ namespace RainCheck {
             $id = $null
             $combatHash = $null
             $prepared = $null
+            $releaseDigests = $null
+            $readReleaseDigests = $onlineReleaseLookup -and $file.Name -match '\.jar(?:\.disabled)?$'
             try {
                 if ($archiveJobs.ContainsKey($path)) {
                     $job = $archiveJobs[$path]
@@ -8753,6 +8835,7 @@ namespace RainCheck {
                     $prepared = $job.GetAwaiter().GetResult()
                 }
                 $stream = if ($prepared) { $prepared.Stream } else { [IO.File]::Open($path, 'Open', 'Read', 'Read') }
+                if ($readReleaseDigests) { $releaseDigests = $prepared.Digests }
                 if ($filenameLead -and ($file.Extension -notin '.exe','.dll' -or (Test-PortableExecutable $stream))) {
                     $review.Add("Possible standalone client | Filename match only | $path")
                 }
@@ -8760,7 +8843,10 @@ namespace RainCheck {
                 $libraryHash = if ($candidate.Inspect) { $libraryHashes[[string]$stream.Length] }
                 $checkPublisher = $candidate.Inspect -and $publisherSizes.Contains($stream.Length)
                 if ($libraryHash -or $checkPublisher -or $hashCandidate) {
-                    $id = if ($prepared.Hash) { $prepared.Hash } else { [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+                    if ($readReleaseDigests -and -not $releaseDigests) {
+                        $releaseDigests = [RainCheck.ArchiveIndicators+ReleaseDigests]::Read($stream, (-not $NoMegabase))
+                    }
+                    $id = if ($releaseDigests) { $releaseDigests.Sha256 } elseif ($prepared.Hash) { $prepared.Hash } else { [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
                     if ($InspectJar) { $diagnosticHash = $id }
                     $knownLibrary = $libraryHash -and $id -ceq $libraryHash
                     $exactMatch = $signatures[$id]
@@ -8773,9 +8859,7 @@ namespace RainCheck {
                     $publisherRelease = if ($checkPublisher) { $publisherReleases[$id] }
                     if ($publisherRelease -and $publisherRelease.Bytes -eq $stream.Length) {
                         if ($candidate.UnexpectedExtension) { $archiveNames.Add($path) }
-                        if ($isTraced) { $traceStage = 'Verified publisher file hash; skipped behavior heuristics for this known build.' }
                         $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $path")
-                        continue
                     }
                     $stream.Position = 0
                 }
@@ -8798,7 +8882,12 @@ namespace RainCheck {
                 $combatHash = $id
                 if (-not $combatHash -and $candidate.Inspect -and $archiveLengths[$stream.Length] -gt 1) {
                     $stream.Position = 0
-                    try { $combatHash = if ($prepared.Hash) { $prepared.Hash } else { [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') } }
+                    try {
+                        if ($readReleaseDigests -and -not $releaseDigests) {
+                            $releaseDigests = [RainCheck.ArchiveIndicators+ReleaseDigests]::Read($stream, (-not $NoMegabase))
+                        }
+                        $combatHash = if ($releaseDigests) { $releaseDigests.Sha256 } elseif ($prepared.Hash) { $prepared.Hash } else { [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '') }
+                    }
                     catch [IO.IOException] { $combatHash = $null }
                     finally { $stream.Position = 0 }
                 }
@@ -9058,6 +9147,9 @@ namespace RainCheck {
                 } else { $issues.Add("File could not be inspected: $path") }
             }
             finally {
+                if ($releaseDigests -and -not $archiveFingerprints.ContainsKey($path)) {
+                    $releaseSnapshots[$path] = @{ Hashes=$releaseDigests; Length=$file.Length; Written=$file.LastWriteTimeUtc; Created=$file.CreationTimeUtc }
+                }
                 if ($prepared) { $prepared.Dispose() }
                 else {
                     if ($archive) { $archive.Dispose() }
@@ -11593,8 +11685,9 @@ try {
     })
     $megabaseEvidence = @{}
     $verificationPaths = @($reviewedJars | ForEach-Object Path) + @($files.Keys | Where-Object { $_ -match '\.jar(?:\.disabled)?$' })
+    Start-ScanPhase 'Check JAR release databases'
     $modrinthEvidence = Get-ModrinthReleaseEvidence @(foreach ($path in ($verificationPaths | Sort-Object -Unique)) {
-        @{Path=$path; Sha256=$archiveFingerprints[$path]}
+        @{Path=$path; Sha256=$archiveFingerprints[$path]; Snapshot=$releaseSnapshots[$path]}
     }) $megabaseEvidence
     $curseForgeReferenceIds = @{}
     if ($CurseForgeReferences -and -not $Offline) {
@@ -11912,9 +12005,14 @@ try {
         }
         "Catalog SHA-256: $catalogFingerprint"
         if ($verificationPaths.Count) {
-            $modrinthMatches = @($modrinthEvidence.Values -like 'Exact release match*').Count
-            $megabaseMatches = @($megabaseEvidence.Values -like 'SHA-1 database match*').Count
-            "JAR release checks: $($modrinthEvidence.Count) paths | Modrinth matches: $modrinthMatches | Megabase matches: $megabaseMatches | See Mods in the HTML report."
+            foreach ($provider in 'Modrinth','Megabase') {
+                $states = if ($provider -eq 'Modrinth') { $modrinthEvidence.Values } else { $megabaseEvidence.Values }
+                $matched = @($states -match '^(?:Exact release match|SHA-1 database match)').Count
+                $missed = @($states -match '^No (?:published release|database match)').Count
+                $skipped = @($states -match '^Skipped').Count
+                $unavailable = @($states).Count - $matched - $missed - $skipped
+                "${provider} coverage: $matched matched | $missed no match | $unavailable unavailable | $skipped skipped"
+            }
         }
         foreach ($instancePid in ($liveInstances.Keys | Sort-Object)) {
             $game = $liveInstances[$instancePid]

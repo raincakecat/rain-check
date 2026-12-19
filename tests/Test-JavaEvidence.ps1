@@ -52,6 +52,14 @@ public class V2 {
     void read() { probe(null, null, null); }
 }
 '@
+    'V0.java' = @'
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class V0 {
+    void tick(ClientTickEvent event) { new V9().run(); }
+}
+'@
+    'V9.java' = 'public class V9 { void run() { new V8().run(); } }'
+    'V8.java' = 'public class V8 { void run() { new V2().read(); } }'
     'V3.java' = @'
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerInteractionManager;
@@ -664,6 +672,23 @@ $fixtureHtml = New-HtmlScanReport 'Fixture' @($markupFixture) 'Fixture.log' $log
 if ($fixtureHtml.Contains($markupFixture) -or -not $fixtureHtml.Contains($encodedFixture)) {
     throw 'The HTML report must display untrusted evidence as text.'
 }
+$publishedFixture = Join-Path $workspace 'published-combat.jar'
+$timeoutFixture = Join-Path $workspace 'ordinary.jar.disabled'
+$modFixtures = @(
+    @{File=$publishedFixture;Root=$workspace;Ids=@('combatfixture');Activity=@{Current='Unknown';LastSeen='Unknown'}},
+    @{File=$timeoutFixture;Root=$workspace;Ids=@();Activity=@{Current='Disabled';LastSeen='Never observed'}}
+)
+$fixtureHtml = New-HtmlScanReport 'Fixture' @('Rain Check') 'Fixture.log' $logHash @{
+    Mods=$modFixtures
+    Findings=@(@{Id='F001';Name='published-combat.jar';Headline='Possible Auto Totem';Paths=@($publishedFixture);Details=@('Test bytecode evidence')})
+    Modrinth=@{$publishedFixture='Exact release match (fixture)';$timeoutFixture='Lookup unavailable (request failed).'}
+    Megabase=@{$publishedFixture='SHA-1 database match (fixture).';$timeoutFixture='Skipped by scan options.'}
+}
+if ($fixtureHtml -notmatch 'data-category="flagged"><summary>published-combat\.jar<small class="mod-verification"><span>Verified on Modrinth</span><span>Verified on Megabase</span></small><small class="mod-finding">Possible Auto Totem' -or
+    $fixtureHtml -match 'ordinary\.jar\.disabled[^<]*<small class="mod-verification">' -or
+    $fixtureHtml -notmatch 'Megabase: Skipped by scan options') {
+    throw 'Release labels were missing, misplaced, or shown for an unverified archive.'
+}
 $totemLabel = @(Format-SuspectedCheat @('AutoTotem indicator') @('Automatic totem equip | Mod ID totemequip'))
 if ($totemLabel[0] -ne 'Suspected cheat: Auto Totem (identifier lead)' -or $totemLabel[1] -notmatch 'declares the totemequip mod ID') {
     throw 'A totem identifier was presented as a behavior match.'
@@ -754,6 +779,7 @@ $behaviorChecks = @(
     @{Name='ordinary-bundle.jar'; Outer=@('Q7','D2'); Bundle=@('M8'); Expected='totem checks connected to an explicit offhand swap across declared bundles.*Q7\.tick.*runtime-tools\.jar > M8\.run'}
     @{Name='unresolved-receiver.jar'; Outer=@('U4','D2','M8'); Reject='totem checks .*explicit offhand swap|U4\.tick.*M8\.apply'}
     @{Name='utils-one.jar'; Outer=@('V1','V2'); Expected='entity from a hit result flows into an attack'}
+    @{Name='four-helpers.jar'; Outer=@('V0','V9','V8','V2'); Expected='entity from a hit result flows into an attack[^\r\n]*V0\.tick'}
     @{Name='utils-two.jar'; Outer=@('V1'); Bundle=@('V2'); Expected='entity from a hit result flows into an attack across declared bundles'}
     @{Name='utils-three.jar'; Outer=@('V3'); Expected='target-linked rotation packet send with connected combat or placement'}
     @{Name='utils-bundle.jar'; Outer=@('V7'); Bundle=@('V3'); Expected='target-linked rotation packet send with connected combat or placement across declared bundles'}
