@@ -528,6 +528,8 @@ if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains('JVM loaded class TracedAttack') -or
     -not $html.Contains('aria-label="Filter findings"') -or
     -not $html.Contains('Why it matched') -or
+    -not $html.Contains('<h3>Evidence summary</h3>') -or
+    -not $html.Contains('Match use: Unverified by this file finding.') -or
     -not $html.Contains('Copy finding') -or
     -not $html.Contains('Content-Security-Policy')) { throw 'HTML report lost evidence, integrity information, or read-only permissions.' }
 foreach ($expected in @(
@@ -577,12 +579,20 @@ $triggerFinding = [regex]::Match($report,'(?ms)^F\d+ \| renamed-first\.jar\r?\n.
 if ($currentSection -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
     $triggerFinding -notmatch '(?m)^  Why \(Triggerbot-style auto-attack\): An entity extracted from a hit result is passed to the attack call on a client tick\.' -or
     $triggerFinding -notmatch '(?m)^    Code: TracedAttack\.class' -or
-    $triggerFinding -notmatch '(?m)^  Result: Loaded in Minecraft') {
+    $triggerFinding -notmatch '(?m)^  Result: Loaded in Minecraft' -or
+    $triggerFinding -notmatch '(?m)^  Evidence basis: Static code supports the flagged behavior\.' -or
+    $triggerFinding -notmatch '(?m)^  Runtime context: Current Minecraft load recorded by JVM class-load log\.' -or
+    $triggerFinding -notmatch '(?m)^  Match use: Unverified by this file finding\.') {
     throw "Triggerbot evidence was not explained in the summary and detail. Report: $reportPath"
 }
 $sharedFinding = [regex]::Match($report,'(?ms)^F\d+ \| duplicate-id\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
 if ($sharedFinding -notmatch '(?m)^  Suspected cheat: Type undetermined\r?$' -or $sharedFinding -match 'Triggerbot-style auto-attack') {
     throw "A catalog ID or unrelated entity reference was presented as triggerbot behavior. Report: $reportPath"
+}
+$loaderFinding = [regex]::Match($report,'(?ms)^F\d+ \| (?:loader-listed\.jar|disabled-mod\.jar\.disabled)\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
+if ($loaderFinding -notmatch '(?m)^  Runtime context: The current log lists a mod ID\. The exact archive load remains unverified\.' -or
+    $loaderFinding -match '(?m)^  Result: Loaded in Minecraft') {
+    throw "Incorrect evidence summary for the mod ID listing.`n$loaderFinding"
 }
 $archiveSection = [regex]::Match($report,'(?ms)^Archives with unexpected extensions\r?\n.*?(?=^Windows history|^Process overlap)').Value
 if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.disabled' -or
@@ -751,6 +761,48 @@ foreach ($pattern in 'end crystal item check.*ItemBehaviorFixture\.place',
 if ($itemEvidence -match 'elytra and chest-slot checks.*ItemBehaviorFixture\.display|explicit offhand swap.*ItemBehaviorFixture\.hotbar') {
     throw 'A read-only display or a hotbar swap received the wrong inventory flag.'
 }
+
+function Test-ArchiveStructure([string]$Name, [hashtable]$Manifest, [hashtable]$Entries, [string]$Expected) {
+    $path = Join-Path $workspace "$Name.jar"
+    $archive = [IO.Compression.ZipFile]::Open($path,'Create')
+    try {
+        foreach ($entry in $Entries.Keys) {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $classes $Entries[$entry]), $entry)
+        }
+        $writer = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
+        try { $writer.Write(($Manifest | ConvertTo-Json -Depth 5 -Compress)) } finally { $writer.Dispose() }
+    } finally { $archive.Dispose() }
+    $output = Join-Path $workspace "$Name report"
+    & $scanner -Combined -Offline -InspectJar $path -DownloadsDirectory $output | Out-Null
+    $evidence = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection')
+    if ($Expected -and $evidence -notmatch [regex]::Escape($Expected)) { throw "Expected $Expected in $Name" }
+    if (-not $Expected -and $evidence -match 'Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code') {
+        throw "Standalone metadata or a library produced a finding in $Name"
+    }
+}
+Test-ArchiveStructure 'argon-structure' @{id='immediatelyfast'} @{
+    'dev/lvstrng/argon/Fixture.class'='DifferentEntity.class'
+} 'Argon namespace and ImmediatelyFast mod ID'
+Test-ArchiveStructure 'performance-mod-control' @{id='immediatelyfast'} @{
+    'DifferentEntity.class'='DifferentEntity.class'
+} ''
+Test-ArchiveStructure 'meteor-addon' @{id='fixture-addon';entrypoints=@{meteor=@(@{value='fixture.Addon'})}} @{
+    'fixture/Addon.class'='DifferentEntity.class'
+} 'Meteor addon entrypoint'
+Test-ArchiveStructure 'missing-addon-entrypoint' @{id='fixture';entrypoints=@{meteor=@('fixture.Absent')}} @{
+    'DifferentEntity.class'='DifferentEntity.class'
+} ''
+Test-ArchiveStructure 'performance-id-with-combat' @{id='sodium'} @{
+    'TracedAttack.class'='TracedAttack.class'
+} 'Performance mod ID with combat automation evidence'
+Test-ArchiveStructure 'combat-with-input-library' @{id='fixture'} @{
+    'TracedAttack.class'='TracedAttack.class'
+    'org/jnativehook/Fixture.class'='DifferentEntity.class'
+} 'Input or overlay library alongside combat code'
+Test-ArchiveStructure 'input-library-control' @{id='fixture'} @{
+    'org/jnativehook/Fixture.class'='DifferentEntity.class'
+    'imgui/Fixture.class'='DifferentEntity.class'
+} ''
 
 function New-BehaviorFixture([string]$Name, [string[]]$OuterClasses, [string[]]$BundleClasses) {
     $path = Join-Path $workspace $Name

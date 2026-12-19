@@ -2430,7 +2430,7 @@ button:hover { background: var(--hover); }
                         if ($finding.Disabled) { 'disabled' }
                         if ($finding.ExactMatch) { 'exact' } else { 'review' }
                     ) -join ' '
-                    $detail = ($finding.Details | Where-Object { $_ -notmatch '^\s*(?:Suspected cheat:|Why(?: \([^)]+\))?:)' } | ForEach-Object { $_ -replace '^  ', '' }) -join "`n"
+                    $detail = ($finding.Details | Where-Object { $_ -notmatch '^\s*(?:Suspected cheat:|Why(?: \([^)]+\))?:|Evidence basis:|Runtime context:|Match use:)' } | ForEach-Object { $_ -replace '^  ', '' }) -join "`n"
                     $detail = $detail.TrimEnd()
                     $detailLines = @($finding.Details | ForEach-Object { $_.Trim() })
                     $suspected = @($detailLines | Where-Object { $_ -like 'Suspected cheat:*' } | Select-Object -First 1)
@@ -2445,6 +2445,13 @@ button:hover { background: var(--hover); }
                     '<details class="finding-record" data-filter-row data-category="{0}" data-copy-scope><summary class="row"><span class="id">{1}</span><span class="finding-file">{2}<small data-copy-heading>{3}</small>{4}</span><span class="basis">{5}</span><span class="status">{6}</span><span class="caret" aria-hidden="true"></span></summary>' -f
                         $categories,$finding.Id,(& $encode $finding.Name),(& $encode ($suspected -join '')),$disk,(& $encode $finding.Headline),(& $encode $session)
                     '<div class="evidence" id="{0}" tabindex="-1">' -f $finding.Id
+                    if ($finding.EvidenceSummary) {
+                        '<div class="why"><h3>Evidence summary</h3>'
+                        foreach ($line in $finding.EvidenceSummary) {
+                            '<p data-copy-heading>{0}</p>' -f (& $encode $line)
+                        }
+                        '</div>'
+                    }
                     if ($why.Count) {
                         '<div class="why"><h3>Why it matched</h3>'
                         foreach ($line in $why) {
@@ -2457,6 +2464,7 @@ button:hover { background: var(--hover); }
                         $suspected
                         $why
                         "Evidence: $($finding.Headline)"
+                        $finding.EvidenceSummary
                         "Session: $session"
                         if ($finding.Disabled) { 'Disabled on disk' }
                         $timestamp
@@ -6452,8 +6460,7 @@ namespace RainCheck {
         public sealed class ClassPathSelectors {
             private readonly string[] selectors;
             private readonly List<int> exact = new List<int>();
-            private readonly Dictionary<string, List<int>> packages =
-                new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            private readonly Dictionary<char, List<int>> packages = new Dictionary<char, List<int>>();
             private readonly int packageCount;
 
             public ClassPathSelectors(string[] selectors) {
@@ -6463,9 +6470,8 @@ namespace RainCheck {
                     if (String.IsNullOrEmpty(selector)) continue;
                     if (selector.EndsWith(".class", StringComparison.Ordinal)) exact.Add(i);
                     if (!selector.EndsWith("/", StringComparison.Ordinal)) continue;
-                    string root = selector.Substring(0, selector.IndexOf('/') + 1);
                     List<int> indices;
-                    if (!packages.TryGetValue(root, out indices)) packages.Add(root, indices = new List<int>());
+                    if (!packages.TryGetValue(selector[0], out indices)) packages.Add(selector[0], indices = new List<int>());
                     indices.Add(i);
                     packageCount++;
                 }
@@ -6478,10 +6484,9 @@ namespace RainCheck {
                 foreach (var entry in archive.Entries) {
                     if (remaining == 0) break;
                     string name = entry.FullName;
-                    int slash = name.IndexOf('/');
-                    if (slash < 0 || !name.EndsWith(".class", StringComparison.Ordinal)) continue;
                     List<int> indices;
-                    if (!packages.TryGetValue(name.Substring(0, slash + 1), out indices)) continue;
+                    if (name.Length == 0 || !packages.TryGetValue(name[0], out indices) ||
+                        !name.EndsWith(".class", StringComparison.Ordinal)) continue;
                     foreach (int index in indices) {
                         if (found[index] || !name.StartsWith(selectors[index], StringComparison.Ordinal)) continue;
                         found[index] = true;
@@ -6617,7 +6622,7 @@ namespace RainCheck {
             private void Parse(string line, int number) {
                 if (line.Length > 4096) return;
                 if (!line.StartsWith("[", StringComparison.Ordinal) || (number <= pendingUntil && line.StartsWith("[{", StringComparison.Ordinal))) {
-                    ReadFollowup(FormatCode.Replace(line, ""), number);
+                    if (number <= pendingUntil) ReadFollowup(FormatCode.Replace(line, ""), number);
                     return;
                 }
                 if (number > pendingUntil && line.IndexOf("[System] [CHAT]", StringComparison.Ordinal) < 0 &&
@@ -6834,7 +6839,13 @@ namespace RainCheck {
         @{ Name = 'MatHax'; Id = 'mathax'; Entry = 'mathax.client.MatHax'; Package = 'mathax/client/' }
         @{ Name = 'MatHax Legacy'; Id = 'mathaxlegacy'; Entry = 'mathax.legacy.client.MatHaxLegacy'; Package = 'mathax/legacy/client/' }
     )
-    $classSelectors = [string[]]@($catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } })
+    $classSelectors = [string[]]@(
+        $catalog | ForEach-Object { if ($_.Class) { $_.Class } else { [string]$_.Package } }
+        'dev/lvstrng/argon/'
+        'com/github/kwhat/jnativehook/'
+        'org/jnativehook/'
+        'imgui/'
+    )
     if ($InspectNativeFile) {
         $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InspectNativeFile)
         $native = Get-NativeStringReview $path 16MB -RequireHash:([bool]($NativeStringsJson -or $NativeFlossTool -or $previousFinding)) -RecheckHash:([bool]$previousFinding)
@@ -6859,6 +6870,10 @@ namespace RainCheck {
     $classPathIndex = [RainCheck.ArchiveIndicators+ClassPathSelectors]::new($classSelectors)
     $crossSineIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/CrossSine.class')
     $meteorBounceIndex = [Array]::IndexOf($classSelectors, 'net/ccbluex/liquidbounce/frankenstein/FrankensteinEntrypoint.class')
+    $argonIndex = [Array]::IndexOf($classSelectors, 'dev/lvstrng/argon/')
+    $inputLibraryIndices = @('com/github/kwhat/jnativehook/','org/jnativehook/','imgui/' | ForEach-Object {
+        [Array]::IndexOf($classSelectors, $_)
+    })
     $compiledReferences = @{
         'CE76C5230C2F600DD6375D117AABD39ABD13F677DD1F2F335D8B9B36B3D11EB9' = @{ Name = 'Inertia 3.1.3 for 1.12.2'; Classes = 1892 }
         '9675F09753F0A047C794234100E52A3458FDECFBA4DA5BA0143D85916E8F8553' = @{ Name = 'Inertia 3.1.3 for 1.14.4'; Classes = 1187 }
@@ -8451,6 +8466,7 @@ namespace RainCheck {
     $banRecordLimit = $false
     $dynamicAgentEvidence = [Collections.Generic.List[string]]::new()
     $modOriginPattern = [regex]::new('^\[[^\]\r\n]{1,50}\] \[[^\]\r\n]{1,120}\] \[[\w.$]*(?:ModFileInfo|ModFileParser|ModDiscoverer)/LOADING\]: Found valid mod file (?<file>.+?\.(?:jar|zip))"? with \{(?<ids>[a-z0-9_, \-]+)\} mods\b', 'IgnoreCase')
+    $originPathCache = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($folder in $logDirectories) {
         if ($InspectJar) { break }
         $launchLogFolders++
@@ -8507,7 +8523,12 @@ namespace RainCheck {
                     if ($originLog -and $line.Contains('Found valid mod file ')) {
                         $origin = $modOriginPattern.Match($line)
                         if ($origin.Success) {
-                            $originPath = Get-ArchiveEvidencePath $origin.Groups['file'].Value
+                            $originSource = $origin.Groups['file'].Value
+                            $originPath = $null
+                            if (-not ($windowsHost -and $originPathCache.TryGetValue($originSource, [ref]$originPath))) {
+                                $originPath = Get-ArchiveEvidencePath $originSource
+                                if ($windowsHost -and $originPathCache.Count -lt 8192) { $originPathCache[$originSource] = $originPath }
+                            }
                             if ($originPath) {
                                 $clock = [regex]::Match($line,'^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:[.,]\d+)?\]')
                                 $at = $null
@@ -8758,6 +8779,7 @@ namespace RainCheck {
     $archiveJobs = @{}
     $queueIndex = 0
     $bundleReadBuffer = [byte[]]::new(8192)
+    $modMetadataBuffer = [char[]]::new(131073)
     $sha256 = [Security.Cryptography.SHA256]::Create()
     try {
         for ($position = 0; $position -lt $sortedCandidates.Count; $position++) {
@@ -8996,6 +9018,7 @@ namespace RainCheck {
                 }
                 $modIds = @()
                 $entrypoints = @()
+                $meteorEntrypoints = @()
                 $descriptions = @()
                 $declaredArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
                 foreach ($entry in (Get-ModMetadataEntries $archive $path ([bool]$duplicate))) {
@@ -9006,10 +9029,9 @@ namespace RainCheck {
                     }
                     $reader = [IO.StreamReader]::new($entry.Open())
                     try {
-                        $buffer = New-Object char[] 131073
-                        $count = $reader.ReadBlock($buffer, 0, $buffer.Length)
-                        if ($count -eq $buffer.Length) { throw 'Metadata exceeded the read limit.' }
-                        $metadata = [string]::new($buffer, 0, $count)
+                        $count = $reader.ReadBlock($modMetadataBuffer, 0, $modMetadataBuffer.Length)
+                        if ($count -eq $modMetadataBuffer.Length) { throw 'Metadata exceeded the read limit.' }
+                        $metadata = [string]::new($modMetadataBuffer, 0, $count)
                         if ($metadataPath -eq 'fabric.mod.json') {
                             $manifest = $metadata | ConvertFrom-Json
                             $modIds += [string]$manifest.id
@@ -9019,8 +9041,10 @@ namespace RainCheck {
                             }
                             foreach ($group in $manifest.entrypoints.PSObject.Properties) {
                                 foreach ($point in $group.Value) {
-                                    if ($point -is [string]) { $entrypoints += $point }
-                                    else { $entrypoints += [string]$point.value }
+                                    $entrypoint = if ($point -is [string]) { $point } else { [string]$point.value }
+                                    $entrypoints += $entrypoint
+                                    if ($group.Name -ceq 'meteor' -and $entrypoint -cmatch '^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$' -and
+                                        $archive.GetEntry($entrypoint.Replace('.','/') + '.class')) { $meteorEntrypoints += $entrypoint }
                                 }
                             }
                         } elseif ($metadataPath -eq 'quilt.mod.json') {
@@ -9107,6 +9131,24 @@ namespace RainCheck {
                     $review.Add("Shield timing change | Declared mod behavior | $path")
                 }
                 $classMatches = $content.ClassMatches
+                if ($classMatches[$argonIndex] -and 'immediatelyfast' -cin $modIds) {
+                    $review.Add("Argon namespace and ImmediatelyFast mod ID | Compiled entries under dev/lvstrng/argon/ | $path")
+                }
+                if ($meteorEntrypoints.Count -and 'meteor-client' -cnotin $modIds -and -not $duplicate) {
+                    $addonEntries = ($meteorEntrypoints | Sort-Object -Unique | Select-Object -First 4) -join ', '
+                    $review.Add("Meteor addon entrypoint | Local entrypoint classes $addonEntries | $path")
+                }
+                $combatEvidence = $bytecodeHits -match '^(?:ENTITYVALUEATTACK|TARGETEDATTACK|AIMATTACK|CRYSTALCOMBAT|INPUTREPLACE|TOTEMOFFHANDBUTTON|TOTEMOFFHANDLINK)\|'
+                if ($combatEvidence) {
+                    $performanceIds = @($modIds | Where-Object { $_ -cin 'immediatelyfast','sodium','iris','lithium','ferritecore','modernfix','entityculling' } | Sort-Object -Unique)
+                    if ($performanceIds.Count) {
+                        $review.Add("Performance mod ID with combat automation evidence | Declared IDs $($performanceIds -join ', ') | $path")
+                    }
+                    $libraries = @(foreach ($index in $inputLibraryIndices) { if ($classMatches[$index]) { $classSelectors[$index] } })
+                    if ($libraries.Count) {
+                        $review.Add("Input or overlay library alongside combat code | $($libraries -join ', ') | $path")
+                    }
+                }
                 $identified = $false
                 for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
                     $rule = $catalog[$ruleIndex]
@@ -9525,6 +9567,10 @@ namespace RainCheck {
             '^Inventory packet' { 'The same class references an inventory-click packet and a send API.'; break }
             '^Inventory interaction' { 'The class references the inventory click API, which ordinary inventory mods can also use.'; break }
             '^Possible client filename' { 'The filename resembles a cataloged client. The name alone does not identify the file.'; break }
+            '^Argon namespace and ImmediatelyFast mod ID$' { 'The archive combines the ImmediatelyFast ID with compiled entries in the Argon namespace. Review the compiled files and release evidence to establish identity.'; break }
+            '^Meteor addon entrypoint$' { 'The Fabric manifest declares a Meteor addon entrypoint and the archive contains the named class. Review its behavior and server policy.'; break }
+            '^Performance mod ID with combat automation evidence$' { 'The archive claims an optimization mod ID and also matches a combat automation code rule. Check the code and release evidence to assess the claimed identity.'; break }
+            '^Input or overlay library alongside combat code$' { 'The same archive contains a desktop input or overlay library and independent combat bytecode evidence. Library presence alone has no runtime implication.'; break }
             ' \(selected class match\)$' { 'Several specific compiled classes match a reference release. Other contents can differ. Use launch evidence to assess whether the file was loaded.'; break }
             ' \(class fingerprint\)$' { 'The compiled Java class bytes match a known build. The archive metadata and other resources can differ.'; break }
             '^Related module labels$' { 'Distinct feature labels from one category are reachable from a mod entrypoint. Strings alone leave gameplay behavior unverified.'; break }
@@ -9554,6 +9600,14 @@ namespace RainCheck {
         'Unknown. No readable mod listing in this instance''s latest.log.'
     }
     $orderedGamePids = @($liveInstances.Keys | Sort-Object)
+    function Get-LinkedJvmClassLoad([string]$Path, $Mod, $GamePid) {
+        $game = $liveInstances[$GamePid]
+        $load = $jvmLiveLoads["$GamePid|$Path"]
+        if (-not $game -or $game.Invalid -or -not $load -or $load.Pid -ne $GamePid -or -not $load.At -or -not $game.Start) { return }
+        $sameRoot = $Mod -and $Mod.Root -and $game.Root -and $Mod.Root.TrimEnd('\') -eq $game.Root.TrimEnd('\')
+        $sameReference = $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($GamePid)
+        if (($load.DeclaredByPid -or $sameRoot -or $sameReference) -and $load.At -ge $game.Start -and $load.At -le (Get-Date)) { $load }
+    }
     function Get-CurrentInstanceEvidence([string]$Path, $Mod, [switch]$ModEvidenceOnly, [hashtable]$UnresolvedIds) {
         if ($Path -like '*.disabled') { return }
         foreach ($gamePid in $orderedGamePids) {
@@ -9565,11 +9619,8 @@ namespace RainCheck {
             if (-not $ModEvidenceOnly -and $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)) {
                 "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
             }
-            $loadedClass = $jvmLiveLoads["$gamePid|$Path"]
-            $sameRoot = $Mod -and $Mod.Root -and $game.Root -and $Mod.Root.TrimEnd('\') -eq $game.Root.TrimEnd('\')
-            $sameReference = $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)
-            if ($loadedClass -and $loadedClass.Pid -eq $gamePid -and $loadedClass.At -and $game.Start -and
-                ($loadedClass.DeclaredByPid -or $sameRoot -or $sameReference) -and $loadedClass.At -ge $game.Start -and $loadedClass.At -le (Get-Date)) {
+            $loadedClass = Get-LinkedJvmClassLoad $Path $Mod $gamePid
+            if ($loadedClass) {
                 "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
                 Get-ModifiedAfterRecord $Path $loadedClass.At
             }
@@ -9739,6 +9790,7 @@ namespace RainCheck {
             '^Standalone publisher and product match$' { $parts[1]; break }
             '^Standalone product and embedded marker match$' { $parts[1]; break }
             '^Related module labels$' { $parts[0]; break }
+            '^(?:Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code)$' { $parts[0]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
                 if ($parts[1] -like 'SHA-256 *') { "$($parts[0]) (exact hash)" }
@@ -11840,6 +11892,8 @@ try {
     $htmlFindings = [Collections.Generic.List[object]]::new()
     $htmlFindingsById = @{}
     $observedFlaggedArchives = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $unresolvedIds = @{}
+    $currentModLinksByPath = @{}
     $ticketExcerpt = @(
         'Ticket excerpt'
         '--------------'
@@ -11850,6 +11904,10 @@ try {
             $name = [IO.Path]::GetFileName($displayPath) -replace '[\x00-\x1f|]', ' '
             $loadedCandidates = @(foreach ($path in $block.Paths) {
                 if ($path -like '*.disabled') { continue }
+                $modInfo = $inventoryByFile[$path]
+                if ($modInfo -or $path -match '\.(?:jar|zip)$') {
+                    $currentModLinksByPath[$path] = @(Get-CurrentInstanceEvidence $path $modInfo -ModEvidenceOnly -UnresolvedIds $unresolvedIds)
+                }
                 if ($recordedGameLoads[$path]) { $recordedGameLoads[$path] }
                 foreach ($gamePid in $liveInstances.Keys) {
                     $game = $liveInstances[$gamePid]
@@ -11857,21 +11915,20 @@ try {
                     if ($liveModules.ContainsKey($path) -and $liveModules[$path].ContainsKey($gamePid)) {
                         [pscustomobject]@{ At=$liveModules[$path][$gamePid]; Pid=$gamePid; Source='live DLL list'; Live=$true }
                     }
-                    $class = $jvmLiveLoads["$gamePid|$path"]
-                    $modInfo = $inventoryByFile[$path]
-                    if ($class -and ($class.DeclaredByPid -or ($modInfo.Root -and $modInfo.Root -eq $game.Root) -or
-                        ($liveReferences.ContainsKey($path) -and $liveReferences[$path].ContainsKey($gamePid)))) {
+                    $class = Get-LinkedJvmClassLoad $path $modInfo $gamePid
+                    if ($class) {
                         [void]$observedFlaggedArchives.Add($path)
                         [pscustomobject]@{ At=$class.At; Pid=$gamePid; Source='JVM class-load log'; Live=$true }
                     }
                 }
             })
-            $ticketLoaded = @($loadedCandidates | Sort-Object At -Descending | Select-Object -First 1)
             $liveLoad = $loadedCandidates | Where-Object { $_.Live } | Sort-Object At -Descending | Select-Object -First 1
+            $pastLoad = $loadedCandidates | Where-Object { -not $_.Live } | Sort-Object At -Descending | Select-Object -First 1
             $overlap = $sessionRows | Where-Object { $_.To -and $_.Tool.Path -in $block.Paths } | Sort-Object To -Descending | Select-Object -First 1
             $ran = $history | Where-Object { $_.Path -in $block.Paths -and $_.Action -like 'Recorded process start*' } | Sort-Object At -Descending | Select-Object -First 1
             $pcaLaunch = $history | Where-Object { $_.Path -in $block.Paths -and $_.Source -eq 'Windows PCA' } | Sort-Object At -Descending | Select-Object -First 1
-            $label = if ($ticketLoaded.Count) { "Loaded in Minecraft | PID $($ticketLoaded[0].Pid) | $(Format-LocalTimestamp $ticketLoaded[0].At) | $($ticketLoaded[0].Source)" }
+            $label = if ($liveLoad) { "Loaded in Minecraft | PID $($liveLoad.Pid) | $(Format-LocalTimestamp $liveLoad.At) | $($liveLoad.Source)" }
+                elseif ($pastLoad) { "Historical Minecraft DLL load | PID $($pastLoad.Pid) | $(Format-LocalTimestamp $pastLoad.At) | $($pastLoad.Source)" }
                 elseif ($overlap) { "$(Format-Overlap $overlap) | $($overlap.Tool.Identity) | $($overlap.Tool.Source) + $($overlap.Game.Source)" }
                 elseif ($ran) {
                     $basis = if ($ran.Action -like '*Exact historical hash*') { 'recorded SHA-256 match' } else { 'recorded executable path' }
@@ -11887,6 +11944,29 @@ try {
             $headline = Get-FindingHeadline $reasons $metadataEvidence
             if ($label -eq 'Needs review' -and $headline -like 'Auto Totem*') { $label = 'Found on disk' }
             if ($recycled -and $label -like 'Found on disk*') { $label = $label -replace '^Found on disk','In Recycle Bin' }
+            $exactMatch = [bool]@($reasons -match '\(exact hash\)$').Count
+            $basis = if ($exactMatch) { 'Full file SHA-256 matches a catalog entry.' }
+                elseif ($reasons -match '\((?:class fingerprint|selected class match|embedded class fingerprint)\)$') { 'Compiled class evidence matches a catalog entry. The rest of the archive can differ.' }
+                elseif ($reasons -match '^(?:Bytecode behavior:|Rebuilt client behavior match|Declared Mixin hook with gameplay code$)') { 'Static code supports the flagged behavior. Activation remains unverified.' }
+                elseif ($reasons -match '\(mod ID\)$') { 'Mod metadata declares a cataloged ID. The ID can be reused by a different file.' }
+                else { 'Local indicators require review. See why the file was flagged.' }
+            $links = @(foreach ($path in $block.Paths) { $currentModLinksByPath[$path] })
+            $context = if ($liveLoad) { "Current Minecraft load recorded by $($liveLoad.Source)." }
+                elseif ($pastLoad) { "Past Minecraft DLL load recorded by $($pastLoad.Source)." }
+                elseif ($overlap) { 'Process times overlapped Minecraft. Feature activity remains unverified.' }
+                elseif ($ran -or $pcaLaunch) { 'Windows recorded launch activity. A connection to Minecraft remains unverified.' }
+                elseif ($links -like 'Loader discovered this archive*') { 'The current loader named this archive. Class execution remains unverified.' }
+                elseif ($links -like '* listed mod ID *') { 'The current log lists a mod ID. The exact archive load remains unverified.' }
+                elseif ($file -like '*.disabled' -and -not @($block.Paths -notlike '*.disabled').Count) { 'The file is disabled on disk. Earlier activity may still appear in launch records.' }
+                else { 'No load or execution evidence was linked in this scan.' }
+            $evidenceSummary = @(
+                "Evidence basis: $basis"
+                "Runtime context: $context"
+                if ($block.Paths.Count -gt 1 -and ($loadedCandidates.Count -or $overlap -or $ran -or $pcaLaunch -or $links.Count)) {
+                    'Grouped copies: Check each path below to see which copy the runtime evidence refers to.'
+                }
+                'Match use: Unverified by this file finding.'
+            )
             $findingHeadlines[$block.Id] = $headline
             $findingEvidenceLabels[$block.Id] = if ($headline) { "$label | $headline" } else { $label }
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
@@ -11895,15 +11975,17 @@ try {
                 Paths = $block.Paths
                 Name = $name
                 Headline = $headline
-                ExactMatch = [bool]@($reasons -match '\(exact hash\)$').Count
+                ExactMatch = $exactMatch
                 Disabled = [bool]$disabled
                 Current = if ($liveLoad) { "Loaded in current instance ($($liveLoad.Source))" } else { '' }
+                EvidenceSummary = $evidenceSummary
                 Details = @()
             }
             $htmlFindings.Add($htmlFinding)
             $htmlFindingsById[$block.Id] = $htmlFinding
             if ($findingEvidenceLabels.Count -le 12) {
                 "$($block.Id) | $name$disabled | $($findingEvidenceLabels[$block.Id])"
+                "  $($evidenceSummary[0]) $($evidenceSummary[1])"
                 if ($bundleIssuesByFile[$file]) { "  Inspection limit: $($bundleIssuesByFile[$file][0])" }
             }
         }
@@ -11922,19 +12004,18 @@ try {
     $currentModSummary = @(
         'Suspicious mods in current instance'
         '-----------------------------------'
-        $unresolvedIds = @{}
         $folderOnly = [Collections.Generic.List[string]]::new()
         $currentMods = @(foreach ($block in $findingBlocks) {
             foreach ($path in $block.Paths) {
                 if ($path -like '*.disabled' -or (-not $inventoryByFile.ContainsKey($path) -and $path -notmatch '\.(?:jar|zip)$')) { continue }
-                $links = @(Get-CurrentInstanceEvidence $path $inventoryByFile[$path] -ModEvidenceOnly -UnresolvedIds $unresolvedIds)
+                $links = $currentModLinksByPath[$path]
                 if ($links.Count) {
                     $htmlFinding = $htmlFindingsById[$block.Id]
                     if ($links -like 'JVM loaded class*') {
                         $htmlFinding.Current = 'Loaded in current instance (class-load record)'
                     }
                     elseif (-not $htmlFinding.Current) {
-                        $htmlFinding.Current = if ($links -like 'Loader discovery*') { 'Archive named by loader this session' }
+                        $htmlFinding.Current = if ($links -like 'Loader discovered this archive*') { 'Archive named by loader this session' }
                             elseif ($links -like 'Loader listed*') { 'Mod ID listed by loader this session' }
                             elseif ($links -like 'Resource manager listed*') { 'Mod ID listed by resource manager this session' }
                             else { 'Current session evidence available' }
@@ -12038,6 +12119,7 @@ try {
             $findingLines = @(
             foreach ($line in $suspectedCheatByPath[$file]) { "  $line" }
             "  Result: $($findingEvidenceLabels[$block.Id])"
+            foreach ($line in $htmlFindingsById[$block.Id].EvidenceSummary) { "  $line" }
             $mod = $inventoryByFile[$file]
             "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
             foreach ($copy in ($block.Paths | Select-Object -Skip 1)) {
