@@ -26,8 +26,8 @@ function Get-CimInstance {
 
 function Start-Process {
     [CmdletBinding()]
-    param($FilePath,$WorkingDirectory,$Verb,[switch]$PassThru,$ArgumentList)
-    if ($Verb -ne 'RunAs' -or -not $PassThru -or $ArgumentList[-2] -ne '-EncodedCommand') {
+    param($FilePath,$WorkingDirectory,$WindowStyle,$Verb,[switch]$PassThru,$ArgumentList)
+    if ($Verb -ne 'RunAs' -or $WindowStyle -ne 'Hidden' -or -not $PassThru -or $ArgumentList[-2] -ne '-EncodedCommand') {
         throw 'Unexpected process launch in the startup fixture.'
     }
     $fixture.Attempts++
@@ -42,8 +42,22 @@ function Start-Process {
     }
     $fixture.ValidRequest = $true
     if ($mode -eq 'Declined') { throw [ComponentModel.Win32Exception]::new(1223) }
+    if ($mode -eq 'Approved') {
+        if ($request.PipeName -notmatch '^RainCheckConsole-[a-f0-9]{32}$') { throw 'Missing progress connection.' }
+        $relay = @'
+$client = [IO.Pipes.NamedPipeClientStream]::new('.', '__PIPE__', 'Out')
+try {
+    $client.Connect(5000)
+    $writer = [IO.StreamWriter]::new($client)
+    try { $writer.WriteLine('{"Text":"Fixture progress","Color":"Cyan","NoNewline":false}') }
+    finally { $writer.Dispose() }
+} finally { $client.Dispose() }
+'@
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($relay.Replace('__PIPE__',$request.PipeName)))
+        return Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile','-EncodedCommand',$encoded
+    }
     $fake = [pscustomobject]@{ ExitCode = if ($mode -eq 'DifferentAccount') { 65 } else { 0 } }
-    $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {}
+    $fake | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { if ($args.Count) { $true } }
     $fake | Add-Member -MemberType ScriptMethod -Name Dispose -Value {}
     $fake
 }
@@ -58,13 +72,14 @@ try {
         if ($mode -eq 'Disabled') { $options.NoAdminPrompt = $true }
         $fixture.Attempts = 0
         $fixture.ValidRequest = $false
-        & $scanner @options
+        $scanOutput = @(& $scanner @options 6>&1)
         $expectedAttempts = if ($mode -eq 'Disabled') { 0 } else { 1 }
         if ($fixture.Attempts -ne $expectedAttempts -or ($expectedAttempts -and -not $fixture.ValidRequest)) {
             throw "Wrong elevation request for $mode (calls: $($fixture.Attempts), valid options: $($fixture.ValidRequest))."
         }
         if ($mode -eq 'Approved') {
             if (Test-Path -LiteralPath $output) { throw 'The original process scanned after the elevated process completed.' }
+            if (($scanOutput -join "`n") -notmatch 'Fixture progress') { throw 'The original console did not receive progress.' }
         } else {
             $report = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $output)
             if ($report -notmatch 'Windows privileges: Standard session') { throw "Missing standard scan for $mode." }

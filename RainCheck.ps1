@@ -271,7 +271,7 @@ $traceStage = ''
 $sharedAccountLogs = @{}
 $sharedAccountLogLines = 0
 $reusedAccountLogs = 0
-$interactive = -not [Console]::IsOutputRedirected
+$interactive = $rainCheckParentConsoleWidth -gt 0 -or -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
 $lastStatusAt = [DateTime]::MinValue
 $progressSection = ''
@@ -1179,6 +1179,26 @@ if ($NativeFlossTool -and -not ($Combined -or $CheatScan -or $InspectNativeFile)
 if ($NativeModuleHistory -and -not ($Combined -or $CheatScan)) { throw 'Use -NativeModuleHistory with -Combined or -CheatScan.' }
 $singleFileReview = $InspectJar -or $InspectNativeFile
 $elevationStatus = ''
+$restoreConsoleMode = $false
+$consoleInput = [IntPtr]::Zero
+[uint32]$originalConsoleMode = 0
+if ($windowsHost -and $interactive -and -not $rainCheckParentConsoleWidth) {
+    try {
+        if (-not ('RainCheck.ConsoleInput' -as [type])) {
+            Add-Type -Namespace RainCheck -Name ConsoleInput -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern IntPtr GetStdHandle(int handle);
+[DllImport("kernel32.dll")] public static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+[DllImport("kernel32.dll")] public static extern bool SetConsoleMode(IntPtr handle, uint mode);
+'@
+        }
+        $consoleInput = [RainCheck.ConsoleInput]::GetStdHandle(-10)
+        if ([RainCheck.ConsoleInput]::GetConsoleMode($consoleInput, [ref]$originalConsoleMode) -and ($originalConsoleMode -band 0x40)) {
+            # Preserve the other input flags and enable extended flags when changing QuickEdit.
+            $restoreConsoleMode = [RainCheck.ConsoleInput]::SetConsoleMode($consoleInput, ($originalConsoleMode -bor 0x80) -band (-bnot 0x40))
+        }
+    } catch {}
+}
+try {
 function Start-AdministratorScan([string]$Path, [string]$OriginalSid, [System.Collections.IDictionary]$Parameters) {
     $options = @{}
     foreach ($name in $Parameters.Keys) {
@@ -1187,12 +1207,16 @@ function Start-AdministratorScan([string]$Path, [string]$OriginalSid, [System.Co
         $options[$name] = $value
     }
     $options.NoAdminPrompt = $true
+    $pipeName = 'RainCheckConsole-' + [guid]::NewGuid().ToString('N')
+    $parentWidth = try { [Math]::Max(1,[Console]::WindowWidth - 1) } catch { 79 }
     $request = @{
         Path = $Path
         Location = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.Path
         Sid = $OriginalSid
         Hash = if ($ExpectedScannerSha256) { $ExpectedScannerSha256 } else { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
         Options = $options
+        PipeName = $pipeName
+        ConsoleWidth = $parentWidth
     } | ConvertTo-Json -Depth 6 -Compress
     $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($request))
     $command = @'
@@ -1204,7 +1228,12 @@ try {
     if ($identity.User.Value -ne $request.Sid -or
         -not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 65 }
 } finally { $identity.Dispose() }
+$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $request.PipeName, [IO.Pipes.PipeDirection]::Out)
+$writer = $null
 try {
+    $pipe.Connect(10000)
+    $writer = [IO.StreamWriter]::new($pipe)
+    $writer.AutoFlush = $true
     $stream = [IO.File]::OpenRead($request.Path)
     try {
         if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ine $request.Hash) { exit 66 }
@@ -1212,18 +1241,62 @@ try {
         foreach ($property in $request.Options.PSObject.Properties) { $options[$property.Name] = $property.Value }
         Set-Location -LiteralPath $request.Location
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        & $request.Path @options
+        $rainCheckParentConsoleWidth = [int]$request.ConsoleWidth
+        & $request.Path @options *>&1 | ForEach-Object {
+            $message = $_.MessageData
+            $line = if ($_ -is [Management.Automation.InformationRecord] -and $_.Tags -contains 'PSHOST') {
+                @{ Text = [string]$message.Message; Color = [string]$message.ForegroundColor; NoNewline = [bool]$message.NoNewLine }
+            } else { @{ Text = [string]$_ } }
+            $writer.WriteLine(($line | ConvertTo-Json -Compress))
+        }
     } finally { $stream.Dispose() }
 } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
+    if ($writer) { $writer.WriteLine((@{Text=$_.Exception.Message; Color='Red'} | ConvertTo-Json -Compress)) }
     exit 1
+} finally {
+    if ($writer) { $writer.Dispose() }
+    $pipe.Dispose()
 }
 exit 0
 '@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command.Replace('__REQUEST__',$payload)))
     $exe = Join-Path $PSHOME $(if ($PSVersionTable.PSEdition -eq 'Desktop') { 'powershell.exe' } else { 'pwsh.exe' })
     $arguments = '-NoLogo','-NoProfile','-ExecutionPolicy',(Get-ExecutionPolicy),'-EncodedCommand',$encoded
-    Start-Process -FilePath $exe -WorkingDirectory $PSHOME -Verb RunAs -PassThru -ErrorAction Stop -ArgumentList $arguments
+    $acl = [IO.Pipes.PipeSecurity]::new()
+    $sid = [Security.Principal.SecurityIdentifier]::new($OriginalSid)
+    $acl.AddAccessRule([IO.Pipes.PipeAccessRule]::new($sid,'ReadWrite','Allow'))
+    $direction = [IO.Pipes.PipeDirection]::In
+    $transmission = [IO.Pipes.PipeTransmissionMode]::Byte
+    $pipeOptions = [IO.Pipes.PipeOptions]::Asynchronous
+    $server = if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [IO.Pipes.NamedPipeServerStream]::new($pipeName, $direction, 1, $transmission, $pipeOptions, 0, 0, $acl)
+    } else {
+        [IO.Pipes.NamedPipeServerStreamAcl]::Create($pipeName, $direction, 1, $transmission, $pipeOptions, 0, 0, $acl)
+    }
+    try {
+        $connection = $server.WaitForConnectionAsync()
+        $process = Start-Process -FilePath $exe -WorkingDirectory $PSHOME -WindowStyle Hidden -Verb RunAs -PassThru -ErrorAction Stop -ArgumentList $arguments
+        [pscustomobject]@{ Process=$process; Pipe=$server; Connection=$connection }
+        $server = $null
+    } finally { if ($server) { $server.Dispose() } }
+}
+function Show-AdministratorScanOutput($Scan) {
+    $reader = $null
+    try {
+        while (-not $Scan.Connection.IsCompleted -and -not $Scan.Process.WaitForExit(100)) {}
+        if (-not $Scan.Connection.IsCompleted) { return }
+        $Scan.Connection.GetAwaiter().GetResult()
+        $reader = [IO.StreamReader]::new($Scan.Pipe)
+        while ($null -ne ($line = $reader.ReadLine())) {
+            $message = $line | ConvertFrom-Json
+            $style = @{ NoNewline = [bool]$message.NoNewline }
+            if ($message.Color -in [Enum]::GetNames([ConsoleColor])) { $style.ForegroundColor = $message.Color }
+            Write-Host $message.Text @style
+        }
+    } finally {
+        if ($reader) { $reader.Dispose() }
+        $Scan.Pipe.Dispose()
+    }
 }
 if ($windowsHost -and ($Combined -or $CheatScan) -and -not $singleFileReview -and $interactive -and
     -not ($NoAdminPrompt -or $NoBamPrompt -or $NoPrefetchPrompt)) {
@@ -1244,9 +1317,10 @@ if ($windowsHost -and ($Combined -or $CheatScan) -and -not $singleFileReview -an
         }
         if ($administratorProcess) {
             try {
-                $administratorProcess.WaitForExit()
-                $result = $administratorProcess.ExitCode
-            } finally { $administratorProcess.Dispose() }
+                Show-AdministratorScanOutput $administratorProcess
+                $administratorProcess.Process.WaitForExit()
+                $result = $administratorProcess.Process.ExitCode
+            } finally { $administratorProcess.Process.Dispose() }
             switch ($result) {
                 0 { return }
                 65 { $elevationStatus = 'Administrator session did not match the current Windows account' }
@@ -1279,7 +1353,7 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     $now = [DateTime]::UtcNow
     if (-not $Stage -and ($now - $script:lastStatusAt).TotalMilliseconds -lt 180) { return }
     $script:lastStatusAt = $now
-    $width = if ($interactive) {
+    $width = if ($rainCheckParentConsoleWidth -gt 0) { $rainCheckParentConsoleWidth } elseif ($interactive) {
         try { [Math]::Max(1,[Console]::WindowWidth - 1) } catch { 79 }
     } else { 79 }
     $barLength = if ($width -lt 65) { 10 } else { 16 }
@@ -13263,4 +13337,7 @@ if ($Combined) {
             $liveWatchWorker.Finish.Dispose()
         }
     }
+}
+} finally {
+    if ($restoreConsoleMode) { [void][RainCheck.ConsoleInput]::SetConsoleMode($consoleInput, $originalConsoleMode -bor 0x80) }
 }

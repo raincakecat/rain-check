@@ -15,7 +15,7 @@ Visit the [Rain Check SS Tool](https://ss.raincakecat.com/) website for launch c
 curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd"
 ```
 
-3. Windows can ask once for Administrator access when the scan starts. Choose **Yes** to include protected sources such as BAM and Prefetch. Choose **No** to finish with standard access. The report lists any sources the scan could not read.
+3. Windows can ask once for Administrator access when the scan starts. Choose **Yes** to include protected sources such as BAM and Prefetch. Choose **No** to finish with standard access. Progress stays in the original Command Prompt, and the report lists any sources the scan could not read.
 4. When the scan finishes, Explorer selects the report in Downloads.
 
 ### Windows live watch
