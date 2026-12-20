@@ -1729,6 +1729,55 @@ function Get-CurseForgeReleaseEvidence([object[]]$Archives, [string]$ApiKey) {
     return $result
 }
 
+function Get-IcueProfileEvidence([IO.FileInfo]$File) {
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $settings.MaxCharactersInDocument = 2MB
+    $document = [Xml.XmlDocument]::new()
+    $document.XmlResolver = $null
+    $reader = [Xml.XmlReader]::Create($File.FullName, $settings)
+    try { $document.Load($reader) } finally { $reader.Dispose() }
+    if ($document.DocumentElement.Name -cne 'cereal' -or -not $document.SelectSingleNode('/cereal/*/profile')) {
+        throw 'Unsupported iCUE profile structure.'
+    }
+    $types = @{}
+    foreach ($node in $document.SelectNodes('/cereal//polymorphic_name')) {
+        if ($node.InnerText -cnotin 'MacroAction','KeyboardMacroActionEvent','DelayMacroActionEvent') { continue }
+        $id = 0L
+        if ([long]::TryParse($node.ParentNode.polymorphic_id,[ref]$id) -and $id -ge 2147483648 -and $id -le 4294967295) {
+            $types[($id -band 2147483647)] = $node.InnerText
+        }
+    }
+    $rows = [Collections.Generic.List[string]]::new()
+    foreach ($data in $document.SelectNodes('/cereal/*/profile//ptr_wrapper/data[events]')) {
+        $action = $data.ParentNode.ParentNode
+        $id = 0L
+        if (-not [long]::TryParse($action.polymorphic_id,[ref]$id) -or $id -lt 0 -or $id -gt 4294967295 -or
+            $types[($id -band 2147483647)] -cne 'MacroAction') { continue }
+        $keys = 0
+        $delays = 0
+        $events = $data.SelectNodes('events/*')
+        if ($events.Count -gt 4096) { continue }
+        foreach ($event in $events) {
+            $eventId = 0L
+            if (-not [long]::TryParse($event.polymorphic_id,[ref]$eventId) -or $eventId -lt 0 -or $eventId -gt 4294967295) { continue }
+            $kind = $types[($eventId -band 2147483647)]
+            if ($kind -ceq 'KeyboardMacroActionEvent' -and $event.SelectSingleNode("ptr_wrapper/data[sub='KeyPress']/keys/*")) { $keys++ }
+            if ($kind -ceq 'DelayMacroActionEvent' -and $event.SelectSingleNode('ptr_wrapper/data/delay[number(.) > 0]')) { $delays++ }
+        }
+        if ($keys -lt 2 -or -not $delays) { continue }
+        $binding = if ($action.Name -ceq 'first') { $action.ParentNode.SelectSingleNode('second/key | second/first') }
+        $assignment = if ($binding -and $binding.InnerText -cmatch '^[A-Za-z0-9_+-]{1,40}$') { "saved assignment $($binding.InnerText)" }
+            else { 'assignment unverified' }
+        $mode = $data.SelectSingleNode('base/repeatOptions/repeatMode')
+        $repeat = if ($mode -and $mode.InnerText -cmatch '^[A-Za-z]{1,30}$') { "repeat mode $($mode.InnerText)" } else { 'repeat mode unavailable' }
+        $rows.Add("Corsair iCUE saved macro | $keys keyboard presses | $delays delay events | $repeat | $assignment")
+        if ($rows.Count -ge 24) { break }
+    }
+    $rows.ToArray()
+}
+
 function Get-PuloverMacroDetails([string]$Text) {
     $groups = @([regex]::Split($Text, '(?im)(?=^\uFEFF?\[PMC Code v[\d.]+\]\|)') | Select-Object -First 24)
     foreach ($group in $groups) {
@@ -8604,6 +8653,11 @@ namespace RainCheck {
     if (-not $InspectJar) {
     Show-ScanStatus 65 'Looking for macro scripts and profiles' -Stage
     $logitechStatus = 'Settings database absent'
+    $icueChecked = 0
+    $icueSkipped = 0
+    $icueProfiles = @(foreach ($parent in @($env:APPDATA,$env:LOCALAPPDATA) | Where-Object { $_ }) {
+        foreach ($version in 'CUE','CUE4','CUE5') { Join-Path $parent "Corsair/$version/profiles" }
+    })
     if ($env:LOCALAPPDATA) {
         $logitechDirectory = Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'LGHUB') -Force -ErrorAction SilentlyContinue
         if ($logitechDirectory -and $logitechDirectory.PSIsContainer -and -not ($logitechDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -8666,6 +8720,27 @@ namespace RainCheck {
             } catch { $issues.Add("Macro scripts could not be listed: $folder") }
         }
     )
+    $icuePaths = @(
+        foreach ($folder in (@($macroFolders) + @($icueProfiles) | Sort-Object -Unique)) {
+            try {
+                $directory = Get-Item -LiteralPath $folder -Force -ErrorAction SilentlyContinue
+                if (-not $directory -or -not $directory.PSIsContainer -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                if ($windowsHost -and [RainCheck.ArchiveIndicators]::LocalDirectoryTarget($directory.FullName) -ine $directory.FullName) { continue }
+                Get-ChildItem -LiteralPath $directory.FullName -Filter '*.cueprofile' -File -Force |
+                    Select-Object -First 41 -ExpandProperty FullName
+            } catch { $icueSkipped++ }
+        }
+    ) | Sort-Object -Unique
+    foreach ($profilePath in ($icuePaths | Select-Object -First 40)) {
+        try {
+            $icueFile = Get-Item -LiteralPath $profilePath -Force -ErrorAction Stop
+            if ($icueFile.PSIsContainer -or $icueFile.Length -gt 2MB -or ($icueFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $icueSkipped++; continue }
+            $icueMacroRows = @(Get-IcueProfileEvidence $icueFile)
+            $icueChecked++
+            foreach ($icueMacro in $icueMacroRows) { Add-MacroEvidence $icueFile $icueMacro }
+        } catch { $icueSkipped++ }
+    }
+    $icueSkipped += [Math]::Max(0, @($icuePaths).Count - 40)
     # Mask strings and inline comments without changing positions used to recognize command arguments.
     $ahkIgnoredText = [regex]::new('"(?:\x60.|""|[^"\x60])*"|''(?:\x60.|''''|[^''\x60])*''|(?<!\S);.*$')
     $ahkInputPattern = [regex]::new('(?i)(?<![\w.$])(?<cmd>ControlClick|ControlSendText|ControlSend|MouseClick|Click|SendInput|SendEvent|SendPlay|SendText|Send)\b')
@@ -10827,6 +10902,8 @@ namespace RainCheck {
             public string Name { get; set; }
             public string Action { get; set; }
             public uint Reason { get; set; }
+            public long Usn { get; set; }
+            public bool HistoricalPath { get; set; }
         }
 
         public sealed class Sample {
@@ -10838,6 +10915,71 @@ namespace RainCheck {
             public Entry[] Records { get; set; }
             public string VolumeId { get; set; }
             public bool PrefetchParentRead { get; set; }
+            public bool DirectoryHistoryLimited { get; set; }
+            public bool HistoricalFileLimit { get; set; }
+            public bool HistoricalLimit { get { return DirectoryHistoryLimited || HistoricalFileLimit || SampleEnd < End; } }
+            public int HistoricalPaths { get; set; }
+        }
+
+        // Directory state is keyed by the full file reference, including its NTFS sequence.
+        public static void ReconstructHistoricalPaths(Entry[] files, Entry[] directories, Dictionary<ulong, string> anchors) {
+            var byId = new Dictionary<ulong, List<Entry>>();
+            var anchorIds = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
+            foreach (var anchor in anchors) anchorIds[anchor.Value] = anchor.Key;
+            foreach (Entry directory in directories) {
+                if (!directory.Directory || !directory.HasFileId || directory.FileId == 0) continue;
+                List<Entry> timeline;
+                if (!byId.TryGetValue(directory.FileId, out timeline)) byId.Add(directory.FileId, timeline = new List<Entry>());
+                timeline.Add(directory);
+            }
+            foreach (List<Entry> timeline in byId.Values) timeline.Sort((left, right) => left.Usn.CompareTo(right.Usn));
+            foreach (Entry file in files) {
+                if (file.Directory || !file.HasFileId || file.ParentId == 0) continue;
+                bool historical;
+                string parent = ResolveHistoricalParent(file.ParentId, file.Usn, byId, anchors, anchorIds, 0, out historical);
+                if (historical) {
+                    file.Path = parent == null ? null : Path.Combine(parent, file.Name);
+                    file.HistoricalPath = file.Path != null;
+                }
+            }
+        }
+
+        private static string ResolveHistoricalParent(ulong id, long usn, Dictionary<ulong, List<Entry>> byId,
+            Dictionary<ulong, string> anchors, Dictionary<string, ulong> anchorIds, int depth, out bool historical) {
+            historical = false;
+            if (depth >= 16 || id == 0) return null;
+            List<Entry> entries;
+            if (!byId.TryGetValue(id, out entries)) {
+                string anchor;
+                if (!anchors.TryGetValue(id, out anchor)) return null;
+                for (string ancestor = Path.GetDirectoryName(anchor); ancestor != null; ancestor = Path.GetDirectoryName(ancestor)) {
+                    ulong ancestorId;
+                    if (!anchorIds.TryGetValue(ancestor, out ancestorId) || !byId.ContainsKey(ancestorId)) continue;
+                    bool moved;
+                    string oldAncestor = ResolveHistoricalParent(ancestorId, usn, byId, anchors, anchorIds, depth + 1, out moved);
+                    historical = true;
+                    return oldAncestor == null ? null : Path.Combine(oldAncestor, anchor.Substring(ancestor.Length).TrimStart('\\'));
+                }
+                return anchor;
+            }
+            historical = true;
+            int lo = 0, hi = entries.Count;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (entries[mid].Usn < usn) lo = mid + 1; else hi = mid;
+            }
+            Entry state;
+            if (lo > 0) {
+                state = entries[lo - 1];
+                if ((state.Reason & (FileDelete | RenameOld)) != 0 || (state.Reason & (FileCreate | RenameNew)) == 0) return null;
+            } else {
+                state = entries[0];
+                if ((state.Reason & (FileDelete | RenameOld)) == 0 || (state.Reason & (FileCreate | RenameNew)) != 0) return null;
+            }
+            if (state.ParentId == id) return null;
+            bool parentHistorical;
+            string parent = ResolveHistoricalParent(state.ParentId, usn, byId, anchors, anchorIds, depth + 1, out parentHistorical);
+            return parent == null ? null : Path.Combine(parent, state.Name);
         }
 
         public static Sample Read(string drive, DateTime since, string[] names, string standalonePattern, string archivePattern, string[] directories, string[] trackedPaths, string prefetchFolder) {
@@ -10851,6 +10993,10 @@ namespace RainCheck {
             var found = new Queue<Entry>();
             var trackedChanges = new Queue<Entry>();
             var previousNames = new Dictionary<ulong, Entry>();
+            var directoryHistory = new List<Entry>();
+            var historicalFiles = new Queue<Entry>();
+            var trackedNames = new HashSet<string>(known, StringComparer.OrdinalIgnoreCase);
+            foreach (string path in trackedPaths) trackedNames.Add(Path.GetFileName(path));
             var sample = new Sample();
             using (var volume = CreateFile(@"\\.\" + drive.TrimEnd('\\'), 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
                 if (volume.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -10860,6 +11006,12 @@ namespace RainCheck {
                     throw new Win32Exception(Marshal.GetLastWin32Error());
                 if (count < 24) throw new InvalidDataException("Truncated journal metadata.");
                 var parents = ReadParentPaths(drive, directories);
+                var scopedDirectories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { drive };
+                foreach (string directory in directories) {
+                    if (!directory.StartsWith(drive, StringComparison.OrdinalIgnoreCase)) continue;
+                    for (string ancestor = directory; ancestor != null && scopedDirectories.Count < 2048; ancestor = Path.GetDirectoryName(ancestor))
+                        scopedDirectories.Add(ancestor);
+                }
                 ulong? prefetchId = null;
                 foreach (var directory in parents) {
                     if (String.Equals(directory.Value + "\\", prefetchFolder, StringComparison.OrdinalIgnoreCase)) {
@@ -10869,7 +11021,8 @@ namespace RainCheck {
                     }
                 }
                 long end = BitConverter.ToInt64(journal, 16);
-                long current = Math.Max(BitConverter.ToInt64(journal, 8), (end - Window) & ~7L);
+                // Start at the first retained record or a journal page boundary within the capture window.
+                long current = Math.Max(BitConverter.ToInt64(journal, 8), (end - Window) & ~4095L);
                 sample.Id = BitConverter.ToUInt64(journal, 0);
                 sample.First = BitConverter.ToInt64(journal, 8);
                 sample.End = end;
@@ -10884,7 +11037,7 @@ namespace RainCheck {
                 Buffer.BlockCopy(journal, 0, request, 32, 8);
                 request[40] = 2;
                 request[42] = 3;
-                var data = new byte[262144];
+                var data = new byte[1024 * 1024];
                 for (int batch = 0; current < end && batch < 64; batch++) {
                     Buffer.BlockCopy(BitConverter.GetBytes(current), 0, request, 0, 8);
                     if (!DeviceIoControl(volume, ReadJournal, request, request.Length, data, data.Length, out count, IntPtr.Zero))
@@ -10894,8 +11047,12 @@ namespace RainCheck {
                         if (count - offset < 8) throw new InvalidDataException("Truncated journal record.");
                         int length = BitConverter.ToInt32(data, offset);
                         if (length < 8 || length > count - offset) throw new InvalidDataException("Invalid journal record size.");
-                        Entry entry = Parse(data, offset, length, since);
+                        Entry entry = ParseRecord(data, offset, length, since, true);
                         if (entry != null) {
+                            if (entry.Directory && entry.HasFileId && (entry.Reason & (Names | FileCreate)) != 0) {
+                                if (directoryHistory.Count < 8192) directoryHistory.Add(entry);
+                                else sample.DirectoryHistoryLimited = true;
+                            }
                             string directory;
                             if (entry.HasFileId && parents.TryGetValue(entry.ParentId, out directory))
                                 entry.Path = Path.Combine(directory, entry.Name);
@@ -10905,6 +11062,13 @@ namespace RainCheck {
                                 entry.Name.EndsWith(".pf", StringComparison.OrdinalIgnoreCase);
                             bool prefetchDirectoryChange = entry.HasFileId && entry.Directory &&
                                 prefetchId == entry.FileId && (entry.Reason & SecurityChange) != 0;
+                            if (!entry.Directory && entry.HasFileId && (entry.Reason & Names) != 0 &&
+                                (isTracked || (entry.Reason & RenameNew) != 0 || trackedNames.Contains(entry.Name) ||
+                                 archive.IsMatch(entry.Name) || Regex.IsMatch(entry.Name, @"\.(?:jar|zip)(?:\.disabled)?$", options) ||
+                                 (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) && standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name))))) {
+                                if (historicalFiles.Count == 8192) { historicalFiles.Dequeue(); sample.HistoricalFileLimit = true; }
+                                historicalFiles.Enqueue(entry);
+                            }
                             if (prefetchDirectoryChange) entry.Path = prefetchFolder.TrimEnd('\\');
                             if ((isTracked && (entry.Reason & Content) != 0) ||
                                 (isPrefetch && (entry.Reason & (Names | SecurityChange)) != 0) || prefetchDirectoryChange) {
@@ -10940,14 +11104,49 @@ namespace RainCheck {
                     current = next;
                 }
                 sample.SampleEnd = Math.Min(current, end);
+                if (!sample.DirectoryHistoryLimited && current >= end && directoryHistory.Count != 0) {
+                    var candidates = historicalFiles.ToArray();
+                    var anchors = ReadParentPaths(drive, new List<string>(scopedDirectories).ToArray());
+                    ReconstructHistoricalPaths(candidates, directoryHistory.ToArray(), anchors);
+                    var added = new Queue<Entry>();
+                    var earlier = new Dictionary<ulong, Entry>();
+                    var existing = new HashSet<Entry>(found);
+                    existing.UnionWith(trackedChanges);
+                    foreach (Entry entry in candidates) {
+                        bool relevantHistory = entry.HistoricalPath &&
+                            (tracked.Contains(entry.Path) || trackedNames.Contains(entry.Name) || archive.IsMatch(entry.Name) ||
+                             (Regex.IsMatch(entry.Name, @"\.(?:jar|zip)(?:\.disabled)?$", options) &&
+                              entry.Path.IndexOf(@"\mods\", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                             (Regex.IsMatch(entry.Name, @"\.(?:exe|dll|msi)$", options) && standalone.IsMatch(Path.GetFileNameWithoutExtension(entry.Name))));
+                        if (entry.Action == "Previous name recorded" && (relevantHistory || existing.Contains(entry))) earlier[entry.FileId] = entry;
+                        Entry old;
+                        if (entry.Action == "New name recorded" && earlier.TryGetValue(entry.FileId, out old)) {
+                            earlier.Remove(entry.FileId);
+                            if (entry.Time >= old.Time && entry.Time - old.Time <= TimeSpan.FromSeconds(10)) {
+                                entry.PreviousPath = old.Path;
+                                entry.PreviousName = old.Name;
+                                if (old.HistoricalPath) relevantHistory = true;
+                            }
+                        }
+                        if (!relevantHistory || existing.Contains(entry)) continue;
+                        if (added.Count == 100) added.Dequeue();
+                        added.Enqueue(entry);
+                    }
+                    foreach (Entry entry in added) found.Enqueue(entry);
+                }
             }
             var records = new List<Entry>(found);
             foreach (Entry entry in trackedChanges) if (!records.Contains(entry)) records.Add(entry);
+            foreach (Entry entry in records) if (entry.HistoricalPath) sample.HistoricalPaths++;
             sample.Records = records.ToArray();
             return sample;
         }
 
         private static Entry Parse(byte[] data, int offset, int length, DateTime since) {
+            return ParseRecord(data, offset, length, since, false);
+        }
+
+        private static Entry ParseRecord(byte[] data, int offset, int length, DateTime since, bool includeDirectoryHistory) {
             int version = BitConverter.ToUInt16(data, offset + 4);
             int shift = version == 2 ? 0 : version == 3 ? 16 : -1;
             if (shift < 0 || length < 60 + shift) return null;
@@ -10957,13 +11156,15 @@ namespace RainCheck {
             int nameOffset = BitConverter.ToUInt16(data, offset + 58 + shift);
             long stamp = BitConverter.ToInt64(data, offset + 32 + shift);
             bool directory = (attributes & 16) != 0;
-            if (stamp <= 0 || (directory && (reason & SecurityChange) == 0) ||
+            if (stamp <= 0 || (directory && (reason & SecurityChange) == 0 && (!includeDirectoryHistory || (reason & (Names | FileCreate)) == 0)) ||
                 (reason & (Names | Content | SecurityChange)) == 0 ||
                 nameLength == 0 || (nameLength & 1) != 0 || nameOffset < 60 + shift || nameOffset + nameLength > length) return null;
-            DateTime time = DateTime.FromFileTimeUtc(stamp);
+            DateTime time;
+            try { time = DateTime.FromFileTimeUtc(stamp); }
+            catch (ArgumentOutOfRangeException) { return null; }
             if (time < since) return null;
             string name = Encoding.Unicode.GetString(data, offset + nameOffset, nameLength);
-            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+            if (name == "." || name == ".." || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
             string action = (reason & FileDelete) != 0 ? "Deleted name" :
                 (reason & RenameOld) != 0 ? "Previous name recorded" :
                 (reason & RenameNew) != 0 ? "New name recorded" :
@@ -10973,7 +11174,8 @@ namespace RainCheck {
             bool idSupported = version == 2 ||
                 (BitConverter.ToUInt64(data, offset + 16) == 0 && BitConverter.ToUInt64(data, offset + 32) == 0);
             return new Entry {
-                Time = time, Name = name, Action = action, HasFileId = idSupported, Reason = reason, Directory = directory,
+                Time = time, Usn = BitConverter.ToInt64(data, offset + 24 + shift), Name = name, Action = action,
+                HasFileId = idSupported, Reason = reason, Directory = directory,
                 FileId = BitConverter.ToUInt64(data, offset + 8),
                 ParentId = BitConverter.ToUInt64(data, offset + (version == 2 ? 16 : 24))
             };
@@ -11000,12 +11202,24 @@ namespace RainCheck {
                     $volumeLabel = if ($sample.VolumeId) { $sample.VolumeId } else { 'unavailable' }
                     $journalRanges.Add(('USN journal range | {0} | ID {1:X16} | Volume {2} | Retained {3} to {4} | Sampled {5} to {6}' -f
                         $drive.Name,$sample.Id,$volumeLabel,$sample.First,$sample.End,$sample.SampleStart,$sample.SampleEnd))
+                    $journalLimits = @(
+                        if ($sample.SampleStart -gt $sample.First) { 'Older retained records outside the sample window' }
+                        if ($sample.SampleEnd -lt $sample.End) { 'Read stopped before the sampled range reached the journal end' }
+                        if ($sample.DirectoryHistoryLimited) { 'Directory record budget reached' }
+                        if ($sample.HistoricalFileLimit) { 'Older file candidates dropped at the reconstruction budget' }
+                    )
+                    $reconstructionStatus = if ($sample.DirectoryHistoryLimited -or $sample.SampleEnd -lt $sample.End) {
+                        'Skipped because the sampled directory history is incomplete'
+                    } else { "$($sample.HistoricalPaths) paths" }
+                    $historicalLimit = if ($journalLimits.Count) { ' | ' + ($journalLimits -join ' | ') }
+                    $journalRanges.Add("USN historical parent reconstruction | $($drive.Name) | $reconstructionStatus$historicalLimit")
                     $created = try { [RainCheck.NtfsHistory]::GetJournalFileCreation($drive.Name) } catch { $null }
                     if ($created -and $boot -and $created -gt $boot.ToUniversalTime()) {
                         $journalRanges.Add("USN journal file metadata | $($drive.Name) | Created $(Format-LocalTimestamp $created) | Windows boot $(Format-LocalTimestamp $boot) | Creation timestamp follows boot")
                     }
                     foreach ($entry in $records) {
-                        $resolution = if ($entry.Path) { 'parent matched a known directory' } else { 'filename lead' }
+                        $resolution = if ($entry.HistoricalPath) { 'historical path reconstructed from retained directory records' }
+                            elseif ($entry.Path) { 'parent matched a directory present at scan time' } else { 'filename lead' }
                         $action = "$($entry.Action) in NTFS journal ($resolution)"
                         if ($entry.PreviousName) { $action += " | Earlier name: $($entry.PreviousName)" }
                         $filename = if ($entry.Path) { $entry.Path } else { "$($entry.Name) [volume $($drive.Name)]" }
@@ -11868,14 +12082,18 @@ namespace RainCheck {
                     $config.CreateNoWindow = $true
                     $config.RedirectStandardOutput = $true
                     $config.RedirectStandardError = $true
+                    $srumStatus = 'Windows powercfg could not start the energy export'
                     $srumProcess = [Diagnostics.Process]::Start($config)
                     $srumProcess.BeginOutputReadLine()
                     $srumProcess.BeginErrorReadLine()
-                    if (-not $srumProcess.WaitForExit(6000)) { throw 'Export timed out' }
+                    $srumStatus = 'Windows powercfg energy export timed out after 15 seconds'
+                    if (-not $srumProcess.WaitForExit(15000)) { throw 'Export timed out' }
+                    $srumStatus = "Windows powercfg energy export failed (exit $($srumProcess.ExitCode))"
                     if ($srumProcess.ExitCode -ne 0) { throw 'Export failed' }
                     $srumPath = $srumScratch
                 }
                 if ($srumPath) {
+                    $srumStatus = "$srumSource could not be read within scan limits"
                     $file = Get-Item -LiteralPath $srumPath -Force -ErrorAction Stop
                     if ($file.PSIsContainer -or $file.Length -gt 32MB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsupported CSV' }
                     $gameExecutables = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -11927,7 +12145,7 @@ namespace RainCheck {
                     if ($rowsRead -gt 50000 -or $srumRows.Count -ge 256) { $srumStatus += ' | Read or path limit reached' }
                 }
             } catch {
-                $srumStatus = if ($SrumCsv) { 'Supplied CSV could not be read within scan limits' } else { 'Automatic energy export unavailable or timed out' }
+                # The report retains the stage that failed. Raw powercfg output can contain local paths.
             } finally {
                 if ($srumProcess) {
                     try { if (-not $srumProcess.HasExited) { $srumProcess.Kill(); [void]$srumProcess.WaitForExit(1000) } }
@@ -12994,6 +13212,7 @@ namespace RainCheck {
         'Macro evidence'
         '--------------'
         "Logitech G HUB: $logitechStatus"
+        "Corsair iCUE: $icueChecked readable XML profiles checked | $icueSkipped skipped or unreadable | Onboard and active-profile state unverified"
         foreach ($record in $macroJournalChanges) {
             "Macro file history | $(Format-History $record) | $($record.Path)"
         }

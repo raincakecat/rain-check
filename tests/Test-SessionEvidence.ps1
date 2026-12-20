@@ -11,6 +11,19 @@ $logs = Join-Path $game 'logs'
 try {
     $macros = Join-Path $game 'macros'
     $null = New-Item -ItemType Directory -Path $downloads,$mods,$logs,$macros
+    $profile = @'
+<cereal><value0><profile><properties><value0><actions><value0><first>
+<polymorphic_id>2147483661</polymorphic_id><polymorphic_name>MacroAction</polymorphic_name>
+<ptr_wrapper><data><base><repeatOptions><repeatMode>NoRepeat</repeatMode></repeatOptions></base>
+<events>
+<value0><polymorphic_id>2147483662</polymorphic_id><polymorphic_name>KeyboardMacroActionEvent</polymorphic_name><ptr_wrapper><data><keys><value0>F9</value0></keys><sub>KeyPress</sub></data></ptr_wrapper></value0>
+<value1><polymorphic_id>2147483663</polymorphic_id><polymorphic_name>DelayMacroActionEvent</polymorphic_name><ptr_wrapper><data><delay>125</delay></data></ptr_wrapper></value1>
+<value2><polymorphic_id>14</polymorphic_id><ptr_wrapper><data><keys><value0>F10</value0></keys><sub>KeyPress</sub></data></ptr_wrapper></value2>
+</events></data></ptr_wrapper></first><second><key>G4</key><event>Click</event></second>
+</value0></actions></value0></properties></profile></value0></cereal>
+'@
+    [IO.File]::WriteAllText((Join-Path $macros 'assigned-sequence.cueprofile'),$profile)
+    [IO.File]::WriteAllText((Join-Path $macros 'single-press.cueprofile'),$profile.Replace('<sub>KeyPress</sub></data></ptr_wrapper></value2>','<sub>KeyRelease</sub></data></ptr_wrapper></value2>'))
     [IO.File]::WriteAllLines((Join-Path $macros 'http-client.ahk'),@('Loop 3 {','  req.send()','  req . Click()','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'printed-examples.ahk'),@('Loop 3 {','  FileAppend("SendInput({LButton})", "*")','  FileAppend("Click()", "*") ; Send "{a}{b}"','}'))
     [IO.File]::WriteAllLines((Join-Path $macros 'real-keyboard.ahk'),@('F8:: {','  Loop 3 {','    SendInput("{F1}{F2}")','  }','}'))
@@ -380,6 +393,12 @@ try {
     $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
     $timelinePath = [IO.Path]::ChangeExtension($reportPath, '.timeline.csv')
     $report = [IO.File]::ReadAllText($reportPath)
+    if ($report -notmatch 'Corsair iCUE: 2 readable XML profiles checked' -or
+        $report -notmatch 'assigned-sequence\.cueprofile.*Corsair iCUE saved macro \| 2 keyboard presses \| 1 delay events \| repeat mode NoRepeat \| saved assignment G4' -or
+        $report -match 'single-press\.cueprofile.*Corsair iCUE saved macro' -or
+        (Get-Content -Raw -LiteralPath $htmlPath) -notmatch 'Corsair iCUE saved macro') {
+        throw 'iCUE profile coverage missed an assigned sequence or included a single press as a timed macro.'
+    }
     if ($report -notmatch 'SRUM: Imported SRUM CSV \| 1 relevant executable paths' -or
         $report -notmatch ('(?m)^SRUM activity \| ' + [regex]::Escape($first) + ' \| .+ \| 2 records') -or
         $report -match 'unrelated-srum\.exe' -or (Get-Content -Raw -LiteralPath $htmlPath) -notmatch 'SRUM activity') {
@@ -543,6 +562,40 @@ try {
     }
     [Array]::Copy([BitConverter]::GetBytes([uint32]0x200),0,$journalRecord,40,4)
     if ($parseJournalRecord.Invoke($null,$arguments)) { throw 'An unrelated directory deletion became a file finding.' }
+    $journalType = [RainCheck.NtfsHistory+Entry]
+    $anchors = [Collections.Generic.Dictionary[uint64,string]]::new()
+    $anchors.Add(5,'T:\')
+    $anchors.Add(10,'T:\New Instance')
+    $anchors.Add(20,'T:\New Instance\mods')
+    $older = $journalType::new()
+    $older.HasFileId = $true; $older.ParentId = 20; $older.Usn = 90; $older.Name = 'old-mod.jar'
+    $later = $journalType::new()
+    $later.HasFileId = $true; $later.ParentId = 20; $later.Usn = 130; $later.Name = 'new-mod.jar'
+    $deleted = $journalType::new()
+    $deleted.HasFileId = $true; $deleted.ParentId = 31; $deleted.Usn = 85; $deleted.Name = 'retained.jar'
+    $unsupported = $journalType::new()
+    $unsupported.ParentId = 20; $unsupported.Usn = 85; $unsupported.Name = 'unknown.jar'
+    $ambiguous = $journalType::new()
+    $ambiguous.HasFileId = $true; $ambiguous.ParentId = 20; $ambiguous.Usn = 105; $ambiguous.Name = 'between-names.jar'
+    $ambiguous.Path = 'T:\New Instance\mods\between-names.jar'
+    $reused = $journalType::new()
+    $reused.HasFileId = $true; $reused.ParentId = ([uint64]1 -shl 48) + 20; $reused.Usn = 85; $reused.Name = 'different-parent.jar'
+    function New-JournalDirectory([uint64]$Id,[uint64]$Parent,[long]$Usn,[uint32]$Reason,[string]$Name) {
+        $row = $journalType::new()
+        $row.Directory = $true; $row.HasFileId = $true; $row.FileId = $Id
+        $row.ParentId = $Parent; $row.Usn = $Usn; $row.Reason = $Reason; $row.Name = $Name
+        $row
+    }
+    $directories = @(
+        (New-JournalDirectory 10 5 100 0x1000 'Old Instance')
+        (New-JournalDirectory 10 5 110 0x2000 'New Instance')
+        (New-JournalDirectory 31 20 95 0x200 'retired')
+    )
+    [RainCheck.NtfsHistory]::ReconstructHistoricalPaths(@($older,$later,$deleted,$unsupported,$ambiguous,$reused),$directories,$anchors)
+    if ($older.Path -ne 'T:\Old Instance\mods\old-mod.jar' -or $later.Path -ne 'T:\New Instance\mods\new-mod.jar' -or
+        $deleted.Path -ne 'T:\Old Instance\mods\retired\retained.jar' -or ($unsupported.Path -or $ambiguous.Path -or $reused.Path) -or -not $older.HistoricalPath) {
+        throw 'NTFS reconstruction lost a supported path or attributed an unsupported, ambiguous, or reused parent.'
+    }
     $nativeBlock = [regex]::Match($report,'(?ms)^Native file review\r?\n.*?(?=^Minecraft native runtime evidence)').Value
     $runtimeBlock = [regex]::Match($report,'(?ms)^Minecraft native runtime evidence\r?\n.*?(?=^Process overlap)').Value
     foreach ($value in $native,$nativeCopy,'AimAssist | 0x300','AutoClicker | 0x336','UTF-16LE, constant XOR','Decoded x64 entry-block reference at file offset 0x200',$possibleNative,'Possible x64 code reference at file offset 0x200',$unwindNative,'SilentAim | 0x300 | .rdata | ASCII | Decoded x64 entry-block reference at file offset 0x200') {

@@ -4,7 +4,7 @@ The checker runs from one command and writes a local report. These items are can
 
 ## First implementation
 
-Common launcher path discovery, compact scan coverage counts, single-JAR diagnostics, selected saved JSON settings, and NTFS journal path leads based on currently inspected parent directories are implemented. More launcher fixtures, verified per-client config schemas, and reconstruction for historical parents remain follow-ups.
+Common launcher path discovery, compact scan coverage counts, single-JAR diagnostics, selected saved JSON settings, and NTFS journal path leads based on current directories or retained parent transitions are implemented. More launcher fixtures and verified per-client config schemas remain follow-ups.
 
 ## Highest priority
 
@@ -22,7 +22,9 @@ Common launcher path discovery, compact scan coverage counts, single-JAR diagnos
 ## Implemented scan follow-ups
 
 - The scan follows local manifest class-path entries from live launch JARs and records the declaring archive. Fabric refmaps can add the declared mapped selector to existing bytecode evidence. Version-specific class selection and mapping-aware behavior classification remain follow-ups.
-- The scan reports AutoIt timed-input indicators, local shell shortcut targets tied to existing findings, and relevant Minecraft or JVM crash logs. iCUE, Jump Lists, and SRUM remain follow-ups.
+- The scan reports AutoIt timed-input indicators, relevant Minecraft or JVM crash logs, and matching shortcuts found in supported local Jump Lists. SRUM CSV import passed fixture testing. The automatic Administrator export was read successfully on Windows. The live export reached the row limit, so the report marked that coverage as partial.
+- Supported iCUE profile exports report timed keyboard sequences, saved key bindings, and repeat mode. Mouse actions, onboard profiles, and active assignment state still need separate coverage. [Corsair profile exports](https://help.corsair.com/hc/en-us/articles/9399098258189-iCUE-How-to-Import-and-export-iCUE-profiles)
+- The NTFS reader reconstructs older mod paths when it can resolve the full parent IDs against retained directory transitions. Fixture coverage includes renamed ancestors, deleted directories, unresolved parents, and reused parent references. Elevated tests on the Windows system volume reconstructed the original instance path and an already deleted subdirectory. The report distinguishes older retained records outside the sample from a read that stopped early.
 - Java Prefetch can report known filenames and flagged or unavailable instance JAR paths. Adding new candidates from Prefetch to static inspection remains a follow-up.
 - A supplied `.mrpack` can be compared with the selected instance's top-level mod files. Linux now has a same-user process lookup for identifying a running game and its instance, with a portable regression fixture.
 - Resource pack findings show when a higher-priority local pack in the latest recorded reload contains the same flagged asset on disk. Resolving effective models and textures across the full stack remains a follow-up.
