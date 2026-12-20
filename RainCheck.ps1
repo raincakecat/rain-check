@@ -5071,10 +5071,15 @@ namespace RainCheck {
             public List<string> QueueFields;
             public List<string> Hooks, MixinTargets;
             public List<string> ModuleLabels;
+            public List<string> CleartextReviewLabels;
             public List<KeyValuePair<string, byte[]>> EncodedLabels;
             public int? LabelDecoderKey;
             public string PayloadResource, PayloadReader, PayloadKeyField;
             public Dictionary<string, byte[]> LiteralByteFields;
+            public bool ConstructsOpaqueString, ReadsEncodedString;
+            public List<string> InitializedArrayFields;
+            public List<KeyValuePair<string, string>> ArrayStringCalls;
+            public List<string> LiteralStringCalls;
 
             internal MethodActions InArchive(string archive) {
                 var copy = (MethodActions)MemberwiseClone();
@@ -5468,7 +5473,7 @@ namespace RainCheck {
             new[] { "entityesp", "playeresp", "storageesp", "blockesp", "xray", "tracers" }
         };
 
-        private static string NormalizeModuleLabel(string label) {
+        private static string NormalizeLabelText(string label) {
             if (String.IsNullOrEmpty(label) || label.Length > 64) return null;
             var normalized = new StringBuilder(label.Length);
             foreach (char original in label) {
@@ -5477,9 +5482,23 @@ namespace RainCheck {
                 if (!(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z')) return null;
                 normalized.Append(Char.ToLowerInvariant(c));
             }
-            string key = normalized.ToString();
-            foreach (string[] family in ModuleLabelsByFamily) if (Array.IndexOf(family, key) >= 0) return key;
-            return null;
+            return normalized.ToString();
+        }
+
+        private static string NormalizeModuleLabel(string label) {
+            string key = NormalizeLabelText(label);
+            return IsModuleLabel(key) ? key : null;
+        }
+
+        private static bool IsModuleLabel(string key) {
+            if (key == null) return false;
+            foreach (string[] family in ModuleLabelsByFamily) if (Array.IndexOf(family, key) >= 0) return true;
+            return false;
+        }
+
+        private static bool IsCleartextReviewLabel(string key) {
+            return key == "killaura" || key == "triggerbot" || key == "aimassist" || key == "autototem" ||
+                key == "autocrystal" || key == "clickcrystals" || key == "maceaura" || key == "reach";
         }
 
         private static bool TryIntLiteral(byte[] code, ref int offset, out int value) {
@@ -5644,6 +5663,31 @@ namespace RainCheck {
             return owner + "." + symbols.Text[symbols.A[signature]] + descriptor;
         }
 
+        private static bool IsArrayStringHelper(string descriptor) {
+            return descriptor == "([B)Ljava/lang/String;" || descriptor == "([C)Ljava/lang/String;";
+        }
+
+        private const string StringInputHelper = "(Ljava/lang/String;)Ljava/lang/String;";
+
+        private static bool IsImmediateIntInstruction(int opcode) {
+            return (opcode >= 2 && opcode <= 8) || opcode == 16 || opcode == 17;
+        }
+
+        // Identify an inline initializer's shape without reading values stored in the array.
+        private static int FindArrayFieldStore(byte[] code, int offset, int storeOpcode) {
+            int stores = 0;
+            while (stores < 64 && offset + 1 < code.Length && code[offset] == 89) {
+                offset++;
+                if (!IsImmediateIntInstruction(code[offset])) return -1;
+                offset = OpcodeEnd(code, offset);
+                if (offset >= code.Length || !IsImmediateIntInstruction(code[offset])) return -1;
+                offset = OpcodeEnd(code, offset);
+                if (offset >= code.Length || code[offset++] != storeOpcode) return -1;
+                stores++;
+            }
+            return stores >= 2 && offset + 2 < code.Length && code[offset] == 179 ? offset : -1;
+        }
+
         private static MethodActions ReadMethodCode(BinaryReader reader, ClassSymbols symbols, string owner, string name, string descriptor, string path) {
             Skip(reader, 4); // max_stack and max_locals
             int length = Int32BE(reader);
@@ -5663,18 +5707,48 @@ namespace RainCheck {
             var entityLocals = symbols.TraceHitEntity ? new HashSet<int>() : null;
             int knownReceiverCall = -1;
             string knownReceiverTarget = null;
+            bool inspectStringShape = length <= 512 && (IsArrayStringHelper(descriptor) || descriptor == StringInputHelper);
+            bool arrayOperation = false, transformsInLoop = false, constructsString = false;
+            bool loadedStringLiteral = false;
+            int arrayReadOffset = -1, arrayWriteOffset = -1;
+            int arrayFieldStore = -1;
+            string loadedArrayField = null;
             for (int i = 0; i < code.Length;) {
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
+                if (inspectStringShape) {
+                    if (op == 51 || op == 52) {
+                        arrayReadOffset = i;
+                        arrayOperation = false;
+                    }
+                    if (arrayReadOffset >= 0 && op >= 96 && op <= 131) arrayOperation = true;
+                    if (arrayOperation && (op == 84 || op == 85)) arrayWriteOffset = i;
+                    if (op >= 153 && op <= 167 && next == i + 3 && arrayReadOffset >= 0 && arrayWriteOffset > arrayReadOffset) {
+                        int branch = unchecked((short)((code[i + 1] << 8) | code[i + 2]));
+                        if (branch < 0 && i + branch <= arrayReadOffset) transformsInLoop = true;
+                    }
+                }
+                if (name == "<clinit>" && op == 188 && (code[i + 1] == 8 || code[i + 1] == 5) &&
+                    IsImmediateIntInstruction(previousOpcode)) {
+                    arrayFieldStore = FindArrayFieldStore(code, next, code[i + 1] == 8 ? 84 : 85);
+                }
+                string nextArrayField = null;
+                bool nextStringLiteral = false;
                 if (op == 187) knownReceiverTarget = NewInterfaceReceiver(code, i, symbols, reader, ref joins, out knownReceiverCall);
                 if (op == 18 || op == 19) {
                     int index = op == 18 ? code[i + 1] : (code[i + 1] << 8) | code[i + 2];
-                    if (symbols.Tag[index] == 8 && (method.ModuleLabels == null || method.ModuleLabels.Count < 12)) {
+                    if (symbols.Tag[index] == 8) {
+                        nextStringLiteral = true;
                         string label = symbols.Text[symbols.A[index]];
-                        if (NormalizeModuleLabel(label) != null) {
+                        string key = NormalizeLabelText(label);
+                        if (IsModuleLabel(key) && (method.ModuleLabels == null || method.ModuleLabels.Count < 12)) {
                             if (method.ModuleLabels == null) method.ModuleLabels = new List<string>();
                             if (!method.ModuleLabels.Contains(label)) method.ModuleLabels.Add(label);
+                        }
+                        if (IsCleartextReviewLabel(key) && (method.CleartextReviewLabels == null || method.CleartextReviewLabels.Count < 8)) {
+                            if (method.CleartextReviewLabels == null) method.CleartextReviewLabels = new List<string>();
+                            if (!method.CleartextReviewLabels.Contains(label)) method.CleartextReviewLabels.Add(label);
                         }
                     }
                 } else if (op == 188 && code[i + 1] == 10 && previousOffset >= 0) {
@@ -5701,6 +5775,29 @@ namespace RainCheck {
                     string target = symbols.Text[symbols.A[signature]];
                     string type = symbols.Text[symbols.B[signature]];
                     if (targetOwner == null || target == null || type == null) throw new InvalidDataException("Invalid bytecode reference.");
+                    if (inspectStringShape && op == 183 && targetOwner == "java/lang/String" && target == "<init>" &&
+                        (type.StartsWith("([C", StringComparison.Ordinal) || type.StartsWith("([B", StringComparison.Ordinal))) constructsString = true;
+                    if (inspectStringShape && descriptor == StringInputHelper &&
+                        targetOwner == "java/util/Base64$Decoder" && target == "decode" && type == "(Ljava/lang/String;)[B")
+                        method.ReadsEncodedString = true;
+                    if (targetOwner == owner) {
+                        if ((op == 178 || i == arrayFieldStore) && (type == "[B" || type == "[C")) {
+                            if (op == 178) nextArrayField = target;
+                            else {
+                                if (method.InitializedArrayFields == null) method.InitializedArrayFields = new List<string>();
+                                if (method.InitializedArrayFields.Count < 16) method.InitializedArrayFields.Add(target);
+                            }
+                        }
+                        if (op == 184 && loadedArrayField != null && IsArrayStringHelper(type)) {
+                            if (method.ArrayStringCalls == null) method.ArrayStringCalls = new List<KeyValuePair<string, string>>();
+                            if (method.ArrayStringCalls.Count < 16)
+                                method.ArrayStringCalls.Add(new KeyValuePair<string, string>(owner + "." + target + type, loadedArrayField));
+                        }
+                        if (op == 184 && loadedStringLiteral && type == StringInputHelper) {
+                            if (method.LiteralStringCalls == null) method.LiteralStringCalls = new List<string>();
+                            if (method.LiteralStringCalls.Count < 16) method.LiteralStringCalls.Add(owner + "." + target + type);
+                        }
+                    }
                     GameAction action = IdentifyAction(targetOwner, target, op, previousOpcode, previousConstant);
                     if (op == 178 && previousOpcode == 16 && code[previousOffset + 1] == 40 &&
                         ((targetOwner == "net/minecraft/class_1713" && target == "field_7791") ||
@@ -5772,6 +5869,8 @@ namespace RainCheck {
                 previousOffset = i;
                 previousOpcode = op;
                 previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
+                loadedArrayField = nextArrayField;
+                loadedStringLiteral = nextStringLiteral;
                 i = next;
             }
             if (distinctActions &&
@@ -5779,6 +5878,8 @@ namespace RainCheck {
                                    GameAction.Cancel | GameAction.BlockUse | GameAction.Slot | GameAction.DepthOutline)) != 0) {
                 method.Fingerprint = FingerprintMethod(code, fingerprintActions);
             }
+            method.ConstructsOpaqueString = transformsInLoop && constructsString &&
+                (IsArrayStringHelper(descriptor) || method.ReadsEncodedString);
             return method;
         }
 
@@ -5865,7 +5966,8 @@ namespace RainCheck {
         }
 
         private static void ReadClassMethods(BinaryReader reader, ClassSymbols symbols, string path,
-            Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> parsedOwners) {
+            Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> parsedOwners,
+            List<string> stringFindings, List<string> stringContext) {
             Short(reader); // access flags
             string owner = symbols.Name(Short(reader));
             if (parsedOwners != null) parsedOwners.Add(owner);
@@ -5957,6 +6059,51 @@ namespace RainCheck {
                 if (method.Hooks != null && mixinTargets.Count > 0) method.MixinTargets = mixinTargets;
                 if (!methods.ContainsKey(method.Key)) methods.Add(method.Key, method);
             }
+            if (stringFindings == null || (stringFindings.Count >= 24 && stringContext.Count >= 24)) return;
+            HashSet<string> arrayFields = null;
+            foreach (var method in parsed) {
+                if (method.InitializedArrayFields == null) continue;
+                if (arrayFields == null) arrayFields = new HashSet<string>(StringComparer.Ordinal);
+                arrayFields.UnionWith(method.InitializedArrayFields);
+            }
+            bool sawHelper = false;
+            foreach (var helper in parsed) {
+                if (!helper.ConstructsOpaqueString) continue;
+                if (helper.ReadsEncodedString) {
+                    foreach (var caller in parsed) {
+                        if (caller.LiteralStringCalls == null || !caller.LiteralStringCalls.Contains(helper.Key)) continue;
+                        if (stringFindings.Count < 24)
+                            stringFindings.Add("STRINGCONSTRUCTION|" + path + "|" + helper.Key + " called from " + caller.Name +
+                                ", uses Java Base64 decoding on a string constant before the array transformation");
+                        break;
+                    }
+                    continue;
+                }
+                if (arrayFields == null) continue;
+                sawHelper = true;
+                var linkedFields = new HashSet<string>(StringComparer.Ordinal);
+                string callerName = null;
+                foreach (var caller in parsed) {
+                    if (caller.ArrayStringCalls == null) continue;
+                    foreach (var call in caller.ArrayStringCalls) {
+                        if (call.Key == helper.Key && arrayFields.Contains(call.Value)) {
+                            linkedFields.Add(call.Value);
+                            if (callerName == null) callerName = caller.Name;
+                        }
+                    }
+                }
+                if (linkedFields.Count > 0) {
+                    if (stringFindings.Count < 24)
+                        stringFindings.Add("STRINGCONSTRUCTION|" + path + "|" + helper.Key + " called from " + callerName +
+                            ", linked array fields: " + linkedFields.Count);
+                } else if (stringContext.Count < 24) {
+                    stringContext.Add("STRINGARRAYINFO|" + path + "|" + helper.Key +
+                        " | array fields initialized in this class: " + arrayFields.Count + " | input link unresolved");
+                }
+            }
+            if (!sawHelper && arrayFields != null && arrayFields.Count >= 2 && stringContext.Count < 24)
+                stringContext.Add("STRINGARRAYINFO|" + path + "|array fields initialized in this class: " +
+                    arrayFields.Count + " | no matching string helper");
         }
 
         private static bool Has(GameAction actions, GameAction required) { return (actions & required) == required; }
@@ -6227,6 +6374,99 @@ namespace RainCheck {
                 return callbacks;
             }
 
+            public string[] FindCleartextLabels() {
+                var byClass = new Dictionary<string, Dictionary<string, string>>(StringComparer.Ordinal);
+                var lifecycleClasses = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var method in Methods.Values) {
+                    if (method.Name.EndsWith(".onEnable", StringComparison.Ordinal) ||
+                        method.Name.EndsWith(".onTick", StringComparison.Ordinal) ||
+                        method.Name.EndsWith(".onClientTick", StringComparison.Ordinal)) lifecycleClasses.Add(method.Path);
+                    if (method.CleartextReviewLabels == null) continue;
+                    foreach (string label in method.CleartextReviewLabels) {
+                        string key = NormalizeLabelText(label);
+                        Dictionary<string, string> labels;
+                        if (!byClass.TryGetValue(method.Path, out labels))
+                            byClass.Add(method.Path, labels = new Dictionary<string, string>(StringComparer.Ordinal));
+                        if (!labels.ContainsKey(key)) labels.Add(key, label + " [" + method.Name + "]");
+                    }
+                }
+                var rows = new List<string>();
+                foreach (var item in byClass) {
+                    if (item.Value.Count < 2 && (item.Value.ContainsKey("reach") || !lifecycleClasses.Contains(item.Key))) continue;
+                    rows.Add(item.Key + "|" + String.Join(", ", item.Value.Values));
+                    if (rows.Count >= 12) break;
+                }
+                return rows.ToArray();
+            }
+
+            public string[] FindIncompleteGameplayRoutes(string[] entrypoints) {
+                var rows = new List<string>();
+                var entries = EntrypointMethods(entrypoints);
+                var entryOwners = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var method in Methods.Values) if (entries.Contains(method.Name)) entryOwners.Add(method.Owner);
+                var opaqueClasses = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string hit in Hits) {
+                    if (hit.StartsWith("STRINGCONSTRUCTION|", StringComparison.Ordinal)) opaqueClasses.Add(hit.Split('|')[1]);
+                }
+                int inspected = 0;
+                foreach (var root in Methods.Values) {
+                    if (root.Calls == null) continue;
+                    string rootName = root.Name.Substring(root.Owner.Length + 1);
+                    bool registeredTick = Has(root.Actions, GameAction.TickHandler) || TickTargets.Contains(root.Key);
+                    bool declared = entryOwners.Contains(root.Owner);
+                    bool tickLike = registeredTick || (declared &&
+                        (rootName == "onClientTick" || rootName == "onTick" || rootName == "tick" || rootName == "clientTick"));
+                    bool reachLike = declared && opaqueClasses.Contains(root.Path) &&
+                        (tickLike || rootName == "apply" || rootName == "applyReach" || rootName == "updateReach" || entries.Contains(root.Name));
+                    if (!tickLike && !reachLike) continue;
+                    if (++inspected > 64 || rows.Count >= 12) break;
+                    var pending = new Queue<KeyValuePair<MethodActions, string>>();
+                    var visited = new HashSet<string>(StringComparer.Ordinal) { root.Key };
+                    foreach (string key in root.Calls) {
+                        MethodActions callee;
+                        if (Methods.TryGetValue(key, out callee) && visited.Add(key))
+                            pending.Enqueue(new KeyValuePair<MethodActions, string>(callee, root.Name));
+                    }
+                    string target = null, attack = null, offhand = null, swap = null, reach = null;
+                    int visits = 0;
+                    while (pending.Count > 0 && visits++ < 64) {
+                        var step = pending.Dequeue();
+                        var callee = step.Key;
+                        string name = callee.Name.Substring(callee.Owner.Length + 1);
+                        string descriptor = callee.Key.Substring(callee.Name.Length);
+                        string route = step.Value + " -> " + callee.Name;
+                        if (tickLike) {
+                            if (target == null && descriptor.StartsWith("()L", StringComparison.Ordinal) &&
+                                (name == "findCrosshairTarget" || name == "getCrosshairTarget" || name == "currentTarget" || name == "findAttackTarget")) target = route;
+                            if (attack == null && descriptor.StartsWith("(L", StringComparison.Ordinal) &&
+                                (callee.Actions & (GameAction.Attack | GameAction.BlockUse | GameAction.Use)) == 0 &&
+                                (name == "tryAttack" || name == "performUseOrAttack" || name == "attackTarget")) attack = route;
+                            if (offhand == null && descriptor == "()Z" &&
+                                (name == "isTotemInOffhand" || name == "hasOffhandTotem")) offhand = route;
+                            if (swap == null && descriptor == "()V" && !Has(callee.Actions, GameAction.Inventory) &&
+                                (name == "swapTotemToOffhand" || name == "equipTotemInOffhand")) swap = route;
+                        }
+                        if (reachLike && reach == null && !Has(callee.Actions, GameAction.AttributeWrite) &&
+                            (descriptor == "(D)V" || descriptor == "(F)V" || descriptor == "(I)V") &&
+                            (name == "setReach" || name == "setAttackReach" || name == "setEntityInteractionRange")) reach = route;
+                        if (step.Value != root.Name || callee.Calls == null) continue;
+                        foreach (string key in callee.Calls) {
+                            MethodActions next;
+                            if (Methods.TryGetValue(key, out next) && visited.Add(key))
+                                pending.Enqueue(new KeyValuePair<MethodActions, string>(next, route));
+                        }
+                    }
+                    string basis = registeredTick ? "recognized tick signature or registration" : "declared entrypoint class, callback registration unverified";
+                    if (target != null && attack != null)
+                        rows.Add(root.Path + "|Targeting and attack-like flow (review)|" + target + ", " + attack + " (" + basis + ")");
+                    if (offhand != null && swap != null)
+                        rows.Add(root.Path + "|Totem offhand flow (review)|" + offhand + ", " + swap + " (" + basis + ")");
+                    if (reach != null)
+                        rows.Add(root.Path + "|Reach setter flow (review)|" + reach + " (" + basis + ", separate string-construction evidence)");
+                }
+                return rows.ToArray();
+            }
+
             public string[] FindEntrypointModuleLabels(string[] entrypoints) {
                 var groups = new Dictionary<string, string>[ModuleLabelsByFamily.Length];
                 for (int i = 0; i < groups.Length; i++) groups[i] = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -6494,6 +6734,8 @@ namespace RainCheck {
 
         private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints, IEnumerable<ZipArchiveEntry> entries = null) {
             var hits = new List<string>();
+            var stringFindings = graph == null && !collectFingerprints ? new List<string>() : null;
+            var stringContext = stringFindings != null ? new List<string>() : null;
             var methods = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             var tickTargets = new HashSet<string>(StringComparer.Ordinal);
             var parsedOwners = new List<string>();
@@ -6657,13 +6899,17 @@ namespace RainCheck {
                             symbols.TraceClassDefinition = Array.IndexOf(text, "javax/crypto/Cipher") >= 0 && Array.IndexOf(text, "defineClass") >= 0;
                             symbols.TraceEmbeddedPayload = Array.IndexOf(text, "java/lang/invoke/MethodHandles$Lookup") >= 0 &&
                                 Array.IndexOf(text, "defineClass") >= 0 && Array.IndexOf(text, "getResourceAsStream") >= 0;
-                            ReadClassMethods(reader, symbols, path, methods, tickTargets, parsedOwners);
+                            ReadClassMethods(reader, symbols, path, methods, tickTargets, parsedOwners, stringFindings, stringContext);
                         }
                         else methodLimit = true;
                     }
                 } catch (IOException) { hits.Add("SKIP|" + path); }
                 catch (InvalidDataException) { hits.Add("SKIP|" + path); }
                 catch (IndexOutOfRangeException) { hits.Add("SKIP|" + path); }
+            }
+            if (stringFindings != null) {
+                hits.AddRange(stringFindings);
+                hits.AddRange(stringContext);
             }
             if (methodLimit) hits.Add("METHODLIMIT");
             if (graph != null) graph.Merge(methods, tickTargets, parsedOwners, archiveName);
@@ -7212,6 +7458,7 @@ namespace RainCheck {
     $identifiers = [Collections.Generic.List[string]]::new()
     $review = [Collections.Generic.List[string]]::new()
     $codeReview = [Collections.Generic.List[string]]::new()
+    $stringConstructionNotes = [Collections.Generic.List[string]]::new()
     $decompileTargets = [Collections.Generic.List[object]]::new()
     $loaded = [Collections.Generic.List[string]]::new()
     $verifiedLibraries = [Collections.Generic.List[string]]::new()
@@ -7251,6 +7498,7 @@ namespace RainCheck {
     $archiveNames = [Collections.Generic.List[string]]::new()
     $nestedInspected = 0
     $codeLabels = @{
+        STRINGCONSTRUCTION = 'Possible opaque string construction (low confidence)'
         REBUILT = 'Rebuilt client behavior match (two methods, review evidence)'
         CRYSTALCOMBAT = 'Bytecode behavior: crystal targeting with automatic use and attack from a client tick'
         CRYSTALPLACE = 'Bytecode behavior: end crystal item check and targeted block interaction from a client tick'
@@ -8207,7 +8455,7 @@ namespace RainCheck {
                 }
                 $nestedAnalysis = Get-CombatAnalysis $nested $nestedHash
                 $nestedHits = $nestedAnalysis.Hits
-                $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT)')
+                $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO)')
                 $inspectGraphMember = $Budget.Graph -and $DeclaredChain -and $isDeclared
                 $verifiedFabric = ($hasNestedCodeHits -or $inspectGraphMember) -and (Test-FabricReference $nested $content)
                 if ($hasNestedCodeHits -and $verifiedFabric) {
@@ -8218,6 +8466,7 @@ namespace RainCheck {
                     }
                     foreach ($hit in $nestedHits) {
                         $kind, $class, $method = $hit.Split('|', 3)
+                        if ($kind -eq 'STRINGARRAYINFO') { continue }
                         $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
                         if ($codeLabels.ContainsKey($kind)) { $codeReview.Add("$($codeLabels[$kind]) | Bundled $location > $($class -replace '[\x00-\x1f|]', '_')$routine | $OuterPath") }
                         else { $issues.Add("Bundled bytecode inspection incomplete: $OuterPath > $location") }
@@ -9241,7 +9490,7 @@ namespace RainCheck {
                 if (-not $knownLibrary) {
                     $combatAnalysis = Get-CombatAnalysis $archive $combatHash $prepared.Analysis
                     $bytecodeHits = $combatAnalysis.Hits
-                    if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT)' -and
+                    if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO)' -and
                         (Test-FabricReference $archive $content)) { $knownLibrary = $true }
                 }
                 if ($knownLibrary) {
@@ -9269,6 +9518,13 @@ namespace RainCheck {
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
                         if ($kind -eq 'METHODLIMIT') { $issues.Add("Method behavior inspection limit reached: $path"); continue }
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
+                        if ($kind -eq 'STRINGARRAYINFO') {
+                            if ($InspectJar) {
+                                $note = "$class | $method" -replace '[\p{C}]', ' '
+                                $stringConstructionNotes.Add("String construction context (informational) | $note")
+                            }
+                            continue
+                        }
                         if ($kind -eq 'REBUILT' -and $exactMatch) { continue }
                         $label = $codeLabels[$kind]
                         if ($class -notmatch '^[A-Za-z0-9_$/]+\.class$') { $class = '(unusual class name)' }
@@ -9284,7 +9540,7 @@ namespace RainCheck {
                         }
                         $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
                         $codeReview.Add("$label | $class$routine | $path")
-                        if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -ne 'REBUILT') {
+                        if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -notin 'REBUILT','STRINGCONSTRUCTION') {
                             $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
                         }
@@ -9361,6 +9617,18 @@ namespace RainCheck {
                 }
                 $nestedInspected += $budget.Inspected
                 if (-not $knownLibrary -and -not $duplicate) {
+                    $declaredId = $modIds | Where-Object { $_ -cmatch '^[a-z0-9_-]{1,100}$' } | Select-Object -First 1
+                    foreach ($hit in $combatAnalysis.FindIncompleteGameplayRoutes([string[]]$entrypoints)) {
+                        $class,$label,$route = $hit.Split('|',3)
+                        $evidence = "$class [$route]" -replace '[\p{C}|]', '_'
+                        if ($declaredId) { $evidence += " (declared mod ID $declaredId)" }
+                        $review.Add("$label | $evidence | $path")
+                    }
+                    foreach ($hit in $combatAnalysis.FindCleartextLabels()) {
+                        $class,$literals = $hit.Split('|',2)
+                        $evidence = "$class [$literals]" -replace '[\p{C}|]', '_'
+                        $review.Add("Cleartext combat module labels (review) | $evidence | $path")
+                    }
                     foreach ($moduleEvidence in $combatAnalysis.FindEntrypointModuleLabels([string[]]$entrypoints)) {
                         $safeLabels = $moduleEvidence -replace '[\x00-\x1f|]', '_'
                         $review.Add("Related module labels | $safeLabels | $path")
@@ -9577,10 +9845,11 @@ namespace RainCheck {
             $identifiers.ToArray()
             $review.ToArray()
             $codeReview.ToArray()
+            $stringConstructionNotes.ToArray()
             $multiReleaseByPath[$jarToInspect.FullName]
             $verifiedLibraries.ToArray()
             $verifiedPublisherFiles.ToArray()
-            if ($diagnosticOpened -and -not ($found.Count + $identifiers.Count + $review.Count + $codeReview.Count + $verifiedLibraries.Count)) {
+            if ($diagnosticOpened -and -not ($found.Count + $identifiers.Count + $review.Count + $codeReview.Count + $verifiedLibraries.Count + $stringConstructionNotes.Count)) {
                 'No matching indicators in the checks that completed.'
             }
             if ($issues.Count) { 'Read issues'; $issues | Sort-Object -Unique }
@@ -9816,6 +10085,11 @@ namespace RainCheck {
     }
     function Get-FlagExplanation([string]$Reason) {
         switch -Regex ($Reason) {
+            '^Targeting and attack-like flow \(review\)$' { 'The local call paths reach targeting- and attack-like methods. A gameplay attack call remains unverified.'; break }
+            '^Totem offhand flow \(review\)$' { 'The local call paths reach an offhand totem check and a swap-named method. An inventory action remains unverified.'; break }
+            '^Reach setter flow \(review\)$' { 'The entrypoint class calls a reach-named numeric setter and also has string-construction evidence. A Minecraft attribute write remains unverified.'; break }
+            '^Cleartext combat module labels \(review\)$' { 'Compiled code uses explicit module labels together or alongside a module-style callback. The labels leave the gameplay action unverified.'; break }
+            '^Possible opaque string construction \(low confidence\)$' { 'A helper transforms array elements in a loop and constructs a string. Local call evidence links its input to an initialized array or encoded string constant. The evidence leaves the cheat type undetermined.'; break }
             '^Rebuilt client behavior match' { 'Two distinct methods match static behavior from the same reference. Review the methods and runtime evidence before attributing use.'; break }
             '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
@@ -10066,6 +10340,8 @@ namespace RainCheck {
             '^Standalone publisher and product match$' { $parts[1]; break }
             '^Standalone product and embedded marker match$' { $parts[1]; break }
             '^Related module labels$' { $parts[0]; break }
+            '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$' { $parts[0]; break }
+            '^Possible opaque string construction \(low confidence\)$' { $parts[0]; break }
             '^(?:Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code)$' { $parts[0]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
@@ -11953,7 +12229,8 @@ namespace RainCheck {
     }
     function Get-FindingHeadline([string[]]$Reasons, [string[]]$Evidence) {
         foreach ($pattern in '\(exact hash\)$','\((class fingerprint|selected class match|embedded class fingerprint)\)$','^Shield timing change$',
-            '^Bytecode behavior: totem item check and explicit offhand swap','^Bytecode behavior: totem checks (?:in code connected|connected to an explicit offhand swap)','^Bytecode behavior: offhand and totem','^AutoTotem indicator$','^Bytecode behavior:','\(mod ID\)$') {
+            '^Bytecode behavior: totem item check and explicit offhand swap','^Bytecode behavior: totem checks (?:in code connected|connected to an explicit offhand swap)','^Bytecode behavior: offhand and totem','^AutoTotem indicator$','^Bytecode behavior:','\(mod ID\)$',
+            '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$') {
             $match = $Reasons | Where-Object { $_ -match $pattern } | Select-Object -First 1
             if ($match) {
                 if ($match -match '^(?:AutoTotem indicator|Bytecode behavior: (?:totem item check|totem checks (?:in code connected|connected to an explicit offhand swap)|offhand and totem))') {
@@ -12040,7 +12317,11 @@ namespace RainCheck {
             $identity = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|mod ID|code indicator)\)$' } | Select-Object -First 1
             'Suspected cheat: Type undetermined'
             if ($identity) { "Why: $identity. $(Get-FlagExplanation $identity)" }
-            else { 'Why: The available indicators leave the cheat type unresolved. See the flagged evidence.' }
+            else {
+                $lead = $Reasons | Where-Object { $_ -match '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$' } | Select-Object -First 1
+                if ($lead) { "Why: $(Get-FlagExplanation $lead)" }
+                else { 'Why: The available indicators leave the cheat type unresolved. See the flagged evidence.' }
+            }
             return
         }
         "Suspected cheat: $($classified.Keys -join ', ')"
