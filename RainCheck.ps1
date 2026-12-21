@@ -273,6 +273,7 @@ $sharedAccountLogLines = 0
 $reusedAccountLogs = 0
 $interactive = $rainCheckParentConsoleWidth -gt 0 -or -not [Console]::IsOutputRedirected
 $lastStatusWidth = 0
+$lastStatusPercent = 0
 $lastStatusAt = [DateTime]::MinValue
 $progressSection = ''
 $productName = "Rain Check"
@@ -1347,19 +1348,26 @@ $buildDescription = if ($ScannerCommit) { "Scanner commit: $ScannerCommit" }
 function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
     if (-not $interactive -and -not $Stage) { return }
     if ($Combined) {
-        if ($progressSection -eq 'Mods') { $Percent = 64 + [int][Math]::Floor(23 * ($Percent - 64) / 32) }
-        elseif ($progressSection -eq 'Accounts') { $Percent = 88 + [int][Math]::Floor(10 * ($Percent - 65) / 33) }
+        if ($progressSection -eq 'Mods') { $Percent = 52 + [int][Math]::Floor(37 * ($Percent - 64) / 32) }
+        elseif ($progressSection -eq 'Accounts') { $Percent = 90 + [int][Math]::Floor(8 * ($Percent - 65) / 33) }
+    }
+    if ((-not $FullScan -or -not $windowsHost) -and $Percent -lt 99) {
+        $start = if ($Combined) { 52 } else { 64 }
+        if ($Percent -ge $start) { $Percent = 2 + [int][Math]::Floor(96 * ($Percent - $start) / (98 - $start)) }
     }
     $now = [DateTime]::UtcNow
     if (-not $Stage -and ($now - $script:lastStatusAt).TotalMilliseconds -lt 180) { return }
+    $Percent = [Math]::Min(100, [Math]::Max($script:lastStatusPercent, $Percent))
+    $script:lastStatusPercent = $Percent
     $script:lastStatusAt = $now
     $width = if ($rainCheckParentConsoleWidth -gt 0) { $rainCheckParentConsoleWidth } elseif ($interactive) {
         try { [Math]::Max(1,[Console]::WindowWidth - 1) } catch { 79 }
     } else { 79 }
-    $barLength = if ($width -lt 65) { 10 } else { 16 }
+    $barLength = if ($width -lt 65) { 8 } elseif ($width -lt 100) { 16 } else { 22 }
     $filled = [int][Math]::Floor($Percent * $barLength / 100)
-    $status = '  {0,3}% [{1}{2}] {3}  {4}' -f $Percent, ('=' * $filled), ('.' * ($barLength - $filled)), $elapsed.Elapsed.ToString('hh\:mm\:ss'), $Message
-    $color = if ($Percent -eq 100) { 'Green' } else { 'Cyan' }
+    $status = '  [{0}{1}] {2,3}%  {3}  {4}' -f ('#' * $filled), ('-' * ($barLength - $filled)), $Percent,
+        $elapsed.Elapsed.ToString('hh\:mm\:ss'), $Message
+    $color = if ($Percent -eq 100) { 'Green' } else { 'Gray' }
     if ($interactive) {
         if ($status.Length -gt $width) { $status = $status.Substring(0, $width) }
         Write-Host ("`r" + $status.PadRight([Math]::Min($width, [Math]::Max($script:lastStatusWidth, $status.Length)))) -NoNewline -ForegroundColor $color
@@ -1371,12 +1379,11 @@ function Show-ScanStatus([int]$Percent, [string]$Message, [switch]$Stage) {
 
 Write-Host ''
 $title = if ($InspectJar) { "$productName - JAR inspection" } elseif ($Combined) { $productName } elseif ($CheatScan) { "$productName - Mods and tools" } else { "$productName - Minecraft accounts" }
-$frame = '  +' + ('-' * ($title.Length + 4)) + '+'
-Write-Host $frame -ForegroundColor DarkCyan
-Write-Host '  |  ' -ForegroundColor DarkCyan -NoNewline
-Write-Host $title -ForegroundColor Green -NoNewline
-Write-Host '  |' -ForegroundColor DarkCyan
-Write-Host $frame -ForegroundColor DarkCyan
+$scanMode = if ($FullScan -and $windowsHost) { 'Full PC scan' }
+    elseif ($InspectJar -or $InspectNativeFile) { 'Single-file review' } else { 'Focused scan' }
+Write-Host "  $title" -ForegroundColor White
+Write-Host "  $scanMode | Estimated overall progress" -ForegroundColor DarkGray
+Write-Host ''
 Show-ScanStatus 0 'Checking launchers' -Stage
 if (-not $DownloadsDirectory -and -not $windowsHost) { $DownloadsDirectory = Join-Path $HOME 'Downloads' }
 if (-not $DownloadsDirectory) {
@@ -3780,22 +3787,18 @@ namespace RainCheck {
         private const int NotSupported = 50;
         private const int InvalidParameter = 87;
         private static readonly IntPtr InvalidHandle = new IntPtr(-1);
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        private struct FindData {
-            public FileAttributes Attributes;
-            public System.Runtime.InteropServices.ComTypes.FILETIME Created, Accessed, Modified;
-            public uint SizeHigh, SizeLow, Reserved0, Reserved1;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
-            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
-        }
+        // WIN32_FIND_DATAW uses fixed UTF-16 name buffers. The alternate name is unused.
+        private const int FindDataSize = 592, FileSizeHighOffset = 28, FileSizeLowOffset = 32, FileNameOffset = 44;
+        private const int CandidateLimit = 4096;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern IntPtr FindFirstFileEx(string pattern, int info, out FindData data,
+        private static extern IntPtr FindFirstFileEx(string pattern, int info, IntPtr data,
             int search, IntPtr filter, int flags);
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool FindNextFile(IntPtr handle, out FindData data);
+        private static extern bool FindNextFile(IntPtr handle, IntPtr data);
+
         [DllImport("kernel32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool FindClose(IntPtr handle);
@@ -3806,6 +3809,12 @@ namespace RainCheck {
         public readonly ConcurrentBag<string> Checked = new ConcurrentBag<string>();
         public readonly ConcurrentDictionary<string, int> ReadFailures = new ConcurrentDictionary<string, int>();
         public readonly ConcurrentDictionary<string, byte> Active = new ConcurrentDictionary<string, byte>();
+        public sealed class DriveProgress {
+            public int Folders;
+            public long Bytes;
+        }
+        public readonly ConcurrentDictionary<string, DriveProgress> Progress =
+            new ConcurrentDictionary<string, DriveProgress>(StringComparer.OrdinalIgnoreCase);
         public int Completed, Visited, MacroFilesFound, ClientFilesFound;
         public bool IncludeModFolders;
         public HashSet<long> ClientSizes;
@@ -3818,10 +3827,7 @@ namespace RainCheck {
             ClientArchiveNames = new Regex(archives, options);
         }
 
-        private bool IsClientCandidate(FindData file) {
-            long size = ((long)file.SizeHigh << 32) | file.SizeLow;
-            if (ClientSizes.Contains(size)) return true;
-            string name = file.Name;
+        private bool IsNamedClientCandidate(string name) {
             if (name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) ||
                 name.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase))
                 return ClientArchiveNames.IsMatch(name);
@@ -3836,23 +3842,34 @@ namespace RainCheck {
         }
 
         private void ScanDrive(string root) {
+            var progress = new DriveProgress();
+            Progress[root] = progress;
             Active.TryAdd(root, 0);
             int readFailures = 0;
             int visited = 0;
+            long bytes = 0;
+            IntPtr data = IntPtr.Zero;
             try {
+                data = Marshal.AllocHGlobal(FindDataSize);
                 var pending = new Stack<string>();
                 pending.Push(root);
                 while (pending.Count != 0) {
                     string directory = pending.Pop();
+                    if (!QueueChildren(directory, pending, data, ref bytes)) readFailures++;
+                    else if (directory == root) Checked.Add(root);
                     if (++visited == 64) {
                         Interlocked.Add(ref Visited, visited);
+                        Volatile.Write(ref progress.Folders, progress.Folders + visited);
+                        Volatile.Write(ref progress.Bytes, progress.Bytes + bytes);
                         visited = 0;
+                        bytes = 0;
                     }
-                    if (!QueueChildren(directory, pending)) readFailures++;
-                    else if (directory == root) Checked.Add(root);
                 }
             } finally {
+                if (data != IntPtr.Zero) Marshal.FreeHGlobal(data);
                 Interlocked.Add(ref Visited, visited);
+                Volatile.Write(ref progress.Folders, progress.Folders + visited);
+                Volatile.Write(ref progress.Bytes, progress.Bytes + bytes);
                 ReadFailures[root] = readFailures;
                 byte ignored;
                 Active.TryRemove(root, out ignored);
@@ -3860,16 +3877,15 @@ namespace RainCheck {
             }
         }
 
-        private bool QueueChildren(string directory, Stack<string> pending) {
+        private bool QueueChildren(string directory, Stack<string> pending, IntPtr data, ref long bytes) {
             string prefix = directory.EndsWith("\\", StringComparison.Ordinal) ? directory : directory + "\\";
             string pattern = prefix + "*";
             if (pattern.Length >= 248) pattern = @"\\?\" + pattern;
-            FindData data;
-            IntPtr handle = FindFirstFileEx(pattern, BasicFileInfo, out data, MatchNames, IntPtr.Zero, LargeFetch);
+            IntPtr handle = FindFirstFileEx(pattern, BasicFileInfo, data, MatchNames, IntPtr.Zero, LargeFetch);
             if (handle == InvalidHandle) {
                 int error = Marshal.GetLastWin32Error();
                 if (error != NotSupported && error != InvalidParameter) return error == FileNotFound || error == NoMoreFiles;
-                handle = FindFirstFileEx(pattern, BasicFileInfo, out data, MatchNames, IntPtr.Zero, 0);
+                handle = FindFirstFileEx(pattern, BasicFileInfo, data, MatchNames, IntPtr.Zero, 0);
                 if (handle == InvalidHandle) {
                     error = Marshal.GetLastWin32Error();
                     return error == FileNotFound || error == NoMoreFiles;
@@ -3878,23 +3894,32 @@ namespace RainCheck {
             bool? gameFolder = null;
             try {
                 do {
-                    string name = data.Name;
-                    if ((data.Attributes & FileAttributes.Directory) == 0) {
-                        if (IncludeModFolders && (data.Attributes & FileAttributes.ReparsePoint) == 0) {
-                            if ((name.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase) ||
-                                name.EndsWith(".au3", StringComparison.OrdinalIgnoreCase)) &&
-                                Interlocked.Increment(ref MacroFilesFound) <= 4096) AutoHotkey.Add(prefix + name);
-                            if (ClientSizes != null && IsClientCandidate(data) && Interlocked.Increment(ref ClientFilesFound) <= 4096)
-                                ClientFiles.Add(prefix + name);
-                        }
+                    var attributes = (FileAttributes)Marshal.ReadInt32(data);
+                    if ((attributes & FileAttributes.Directory) == 0) {
+                        if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        long size = ((long)(uint)Marshal.ReadInt32(data, FileSizeHighOffset) << 32) |
+                            (uint)Marshal.ReadInt32(data, FileSizeLowOffset);
+                        bytes += size;
+                        if (!IncludeModFolders) continue;
+                        bool checkMacro = Volatile.Read(ref MacroFilesFound) <= CandidateLimit;
+                        bool checkClient = ClientSizes != null && Volatile.Read(ref ClientFilesFound) <= CandidateLimit;
+                        if (!checkClient && !checkMacro) continue;
+                        string fileName = Marshal.PtrToStringUni(IntPtr.Add(data, FileNameOffset));
+                        if (checkMacro && (fileName.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".au3", StringComparison.OrdinalIgnoreCase)) &&
+                            Interlocked.Increment(ref MacroFilesFound) <= CandidateLimit) AutoHotkey.Add(prefix + fileName);
+                        if (checkClient && (ClientSizes.Contains(size) || IsNamedClientCandidate(fileName)) &&
+                            Interlocked.Increment(ref ClientFilesFound) <= CandidateLimit) ClientFiles.Add(prefix + fileName);
                         continue;
                     }
+                    string name = Marshal.PtrToStringUni(IntPtr.Add(data, FileNameOffset));
                     if (name == "." || name == ".." || IsNamed(name, "Codex") || IsNamed(name, "Codex-Archive")) continue;
                     if (IncludeModFolders && IsNamed(name, "mods")) {
                         if (!gameFolder.HasValue) gameFolder = IsGameFolder(directory);
                         if (gameFolder.Value) Logs.Add(prefix + "logs");
                     }
-                    if ((data.Attributes & FileAttributes.ReparsePoint) == 0) {
+                    if ((attributes & FileAttributes.ReparsePoint) == 0) {
                         bool gameLogs = false;
                         if (IsNamed(name, "logs")) {
                             if (!gameFolder.HasValue) gameFolder = IsGameFolder(directory);
@@ -3904,7 +3929,7 @@ namespace RainCheck {
                         if (gameLogs) Logs.Add(child);
                         if (IncludeModFolders || !gameLogs) pending.Push(child);
                     }
-                } while (FindNextFile(handle, out data));
+                } while (FindNextFile(handle, data));
                 return Marshal.GetLastWin32Error() == NoMoreFiles;
             } finally {
                 FindClose(handle);
@@ -3931,17 +3956,38 @@ namespace RainCheck {
         $candidateSizes = @($shippedSignatures.Values | Where-Object Bytes | ForEach-Object Bytes) + @($configuredSignatures.Values | Where-Object Bytes | ForEach-Object Bytes)
         $scanner.SetClientFilters([long[]]$candidateSizes, $standaloneNames, $knownArchiveNames)
     }
+    Start-ScanPhase 'Discover files across drives'
+    $driveWork = @(foreach ($drive in $drives) {
+        $used = try { [Math]::Max(0L, $drive.TotalSize - $drive.TotalFreeSpace) } catch { 0L }
+        [pscustomobject]@{ Name = $drive.Name; Used = $used; Weight = [Math]::Sqrt([Math]::Max(1, $used / 1GB)) }
+    })
+    $totalDriveWeight = ($driveWork | Measure-Object Weight -Sum).Sum
     Show-ScanStatus 2 "Scanning $($drives.Count) drives" -Stage
     $search = $scanner.Start([string[]]@($drives.Name))
     while (-not $search.IsCompleted) {
-        $percent = 2 + [int][Math]::Floor(62 * $scanner.Completed / [Math]::Max(1, $drives.Count))
+        $driveProgress = 0.0
+        foreach ($drive in $driveWork) {
+            if ($scanner.ReadFailures.ContainsKey($drive.Name)) {
+                $driveProgress += $drive.Weight
+                continue
+            }
+            $progress = $scanner.Progress[$drive.Name]
+            if (-not $progress) { continue }
+            # File bytes and visited folders are estimates until directory enumeration finishes.
+            $folderScale = 8192 + $drive.Used / 4MB
+            $byFolder = $progress.Folders / ($progress.Folders + $folderScale)
+            $byBytes = if ($drive.Used) { [Math]::Min(1, $progress.Bytes / $drive.Used) } else { $byFolder }
+            $driveProgress += $drive.Weight * (0.52 * $byBytes + 0.40 * $byFolder)
+        }
+        $percent = 2 + [int][Math]::Floor(50 * $driveProgress / [Math]::Max(1, $totalDriveWeight))
+        $completion = "$($scanner.Completed)/$($drives.Count)"
         $activeDrives = @($scanner.Active.Keys | Sort-Object) -join ' '
-        $completion = "$($scanner.Completed)/$($drives.Count) drives"
         $location = if ($activeDrives) { " | $activeDrives" } else { '' }
-        Show-ScanStatus $percent "Finding files | $completion | $($scanner.Visited) folders$location"
+        Show-ScanStatus $percent ("Drives $completion | {0:N0} folders$location" -f $scanner.Visited)
         Start-Sleep -Milliseconds 250
     }
     $null = $search.GetAwaiter().GetResult()
+    Show-ScanStatus 52 ("Drive scan complete | $($drives.Count) drives | {0:N0} folders" -f $scanner.Visited) -Stage
     $checkedDrives.UnionWith($scanner.Checked)
     foreach ($failure in $scanner.ReadFailures.GetEnumerator()) { $driveReadFailures[$failure.Key] = $failure.Value }
     $logDirectories += @($scanner.Logs)
@@ -6361,7 +6407,7 @@ namespace RainCheck {
             public string Hash { get; private set; }
             public ReleaseDigests Digests { get; private set; }
 
-            public static Task<PreparedArchive> Start(string path, bool repeatedLength, bool releaseLookup, bool includeSha1) {
+            public static Task<PreparedArchive> Start(string path, bool repeatedLength, bool prepareAnalysis, bool releaseLookup, bool includeSha1) {
                 return Task.Run(() => {
                     var work = new PreparedArchive();
                     try {
@@ -6377,7 +6423,9 @@ namespace RainCheck {
                                     } else using (var hash = SHA256.Create()) {
                                         work.Hash = BitConverter.ToString(hash.ComputeHash(work.Stream)).Replace("-", "");
                                     }
-                                } else {
+                                }
+                                if (prepareAnalysis) {
+                                    work.Stream.Position = 0;
                                     work.Analysis = AnalyzeCombatCode(work.Archive);
                                 }
                                 work.Stream.Position = 0;
@@ -6819,9 +6867,10 @@ namespace RainCheck {
                             switch (tag[i]) {
                                 case 1:
                                     int len = Short(reader);
-                                    byte[] symbol = reader.ReadBytes(len);
-                                    if (symbol.Length != len) throw new EndOfStreamException();
-                                    text[i] = Encoding.UTF8.GetString(symbol);
+                                    int offset = (int)reader.BaseStream.Position;
+                                    if (len > content.Length - offset) throw new EndOfStreamException();
+                                    text[i] = Encoding.UTF8.GetString(content, offset, len);
+                                    reader.BaseStream.Position = offset + len;
                                     break;
                                 case 7: case 8: case 16: case 19: case 20: a[i] = Short(reader); break;
                                 case 9: case 10: case 11: case 12: case 17: case 18:
@@ -9068,7 +9117,8 @@ namespace RainCheck {
     foreach ($folder in $logDirectories) {
         if ($InspectJar) { break }
         $launchLogFolders++
-        Show-ScanStatus 65 "Matching launch logs | $launchLogFolders/$($logDirectories.Count) folders"
+        $logProgress = 65 + [int][Math]::Floor(10 * ($launchLogFolders - 1) / $logDirectories.Count)
+        Show-ScanStatus $logProgress "Matching launch logs | $launchLogFolders/$($logDirectories.Count) folders"
         if (-not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
         $root = Split-Path -Parent $folder
         try {
@@ -9370,11 +9420,13 @@ namespace RainCheck {
     foreach ($candidate in $files.Values) {
         if ($candidate.Inspect) { $archiveLengths[$candidate.File.Length]++ }
     }
-    Show-ScanStatus 66 "Checking mods and tools | $($files.Count) files" -Stage
+    Show-ScanStatus 76 "Checking mods and tools | $($files.Count) files" -Stage
     $diagnosticHash = $null
     $diagnosticOpened = $false
+    $diagnosticInputIssue = ''
     $sortedCandidates = @($files.Values | Sort-Object { $_.File.FullName })
     $archiveJobs = @{}
+    $queuedRepeatedLengths = [Collections.Generic.HashSet[long]]::new()
     $queueIndex = 0
     $bundleReadBuffer = [byte[]]::new(8192)
     $modMetadataBuffer = [char[]]::new(131073)
@@ -9391,12 +9443,15 @@ namespace RainCheck {
                         $libraryHashes[[string]$queuedFile.Length] -or
                         $publisherSizes.Contains($queuedFile.Length) -or $queuedFile.Directory.Parent.Name -eq 'versions') { continue }
                     $repeatedLength = $archiveLengths[$queuedFile.Length] -gt 1
+                    # The first candidate of a repeated size still needs bytecode analysis. Later
+                    # candidates can use the main scan's exact-hash cache or its normal fallback.
+                    $prepareAnalysis = -not $repeatedLength -or $queuedRepeatedLengths.Add($queuedFile.Length)
                     $lookupCandidate = $onlineReleaseLookup -and $queuedFile.Name -match '\.jar(?:\.disabled)?$'
                     $archiveJobs[$queuedFile.FullName] = [RainCheck.ArchiveIndicators+PreparedArchive]::Start(
-                        $queuedFile.FullName, $repeatedLength, $lookupCandidate, (-not $NoMegabase))
+                        $queuedFile.FullName, $repeatedLength, $prepareAnalysis, $lookupCandidate, (-not $NoMegabase))
                 }
             }
-            Show-ScanStatus (66 + [int][Math]::Floor(26 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
+            Show-ScanStatus (76 + [int][Math]::Floor(16 * $index / $files.Count)) "Checking mods and tools | $index/$($files.Count) files"
             $file = $candidate.File
             $path = $file.FullName
             $isTraced = $tracePath -and $path -eq $tracePath

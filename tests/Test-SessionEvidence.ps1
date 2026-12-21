@@ -538,6 +538,45 @@ try {
             throw 'Live watch did not discover a late-starting Minecraft JVM and keep watching after relaunch.'
         }
     }
+    $driveSource = $scannerAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+            $node.Value.Contains('public sealed class DriveSearch')
+    },$true)
+    if (-not ('RainCheck.DriveSearch' -as [type])) { Add-Type -TypeDefinition $driveSource.Value }
+    $driveFixture = Join-Path $workspace ('drive-fixture-' + [char]0x6D4B)
+    $driveGame = Join-Path $driveFixture '.minecraft'
+    foreach ($name in 'mods','logs','unrelated') { [void][IO.Directory]::CreateDirectory((Join-Path $driveGame $name)) }
+    $fixtureMacro = Join-Path $driveGame 'unrelated\sequence.AHK2'
+    $fixtureArchive = Join-Path $driveGame 'mods\FixtureClient.jar.disabled'
+    $fixtureNative = Join-Path $driveGame 'unrelated\FixtureTool.EXE'
+    $fixtureSize = Join-Path $driveGame 'unrelated\neutral.bin'
+    foreach ($file in $fixtureMacro,$fixtureArchive,$fixtureNative) { [IO.File]::WriteAllBytes($file,[byte[]]@(1,2,3)) }
+    [IO.File]::WriteAllBytes($fixtureSize,[byte[]]::new(17))
+    $driveSearch = [RainCheck.DriveSearch]::new()
+    $driveSearch.IncludeModFolders = $true
+    $driveSearch.SetClientFilters([long[]]@(17),'^fixturetool$','^fixtureclient\.jar\.disabled$')
+    $null = $driveSearch.Start([string[]]@($driveFixture)).GetAwaiter().GetResult()
+    if ($driveSearch.Completed -ne 1 -or $driveSearch.ReadFailures[$driveFixture] -ne 0 -or
+        $driveSearch.Visited -ne 5 -or $driveSearch.Progress[$driveFixture].Folders -ne 5 -or
+        $driveSearch.Progress[$driveFixture].Bytes -ne 26 -or
+        $fixtureMacro -notin $driveSearch.AutoHotkey -or
+        @($driveSearch.ClientFiles).Count -ne 3 -or
+        $fixtureArchive -notin $driveSearch.ClientFiles -or $fixtureNative -notin $driveSearch.ClientFiles -or
+        $fixtureSize -notin $driveSearch.ClientFiles -or (Join-Path $driveGame 'logs') -notin $driveSearch.Logs) {
+        throw 'Windows drive discovery lost an archive, executable, macro, game log, or progress counter.'
+    }
+    $cappedSearch = [RainCheck.DriveSearch]::new()
+    $cappedSearch.IncludeModFolders = $true
+    $cappedSearch.SetClientFilters([long[]]@(17),'^fixturetool$','^fixtureclient\.jar\.disabled$')
+    $cappedSearch.MacroFilesFound = 4096
+    $cappedSearch.ClientFilesFound = 4096
+    $null = $cappedSearch.Start([string[]]@($driveFixture)).GetAwaiter().GetResult()
+    if ($cappedSearch.MacroFilesFound -ne 4097 -or $cappedSearch.ClientFilesFound -ne 4097 -or
+        $cappedSearch.AutoHotkey.Count -or $cappedSearch.ClientFiles.Count -or
+        $cappedSearch.Visited -ne $driveSearch.Visited -or (Join-Path $driveGame 'logs') -notin $cappedSearch.Logs) {
+        throw 'Drive traversal or coverage changed when candidate caps were reached.'
+    }
     $journalSource = $scannerAst.Find({
         param($node)
         $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
