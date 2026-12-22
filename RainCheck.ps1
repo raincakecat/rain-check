@@ -5616,44 +5616,115 @@ namespace RainCheck {
             return true;
         }
 
-        private static int? ReadXorLabelDecoder(byte[] code, ClassSymbols symbols, string descriptor) {
-            if (descriptor != "([I)Ljava/lang/String;" ||
-                !MatchBytes(code, 0, 42, 190, 188, 8, 76, 3, 61, 28, 42, 190, 162) ||
-                !MatchBytes(code, 13, 43, 28, 42, 28, 46)) return null;
-            int offset = 18, key;
-            if (!TryIntLiteral(code, ref offset, out key) || key < 0 || key > 255 ||
-                !MatchBytes(code, offset, 130, 145, 84, 132, 2, 1, 167) ||
-                code.Length != offset + 21) return null;
-            int finish = offset + 9;
-            if (((code[11] << 8) | code[12]) != finish - 10 ||
-                (short)((code[offset + 7] << 8) | code[offset + 8]) != 7 - (offset + 6) ||
-                code[finish] != 187 || !MatchBytes(code, finish + 3, 89, 43, 178) ||
-                code[finish + 8] != 183 || code[finish + 11] != 176) return null;
-            if (symbols.Name((code[finish + 1] << 8) | code[finish + 2]) != "java/lang/String" ||
-                symbols.MethodKey((code[finish + 6] << 8) | code[finish + 7]) != "java/nio/charset/StandardCharsets.UTF_8Ljava/nio/charset/Charset;" ||
-                symbols.MethodKey((code[finish + 9] << 8) | code[finish + 10]) != "java/lang/String.<init>([BLjava/nio/charset/Charset;)V") return null;
-            return key;
-        }
+private static int? ReadXorLabelDecoder(byte[] code, ClassSymbols symbols, string descriptor) {
+    bool isIntArray = descriptor == "([I)Ljava/lang/String;";
+    bool isByteArray = descriptor == "([B)Ljava/lang/String;";
+    if (!isIntArray && !isByteArray) return null;
 
-        private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymbols symbols, MethodActions method) {
-            if (size < 4 || size > 64 || (method.EncodedLabels != null && method.EncodedLabels.Count >= 12)) return;
-            var bytes = new byte[size];
-            int at = start;
-            for (int i = 0; i < size; i++) {
-                if (at >= code.Length || code[at++] != 89) return;
-                int index, value;
-                if (!TryIntLiteral(code, ref at, out index) || index != i ||
-                    !TryIntLiteral(code, ref at, out value) || value < -128 || value > 255 ||
-                    at >= code.Length || code[at++] != 79) return;
-                bytes[i] = (byte)value;
-            }
-            if (at + 3 > code.Length || code[at] != 184) return;
-            int target = (code[at + 1] << 8) | code[at + 2];
-            string key = symbols.MethodKey(target);
-            if (!key.EndsWith("([I)Ljava/lang/String;", StringComparison.Ordinal)) return;
-            if (method.EncodedLabels == null) method.EncodedLabels = new List<KeyValuePair<string, byte[]>>();
-            method.EncodedLabels.Add(new KeyValuePair<string, byte[]>(key, bytes));
+    if (isIntArray &&
+        MatchBytes(code, 0, 42, 190, 188, 8, 76, 3, 61, 28, 42, 190, 162) &&
+        MatchBytes(code, 13, 43, 28, 42, 28, 46)) {
+        int offset = 18, key;
+        if (TryIntLiteral(code, ref offset, out key) && key >= 0 && key <= 255 &&
+            MatchBytes(code, offset, 130, 145, 84, 132, 2, 1, 167) &&
+            code.Length == offset + 21) {
+            int finish = offset + 9;
+            if (((code[11] << 8) | code[12]) == finish - 10 &&
+                (short)((code[offset + 7] << 8) | code[offset + 8]) == 7 - (offset + 6) &&
+                code[finish] == 187 && MatchBytes(code, finish + 3, 89, 43, 178) &&
+                code[finish + 8] == 183 && code[finish + 11] == 176 &&
+                symbols.Name((code[finish + 1] << 8) | code[finish + 2]) == "java/lang/String" &&
+                symbols.MethodKey((code[finish + 6] << 8) | code[finish + 7]) == "java/nio/charset/StandardCharsets.UTF_8Ljava/nio/charset/Charset;" &&
+                symbols.MethodKey((code[finish + 9] << 8) | code[finish + 10]) == "java/lang/String.<init>([BLjava/nio/charset/Charset;)V")
+                return key;
         }
+    }
+
+    if (code.Length < 20 || code.Length > 96) return null;
+
+    int foundKey = -1;
+    int xorCount = 0;
+    for (int i = 0; i < code.Length - 2; i++) {
+        if (code[i] == 0x82) {
+            xorCount++;
+            for (int back = 1; back <= 4 && i - back >= 0; back++) {
+                int op = code[i - back];
+                if (op >= 2 && op <= 8) {
+                    foundKey = op - 3;
+                    break;
+                }
+                if (op == 16 && i - back + 1 < code.Length) {
+                    foundKey = (sbyte)code[i - back + 1];
+                    break;
+                }
+            }
+        }
+    }
+
+    if (xorCount >= 1 && foundKey >= 0 && foundKey <= 255) {
+        bool buildsString = false;
+        for (int i = 0; i < code.Length - 3; i++) {
+            if (code[i] == 187) {
+                int idx = (code[i + 1] << 8) | code[i + 2];
+                if (symbols.Name(idx) == "java/lang/String") {
+                    buildsString = true;
+                    break;
+                }
+            }
+        }
+        if (buildsString) return foundKey;
+    }
+
+    return null;
+}
+
+private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymbols symbols, MethodActions method) {
+    if (size < 4 || size > 64 || (method.EncodedLabels != null && method.EncodedLabels.Count >= 12)) return;
+
+    var bytes = new byte[size];
+    int at = start;
+    bool matched = true;
+
+    for (int i = 0; i < size; i++) {
+        if (at >= code.Length || code[at++] != 89) { matched = false; break; }
+        int index, value;
+        if (!TryIntLiteral(code, ref at, out index) || index != i ||
+            !TryIntLiteral(code, ref at, out value) || value < -128 || value > 255 ||
+            at >= code.Length || code[at++] != 79) {
+            matched = false;
+            break;
+        }
+        bytes[i] = (byte)value;
+    }
+
+    if (!matched) {
+        at = start;
+        matched = true;
+        for (int i = 0; i < size; i++) {
+            if (at >= code.Length || code[at++] != 89) { matched = false; break; }
+            int index, value;
+            if (!TryIntLiteral(code, ref at, out index) || index != i ||
+                !TryIntLiteral(code, ref at, out value) || value < -128 || value > 255 ||
+                at >= code.Length || code[at++] != 84) {
+                matched = false;
+                break;
+            }
+            bytes[i] = (byte)value;
+        }
+    }
+
+    if (!matched) return;
+    if (at + 3 > code.Length || code[at] != 184) return;
+
+    int target = (code[at + 1] << 8) | code[at + 2];
+    string key = symbols.MethodKey(target);
+
+    if (!key.EndsWith("([I)Ljava/lang/String;", StringComparison.Ordinal) &&
+        !key.EndsWith("([B)Ljava/lang/String;", StringComparison.Ordinal)) return;
+
+    if (method.EncodedLabels == null) method.EncodedLabels = new List<KeyValuePair<string, byte[]>>();
+    method.EncodedLabels.Add(new KeyValuePair<string, byte[]>(key, bytes));
+}
 
         private static int PoolIndex(byte[] code, int offset) {
             return (code[offset + 1] << 8) | code[offset + 2];
@@ -6580,13 +6651,29 @@ namespace RainCheck {
                     if (method.ModuleLabels != null) {
                         foreach (string label in method.ModuleLabels) AddLabelEvidence(groups, label, method, "string constant");
                     }
+                    if (method.ModuleLabels != null) {
+                        foreach (string label in method.ModuleLabels) AddLabelEvidence(groups, label, method, "string constant");
+                    }
                     if (method.EncodedLabels != null) {
                         foreach (var candidate in method.EncodedLabels) {
                             MethodActions decoder;
                             if (!Methods.TryGetValue(candidate.Key, out decoder) || !decoder.LabelDecoderKey.HasValue) continue;
+
                             byte[] decoded = new byte[candidate.Value.Length];
-                            for (int i = 0; i < decoded.Length; i++) decoded[i] = (byte)(candidate.Value[i] ^ decoder.LabelDecoderKey.Value);
-                            AddLabelEvidence(groups, Encoding.UTF8.GetString(decoded), method, "constant XOR");
+                            int key = decoder.LabelDecoderKey.Value;
+
+                            for (int i = 0; i < decoded.Length; i++)
+                                decoded[i] = (byte)(candidate.Value[i] ^ key);
+
+                            string text = Encoding.UTF8.GetString(decoded);
+                            AddLabelEvidence(groups, text, method, "constant XOR");
+
+                            if (!IsModuleLabel(NormalizeModuleLabel(text)) && candidate.Value.Length >= 4) {
+                                for (int i = 0; i < decoded.Length; i++)
+                                    decoded[i] = (byte)(candidate.Value[i] ^ ((i % 2 == 0) ? key : (key + 1) & 0xFF));
+                                text = Encoding.UTF8.GetString(decoded);
+                                AddLabelEvidence(groups, text, method, "rolling XOR");
+                            }
                         }
                     }
                     if (entry.Value >= 4 || method.Calls == null) continue;
