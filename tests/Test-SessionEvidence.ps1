@@ -233,7 +233,8 @@ try {
             } finally { $savedWriter.Dispose() }
         } finally { $compressedLog.Dispose() }
     } finally { $savedLog.Dispose() }
-    $clock = Get-Date
+    $now = Get-Date
+    $clock = $now.AddTicks(-($now.Ticks % [TimeSpan]::TicksPerSecond))
     $pcaStamp = $clock.ToUniversalTime().AddMinutes(-6).ToString('o')
     $amcachePath = Join-Path $workspace 'amcache.csv'
     [IO.File]::WriteAllLines($amcachePath,@('FullPath,Hash,Size,KeyLastWriteTimestamp',
@@ -276,7 +277,7 @@ try {
         @{Id=5; Offset=-2;  Image=$java; ProcessGuid=$gameTwoGuid; ProcessId='170'},
         @{Id=1; Offset=-9;  Image=$java; ProcessGuid=$gameThreeGuid; ProcessId='171'; CommandLine='javaw.exe net.minecraft.client.main.Main'},
         @{Id=5; Offset=-4;  Image=$java; ProcessGuid=$gameThreeGuid; ProcessId='171'},
-        @{Id=7; Offset=-8; Image=$java; ImageLoaded=$native; ProcessGuid=$gameThreeGuid; Hashes="SHA256=$nativeHash"; RecordId=7101},
+        @{Id=7; Offset=-7; Image=$java; ImageLoaded=$native; ProcessGuid=$gameThreeGuid; Hashes="SHA256=$nativeHash"; RecordId=7101},
         @{Id=8; Offset=-7; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\review-source.exe'; SourceProcessGuid='{native-source}'; StartModule=$native; StartAddress='0x1234'; RecordId=8101},
         @{Id=8; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage='C:\Fixtures\unknown-source.exe'; StartAddress='0x2345'; RecordId=8102},
         @{Id=8; Offset=-3; TargetImage=$java; TargetProcessGuid=$gameThreeGuid; SourceImage='C:\Fixtures\stale-source.exe'; StartModule=$native; RecordId=8103},
@@ -293,6 +294,9 @@ try {
         @{Id=1; Offset=-11; Image=$pipeMacro; ProcessGuid=$priorIpcGuid; ProcessId='185'; Hashes="SHA256=$ipcHash"; RecordId=19506},
         @{Id=5; Offset=-10.5; Image=$pipeMacro; ProcessGuid=$priorIpcGuid; ProcessId='185'},
         @{Id=1; Offset=-7; Image=$pipeMacro; ProcessGuid=$differentIpcGuid; ProcessId='186'; Hashes=('SHA256=' + ('A' * 64)); RecordId=19507},
+        @{Id=1; Offset=-6; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-in-match}'; ProcessId='189'; CommandLine='AutoHotkey64.exe real-keyboard.ahk'; CurrentDirectory=$macros; RecordId=19508},
+        @{Id=1; Offset=-4; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-match-end}'; ProcessId='190'; CommandLine='AutoHotkey64.exe real-clicks.ahk'; CurrentDirectory=$macros; RecordId=19509},
+        @{Id=1; Offset=-6; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-validation}'; ProcessId='191'; CommandLine='AutoHotkey64.exe /validate legacy-send.ahk'; CurrentDirectory=$macros; RecordId=19510},
         @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
         @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
         @{Id=1; Offset=-7;  Image='C:\Fixtures\AutoClicker.exe'; ProcessGuid='{unbounded}'; ProcessId='181'},
@@ -412,7 +416,9 @@ try {
         @{ AppId=$first; EventTimestamp=(Get-Date).AddDays(-40).ToUniversalTime().ToString('o') }
         @{ AppId='C:\Fixtures\unrelated-srum.exe'; EventTimestamp=(Get-Date).ToUniversalTime().ToString('o') }
     ) | ForEach-Object { [pscustomobject]$_ } | Export-Csv -LiteralPath $srumPath -NoTypeInformation
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -SrumCsv $srumPath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
+    $matchStart = $clock.AddMinutes(-7).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    $matchEnd = $clock.AddMinutes(-4).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -SrumCsv $srumPath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5 -MatchStartUtc $matchStart -MatchEndUtc $matchEnd
     $reportPath = Get-FixtureReportLog $downloads
     $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
     $timelinePath = [IO.Path]::ChangeExtension($reportPath, '.timeline.csv')
@@ -480,6 +486,22 @@ try {
     $matchHtml = [IO.File]::ReadAllText($htmlPath)
     if ($matchHtml -notmatch 'id="match"' -or $matchHtml -notmatch 'data-match-start' -or $matchHtml -notmatch '<li data-match-time="\d+"') {
         throw 'The report must offer match-window controls and timestamped events.'
+    }
+    $matchLog = [regex]::Match($report,'(?ms)^Match-window attribution\r?\n.*?(?=^Test-window timeline)').Value
+    $execution = [regex]::Match($matchLog,'(?ms)^Execution \(\d+\)\r?\n.*?(?=^Mod load)').Value
+    if ($execution -notmatch 'Started before match; recorded lifetime overlaps.*record 19501' -or
+        $execution -notmatch 'PID 189.*real-keyboard\.ahk.*Script activation unverified.*record 19508' -or
+        $execution -match '19506|19507|19509|19510|assigned-sequence\.cueprofile|timed-input\.au3') {
+        throw "Match-window execution accepted an unproven or out-of-window macro, or missed a corroborated launch. $execution"
+    }
+    if ($matchLog -notmatch '(?m)^  .*DLL load recorded in Minecraft.*Minecraft PID 171.*Sysmon event 7, record 7101') {
+        throw 'The match log omitted the recorded native module load.'
+    }
+    $matchTab = [regex]::Match($matchHtml,'(?s)<section id="match".*?</section>').Value
+    if ($matchTab -notmatch 'data-match-group="Execution"' -or $matchTab -notmatch 'data-match-group="Input"' -or
+        $matchTab -notmatch 'data-match-finish="\d+"' -or
+        $matchTab -notmatch '<h3>File flags</h3>.*?(?s:.)*?timed-input\.au3') {
+        throw 'The match tab lost the execution lifetime, input delivery category, or macro file flags.'
     }
     $ownProcess = Get-Process -Id $PID
     try {

@@ -453,8 +453,10 @@ $missingUri = ([uri]$missing).AbsoluteUri
 "[Loaded CipherFixture from $loaderUri]" | Set-Content -LiteralPath (Join-Path $game 'launcher_log.txt')
 [IO.File]::WriteAllLines($classLog,[string[]]@(
     "[$($beforeStart.ToString('o'))][info][class,load] DifferentEntity source: $differentUri"
+    "[$($when.AddSeconds(-15).ToString('o'))][info][class,load] EarlierFixture source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
     "[$($when.ToString('o'))][info][class,load] RelatedFixture source: $jvmOnlyUri"
+    "[$($when.ToString('o'))][$($fixturePid+5)][info][class,load] UnrelatedProcess source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] UnknownFixture source: $missingUri"
 ))
 @(
@@ -499,9 +501,17 @@ function Get-Process {
     if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
 }
 
-& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 | Out-Null
+$matchStart = $when.AddSeconds(-3).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+$matchEnd = $when.AddSeconds(3).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
+& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 -MatchStartUtc $matchStart -MatchEndUtc $matchEnd | Out-Null
 $reportPath = Get-FixtureReportLog $downloads
 $report = Get-Content -LiteralPath $reportPath -Raw
+$matchLoads = [regex]::Match($report,'(?ms)^Mod load \(\d+\)\r?\n.*?(?=^Native module load)').Value
+if ($matchLoads -notmatch "Minecraft PID $fixturePid .*Class RelatedFixture .*jvm-only\.jar.*bytes at load time unverified" -or
+    $matchLoads -notmatch 'Class TracedAttack .*renamed-first\.jar' -or
+    $matchLoads -match 'EarlierFixture|DifferentEntity|UnrelatedProcess|loader-listed\.jar|meteor-client') {
+    throw "Match attribution promoted a file-only or out-of-window mod, or missed a class load for the correct JVM. $matchLoads"
+}
 if (-not $report.Contains("Path: $dependencyPath") -or
     -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or
     -not $report.Contains("Manifest Class-Path archive unavailable: $(Join-Path $dependencyDirectory 'missing.jar')") -or
@@ -538,7 +548,7 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 5 lines across 2 logs and linked 4 flagged archives',
+    'Read 7 lines across 2 logs and linked 4 flagged archives',
     'Archives referenced by logs: 2 added to inspection | 1 unavailable',
     "Archive unavailable | JVM class load | $missing",
     "JVM loaded class RelatedFixture from this archive | PID $fixturePid",
