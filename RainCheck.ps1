@@ -283,6 +283,7 @@ $progressSection = ''
 $productName = "Rain Check"
 $scanDate = Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'
 $testWindow = (Get-Date).AddMinutes(-$TestWindowMinutes)
+$sessionEvidenceStart = (Get-Date).AddHours(-$HistoryHours)
 $timeline = @{}
 $matchWindow = $null
 $matchEvidenceLabels = [ordered]@{ Execution='Execution'; ModLoad='Mod load'; NativeLoad='Native module load'; Input='Input delivery'; Context='Other observations' }
@@ -303,10 +304,11 @@ function Format-LocalTimestamp([datetime]$Time) {
     if ($Time.Kind -eq [DateTimeKind]::Utc) { $Time = $Time.ToLocalTime() }
     $Time.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)
 }
-function Add-Timeline([datetime]$At, [string]$Kind, [string]$Subject, [string]$Source, [string]$Attribution = 'Context', $End) {
-    if (($At -lt $testWindow -and (-not $End -or $End -le $testWindow)) -or $At -gt (Get-Date) -or -not $Subject) { return }
+function Add-Timeline([datetime]$At, [string]$Kind, [string]$Subject, [string]$Source, [string]$Attribution = 'Context', $End, [string]$GamePid) {
+    $cutoff = if ($Attribution -eq 'Context') { $testWindow } else { $sessionEvidenceStart }
+    if (($At -lt $cutoff -and (-not $End -or $End -le $cutoff)) -or $At -gt (Get-Date) -or -not $Subject) { return }
     $key = "$($At.ToUniversalTime().Ticks)|$Kind|$Subject|$Source"
-    $timeline[$key] = [pscustomobject]@{ At=$At; Kind=$Kind; Subject=$Subject; Source=$Source; Attribution=$Attribution; End=$End }
+    $timeline[$key] = [pscustomobject]@{ At=$At; Kind=$Kind; Subject=$Subject; Source=$Source; Attribution=$Attribution; End=$End; GamePid=$GamePid }
 }
 
 function Protect-TimelineCsvCell([string]$Value) {
@@ -331,7 +333,8 @@ function Get-TimelineCsv {
     else { '"TimestampUtc","Event","Subject","Source"' }
 }
 function Get-ReportTimelineEntries {
-    $timeline.Values | Sort-Object @{Expression='At';Descending=$true},Kind,Subject,Source | Select-Object -First 60
+    $timeline.Values | Where-Object { $_.At -ge $testWindow -or $_.End -gt $testWindow } |
+        Sort-Object @{Expression='At';Descending=$true},Kind,Subject,Source | Select-Object -First 60
 }
 
 function Get-TestTimeline {
@@ -339,59 +342,86 @@ function Get-TestTimeline {
     'Test-window timeline'
     '--------------------'
     "Starting $(Format-LocalTimestamp $testWindow)"
-    if (-not $timeline.Count) { 'No matching timestamped evidence was found in this window.' }
+    $count = @($timeline.Values | Where-Object { $_.At -ge $testWindow -or $_.End -gt $testWindow }).Count
+    if (-not $count) { 'No matching timestamped evidence was found in this window.' }
     foreach ($entry in (Get-ReportTimelineEntries)) {
         "$(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source)"
     }
-    if ($timeline.Count -gt 60) { "Showing 60 of $($timeline.Count) entries." }
+    if ($count -gt 60) { "Showing 60 of $count entries." }
 }
 
-function Get-MatchTimelineEntries {
-    param([switch]$OnlyMatch)
-    foreach ($category in $matchEvidenceLabels.Keys) {
-        $rows = @($timeline.Values | Where-Object Attribution -eq $category | Sort-Object @{Expression='At';Descending=$true},Kind,Subject,Source)
+function Get-MinecraftSessionEvidence($LiveInstances, $RecordedIntervals, $Watch) {
+    $sessions = @(foreach ($gamePid in $LiveInstances.Keys) {
+        $game = $LiveInstances[$gamePid]
+        if (-not $game.Invalid -and $game.Start -and $game.Observed -ge $game.Start) {
+            [pscustomobject]@{ Pid=$gamePid; Start=$game.Start; End=$game.Observed; EndKind='last observed'; Source='Live Minecraft process' }
+        }
+    })
+    foreach ($scope in $Watch.Processes) {
+        if (-not $scope.Samples -or -not $scope.Started -or -not $scope.Last -or $scope.Last -lt $scope.Started) { continue }
+        $same = $sessions | Where-Object {
+            $_.Pid -eq $scope.Pid -and [Math]::Abs($_.Start.ToFileTimeUtc() - $scope.Started.ToFileTimeUtc()) -le [TimeSpan]::TicksPerMillisecond
+        } | Select-Object -First 1
+        if ($same) {
+            if ($scope.Last -gt $same.End) { $same.End = $scope.Last }
+        } else {
+            $sessions += [pscustomobject]@{ Pid=$scope.Pid; Start=$scope.Started; End=$scope.Last; EndKind='last observed'; Source='Live Minecraft watch' }
+        }
+    }
+    if (-not $sessions.Count) {
+        $sessions = @($RecordedIntervals | Where-Object { $_.Pid -match '^[1-9]\d*$' -and $_.End -gt $_.Start } |
+            Sort-Object End,Start -Descending | Select-Object -First 1)
+    }
+    foreach ($session in ($sessions | Sort-Object Start -Descending)) {
+        $from = $session.Start.ToUniversalTime()
+        $until = $session.End.ToUniversalTime()
+        $endExclusive = $session.EndKind -eq 'exit'
         if ($matchWindow) {
-            $inMatch = @($rows | Where-Object {
-                $_.At.ToUniversalTime() -lt $matchWindow.End -and
-                ($_.At.ToUniversalTime() -ge $matchWindow.Start -or ($_.End -and $_.End.ToUniversalTime() -gt $matchWindow.Start))
-            })
-            if ($OnlyMatch) { $rows = $inMatch }
-            else {
-                $matched = [Collections.Generic.HashSet[object]]::new()
-                foreach ($entry in $inMatch) { [void]$matched.Add($entry) }
-                $rows = $inMatch + @($rows | Where-Object { -not $matched.Contains($_) })
-            }
+            if ($matchWindow.Start -gt $from) { $from = $matchWindow.Start }
+            if ($matchWindow.End -le $until) { $until = $matchWindow.End; $endExclusive = $true }
         }
-        [pscustomobject]@{ Category=$category; Label=$matchEvidenceLabels[$category]; Rows=@($rows | Select-Object -First 60); Count=$rows.Count }
+        if ($from -gt $until -or ($from -eq $until -and $endExclusive)) { continue }
+        $events = @($timeline.Values | Where-Object {
+            $at = $_.At.ToUniversalTime()
+            (-not $_.GamePid -or $_.GamePid -eq $session.Pid) -and
+            ($at -lt $until -or ($at -eq $until -and -not $endExclusive)) -and
+            ($at -ge $from -or ($_.End -and $_.End.ToUniversalTime() -gt $from))
+        } | Sort-Object @{Expression='At';Descending=$true},Kind,Subject,Source)
+        $groups = @(foreach ($category in $matchEvidenceLabels.Keys) {
+            $rows = @($events | Where-Object Attribution -eq $category)
+            [pscustomobject]@{ Label=$matchEvidenceLabels[$category]; Rows=@($rows | Select-Object -First 60); Count=$rows.Count }
+        })
+        [pscustomobject]@{
+            Heading="Minecraft PID $($session.Pid) | $($session.Source)"
+            Range="Started $(Format-LocalTimestamp $session.Start) | $($session.EndKind) $(Format-LocalTimestamp $session.End)"
+            From=$from; Groups=$groups
+        }
     }
 }
 
-function Get-MatchAttributionReport($Groups) {
+function Get-MinecraftSessionReport($Sessions) {
     ''
-    'Match-window attribution'
-    '------------------------'
-    if ($matchWindow) {
-        "UTC window: $($matchWindow.Start.ToString('o')) to $($matchWindow.End.ToString('o')) (end exclusive)"
-    } else {
-        'No match times supplied. These records cover the scan timeline. Set the UTC start and end in the HTML to filter a match.'
-    }
-    "Retained evidence starts $(Format-LocalTimestamp $testWindow)."
-    if ($matchWindow -and ($matchWindow.Start -lt $testWindow.ToUniversalTime() -or $matchWindow.End -gt [datetime]::UtcNow)) {
-        'Part of the requested window is outside the scan timeline.'
-    }
+    'Minecraft session evidence'
+    '--------------------------'
+    if (-not $Sessions.Count) { 'No Minecraft process lifetime could be established for these records.' }
+    "Runtime lookback starts $(Format-LocalTimestamp $sessionEvidenceStart). Other observations start $(Format-LocalTimestamp $testWindow)."
     if ($matchJvmLimited) { 'JVM class-load attribution reached its retention limit.' }
-    foreach ($group in $Groups) {
-        "$($group.Label) ($($group.Count))"
-        if (-not $group.Count) { '  No retained records in this window.' }
-        foreach ($entry in $group.Rows) {
-            $timing = if ($matchWindow -and $entry.At.ToUniversalTime() -lt $matchWindow.Start) { 'Started before match; recorded lifetime overlaps | ' } else { '' }
-            $end = if ($entry.End) { " | Ended $(Format-LocalTimestamp $entry.End)" } else { '' }
-            "  $timing$(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source)$end"
+    foreach ($session in $Sessions) {
+        $session.Heading
+        $session.Range
+        foreach ($group in $session.Groups) {
+            "$($group.Label) ($($group.Count))"
+            if (-not $group.Count) { '  No retained records in this session.' }
+            foreach ($entry in $group.Rows) {
+                $timing = if ($entry.At.ToUniversalTime() -lt $session.From) { 'Started earlier; recorded lifetime overlaps | ' } else { '' }
+                $end = if ($entry.End) { " | Ended $(Format-LocalTimestamp $entry.End)" } else { '' }
+                "  $timing$(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source)$end"
+            }
+            if ($group.Count -gt $group.Rows.Count) { "  Showing $($group.Rows.Count) of $($group.Count) records." }
         }
-        if ($group.Count -gt $group.Rows.Count) { "  Showing $($group.Rows.Count) of $($group.Count) records." }
     }
     'File flags are listed under Findings and Windows history. Each flag describes the file at its recorded path.'
-    'Time overlap alone cannot establish cheat activation or tie an external process to a Minecraft instance.'
+    'These are Minecraft process lifetimes. Time overlap alone cannot establish cheat activation or tie an external process to Minecraft.'
 }
 
 function Get-LiveEndStatus($Instances, [ref]$StillRunning) {
@@ -412,7 +442,11 @@ function Get-LiveEndStatus($Instances, [ref]$StillRunning) {
                 if (-not $actualStart) { 'Incomplete. Final process start time unavailable.' }
                 elseif ([Math]::Abs(($actualStart.ToFileTimeUtc() - $instance.Start.ToFileTimeUtc())) -gt $instance.StartTolerance) {
                     'Incomplete. PID now belongs to a different process.'
-                } else { $StillRunning.Value++; 'Same Minecraft process still running.' }
+                } else {
+                    $instance.Observed = Get-Date
+                    $StillRunning.Value++
+                    'Same Minecraft process still running.'
+                }
             } catch {
                 if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId*') { 'Incomplete. Minecraft exited before the report was saved.' }
                 else { 'Incomplete. Could not verify the process at the end of the scan.' }
@@ -2273,7 +2307,7 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     $inputPaths = @($inputTraceLines -match '^  (?:Sender|Minecraft) executable path: ' | Sort-Object -Unique)
     $watch = $Evidence.Watch
     if ($watch) { $sections.watch = 'Windows live watch' }
-    if ($Evidence.ContainsKey('MatchTimeline')) { $sections.match = 'Match window' }
+    if ($Evidence.ContainsKey('MinecraftSessions')) { $sections.match = 'Minecraft session' }
     if ($nativeLines.Count) { $sections.native = 'Native file review' }
     if ($runtimeLines.Count) { $sections.runtime = 'Native runtime evidence' }
     if ($inputTraceLines.Count) { $sections.input = 'Input evidence' }
@@ -2431,15 +2465,9 @@ button:hover { background: var(--hover); }
   .filter-bar { position: static; }
 }
 
-.match-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
-.match-controls label { display: grid; gap: .25rem; }
-.match-controls label:last-of-type { display: flex; align-items: center; min-height: 2rem; }
-.match-controls input[type="datetime-local"] { background: var(--panel); color: var(--text); border: 1px solid var(--strong-edge); padding: .35rem; font: inherit; }
 .match-events { list-style: none; margin: 1rem 0; padding: 0; }
 .match-events li { border-top: 1px solid var(--edge); padding: .65rem 0 .65rem .75rem; overflow-wrap: anywhere; }
-.match-events li[data-in-window] { border-left: 3px solid var(--muted); }
 .match-events time, .match-events small { display: block; color: var(--muted); }
-.match-events [data-match-label] { margin-left: .5rem; font-size: .85em; }
 
 '@
     $navigationScript = @'
@@ -2493,56 +2521,6 @@ button:hover { background: var(--hover); }
     apply();
   }
   for (const control of document.querySelectorAll('[data-enhanced]')) control.hidden = false;
-
-  const match = document.querySelector('#match');
-  if (match) {
-    const start = match.querySelector('[data-match-start]');
-    const end = match.querySelector('[data-match-end]');
-    const only = match.querySelector('[data-match-only]');
-    const status = match.querySelector('[data-match-status]');
-    const groups = Array.from(match.querySelectorAll('[data-match-group]'), group => ({
-      empty: group.querySelector('[data-match-empty]'),
-      rows: Array.from(group.querySelectorAll('[data-match-time]'), row => ({
-        row, time: Number(row.dataset.matchTime),
-        end: row.dataset.matchFinish ? Number(row.dataset.matchFinish) : null,
-        label: row.querySelector('[data-match-label]')
-      }))
-    }));
-    function updateMatch() {
-      const from = start.valueAsNumber;
-      const until = end.valueAsNumber;
-      const valid = Number.isFinite(from) && Number.isFinite(until);
-      const ready = valid && from < until;
-      let count = 0;
-      for (const { empty, rows } of groups) {
-        let visible = 0;
-        for (const { row, time, end, label } of rows) {
-          const inside = ready && time >= from && time < until;
-          const overlap = ready && time < from && end !== null && end > from;
-          if (inside || overlap) count++;
-          row.toggleAttribute('data-in-window', inside || overlap);
-          row.hidden = ready && only.checked && !inside && !overlap;
-          if (!row.hidden) visible++;
-          label.textContent = !ready ? '' : inside ? 'In match' : overlap ? 'Started before match; recorded lifetime overlaps' : 'Outside match';
-        }
-        empty.hidden = visible !== 0;
-        empty.textContent = ready && only.checked ? 'No displayed records in this window.' : 'No retained records.';
-      }
-      only.disabled = !ready;
-      status.textContent = ready ? count + ' displayed records occurred in or overlapped this window.' :
-        valid ? 'End must be after start.' : 'Enter the match start and end to mark records.';
-    }
-    const controls = match.querySelector('.match-controls');
-    controls.addEventListener('input', updateMatch);
-    controls.querySelector('button').addEventListener('click', () => {
-      start.value = '';
-      end.value = '';
-      only.checked = true;
-      updateMatch();
-      start.focus();
-    });
-    updateMatch();
-  }
 
   function showView(moveFocus, topOnly = false) {
     cancelAnimationFrame(scrollFrame);
@@ -3065,33 +3043,31 @@ button:hover { background: var(--hover); }
             '</section>'
         }
         if ($sections.Contains('match')) {
-            '<section id="match" tabindex="-1"><h2>Match window</h2>'
-            '<p>Enter the match start and end in UTC. The end is exclusive. Time overlap alone cannot establish cheat activation or tie an external process to a Minecraft instance.</p>'
-            $from = if ($matchWindow) { $matchWindow.Start.ToString("yyyy-MM-dd'T'HH:mm:ss") } else { '' }
-            $until = if ($matchWindow) { $matchWindow.End.ToString("yyyy-MM-dd'T'HH:mm:ss") } else { '' }
-            '<div class="match-controls" data-enhanced hidden><label>Start (UTC)<input type="datetime-local" step="1" value="{0}" data-match-start></label><label>End (UTC)<input type="datetime-local" step="1" value="{1}" data-match-end></label><label><input type="checkbox" data-match-only checked> Show only match records</label><button type="button">Clear</button></div>' -f $from,$until
-            '<p class="note" role="status" data-match-status></p>'
-            '<p class="note">Retained evidence starts {0} UTC. JVM attribution requires a matched Minecraft process. Class logs identify the path at load time. The JAR bytes at that time are unverified.</p>' -f $testWindow.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')
+            '<section id="match" tabindex="-1"><h2>Minecraft session</h2>'
+            '<p>Rain Check uses the Minecraft process lifetime automatically. Time overlap alone cannot establish cheat activation or tie an external process to Minecraft.</p>'
+            '<p class="note">Runtime lookback starts {0}. Other observations start {1}. Class logs record the JAR path at load time. The JAR bytes at that time are unverified.</p>' -f
+                (& $encode (Format-LocalTimestamp $sessionEvidenceStart)),(& $encode (Format-LocalTimestamp $testWindow))
             if ($matchJvmLimited) { '<p class="note">JVM class-load attribution reached its retention limit.</p>' }
-            foreach ($group in $Evidence.MatchTimeline) {
-                '<div data-match-group="{0}"><h3>{1}</h3><p class="note" data-match-empty{2}>No retained records.</p>' -f
-                    $group.Category,$group.Label,$(if ($group.Rows.Count) { ' hidden' } else { '' })
-                if ($group.Count -gt $group.Rows.Count) {
-                    '<p class="note">Showing {0} of {1} retained records in this section.</p>' -f $group.Rows.Count,$group.Count
+            if (-not $Evidence.MinecraftSessions.Count) { '<p>No Minecraft process lifetime could be established for these records.</p>' }
+            foreach ($session in $Evidence.MinecraftSessions) {
+                '<h3>{0}</h3><p>{1}</p>' -f (& $encode $session.Heading),(& $encode $session.Range)
+                foreach ($group in $session.Groups) {
+                    '<h4>{0} ({1})</h4>' -f (& $encode $group.Label),$group.Count
+                    if (-not $group.Count) { '<p class="note">No retained records in this session.</p>'; continue }
+                    if ($group.Count -gt $group.Rows.Count) {
+                        '<p class="note">Showing {0} of {1} retained records.</p>' -f $group.Rows.Count,$group.Count
+                    }
+                    '<ul class="match-events">'
+                    foreach ($entry in $group.Rows) {
+                        $source = if ($entry.End) { "$($entry.Source) | Ended $(Format-LocalTimestamp $entry.End)" } else { $entry.Source }
+                        $timing = if ($entry.At.ToUniversalTime() -lt $session.From) { ' | Started earlier; recorded lifetime overlaps' } else { '' }
+                        '<li><time datetime="{0}">{1}{2}</time><strong>{3}</strong><div>{4}</div><small>{5}</small></li>' -f
+                            $entry.At.ToUniversalTime().ToString('o'),(& $encode (Format-LocalTimestamp $entry.At)),(& $encode $timing),(& $encode $entry.Kind),(& $encode $entry.Subject),(& $encode $source)
+                    }
+                    '</ul>'
                 }
-                '<ul class="match-events">'
-                foreach ($entry in $group.Rows) {
-                    $utc = $entry.At.ToUniversalTime()
-                    $display = $utc.ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
-                    $moment = ([datetimeoffset]$utc).ToUnixTimeMilliseconds()
-                    $finish = if ($entry.End) { ([datetimeoffset]$entry.End.ToUniversalTime()).ToUnixTimeMilliseconds() } else { '' }
-                    $source = if ($entry.End) { "$($entry.Source) | Ended $($entry.End.ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss')) UTC" } else { $entry.Source }
-                    '<li data-match-time="{0}" data-match-finish="{1}"><time datetime="{2}">{3} UTC</time><strong>{4}</strong><span data-match-label></span><div>{5}</div><small>{6}</small></li>' -f
-                        $moment,$finish,$utc.ToString('o'),$display,(& $encode $entry.Kind),(& $encode $entry.Subject),(& $encode $source)
-                }
-                '</ul></div>'
             }
-            '<h3>File flags</h3><p>These findings describe files on disk. See the runtime sections above for activity in the selected window.</p>'
+            '<h3>File flags</h3><p>These findings describe files on disk. The session records above show observed runtime activity.</p>'
             if ($Evidence.Findings.Count) { '<p><a href="#findings">Open flagged files ({0})</a></p>' -f $Evidence.Findings.Count }
             if ($Evidence.MacroFiles.Count) {
                 '<details><summary>Macro file flags ({0})</summary><ul class="match-events">' -f $Evidence.MacroFiles.Count
@@ -3144,6 +3120,10 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
         if ($LiveInstances.Count) {
             $ConsoleDetails += "Recheck    $stillRunning/$($LiveInstances.Count) original Minecraft processes still verified"
         }
+    }
+    if ($HtmlEvidence.ContainsKey('RecordedGameIntervals')) {
+        $HtmlEvidence.MinecraftSessions = @(Get-MinecraftSessionEvidence $LiveInstances $HtmlEvidence.RecordedGameIntervals $HtmlEvidence.Watch)
+        $Report += @(Get-MinecraftSessionReport $HtmlEvidence.MinecraftSessions)
     }
     Start-ScanPhase
     $Report += @(
@@ -9570,7 +9550,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             if ($game.Invalid -or -not $game.Start -or $at -lt $game.Start -or $at -gt $game.Observed.AddSeconds(1)) { continue }
                             $key = "$processId|$path"
                             if (-not $jvmLiveLoads[$key] -or $at -gt $jvmLiveLoads[$key].At) { $jvmLiveLoads[$key] = $row }
-                            if ($at -ge $testWindow) {
+                            if ($at -ge $sessionEvidenceStart) {
                                 $second = ([datetimeoffset]$at).ToUnixTimeSeconds()
                                 $matchKey = "$key|$second"
                                 if (-not $jvmMatchLoads.ContainsKey($matchKey)) {
@@ -11012,7 +10992,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         $path = $entry.Path
         $row = $entry.Load
         if (-not $suspects.ContainsKey($path) -or -not (Get-LinkedJvmClassLoad $path $inventoryByFile[$path] $row.Pid $row)) { continue }
-        Add-Timeline $row.At 'JVM class loaded from flagged path' "Minecraft PID $($row.Pid) | Class $($row.Class) | $path | JAR bytes at load time unverified" $row.Source 'ModLoad'
+        Add-Timeline $row.At 'JVM class loaded from flagged path' "Minecraft PID $($row.Pid) | Class $($row.Class) | $path | JAR bytes at load time unverified" $row.Source 'ModLoad' -GamePid $row.Pid
     }
     foreach ($path in $suspects.Keys) {
         $mod = $inventoryByFile[$path]
@@ -12855,15 +12835,15 @@ namespace RainCheck {
                 $inputTrace = $result.InputTrace
                 foreach ($row in $inputTrace.Rows) {
                     if ($row.Receipt) {
-                        Add-Timeline $row.Receipt 'Verified delivery in controlled test' "Minecraft PID $($row.Pid) | $($row.MinecraftPath) | Sender PID $($row.SenderPid) | $($row.SenderPath)" 'Minecraft receipt and pipe trigger' 'Input'
+                        Add-Timeline $row.Receipt 'Verified delivery in controlled test' "Minecraft PID $($row.Pid) | $($row.MinecraftPath) | Sender PID $($row.SenderPid) | $($row.SenderPath)" 'Minecraft receipt and pipe trigger' 'Input' -GamePid $row.Pid
                     } elseif ($row.First) {
-                        Add-Timeline $row.First 'Synthetic input while Minecraft had focus' "Minecraft PID $($row.Pid) | $($row.MinecraftPath) | Sender and delivery unverified" 'Windows live input watch'
+                        Add-Timeline $row.First 'Synthetic input while Minecraft had focus' "Minecraft PID $($row.Pid) | $($row.MinecraftPath) | Sender and delivery unverified" 'Windows live input watch' -GamePid $row.Pid
                     }
                 }
                 foreach ($row in @($result.Watch.Events) + @($result.Watch.Coverage)) {
                     if ($row.Kind -notin 'Change','Stopped') { continue }
                     $subject = if ($row.Detail) { "PID $($row.Pid) | $($row.Detail)" } else { "PID $($row.Pid)" }
-                    Add-Timeline $row.At $row.Action $subject 'Windows live watch'
+                    Add-Timeline $row.At $row.Action $subject 'Windows live watch' -GamePid $row.Pid
                 }
                 $result.Watch
             } catch { [pscustomobject]@{ Error=$_.Exception.Message } }
@@ -12966,15 +12946,13 @@ namespace RainCheck {
             $starts = @(foreach ($start in $nativeProcessStarts[$path]) {
                 if ($start.Hash -ne $result.Hash -or $start.At -gt $nativeEvidenceAt) { continue }
                 $end = Get-RecordedProcessEnd $start.At $recordedEnds[$start.Guid] $path
+                $source = "Sysmon event 1, record $($start.RecordId) | SHA-256 $($result.Hash)"
+                Add-Timeline $start.At 'Executable start matched by SHA-256' "PID $($start.Pid) | $path" $source 'Execution' $end
                 if ($start.At -lt $testWindow -and $end -and $end -lt $testWindow) { continue }
                 [pscustomobject]@{ Guid=$start.Guid; Pid=$start.Pid; At=$start.At; End=$end; RecordId=$start.RecordId }
             })
             if (-not $starts.Count) { continue }
             $nativeExecutions[$path] = @($starts | Sort-Object At -Descending | Select-Object -First 5)
-            foreach ($start in $starts) {
-                $source = "Sysmon event 1, record $($start.RecordId) | SHA-256 $($result.Hash)"
-                Add-Timeline $start.At 'Executable start matched by SHA-256' "PID $($start.Pid) | $path" $source 'Execution' $start.End
-            }
             if ($result.NamedPipeImports.Count) {
                 foreach ($start in $nativeExecutions[$path]) { $ipcStarts[$start.Guid] = @{ Path=$path; Start=$start } }
             }
@@ -13051,7 +13029,9 @@ namespace RainCheck {
         Sort-Object At -Descending)
     foreach ($load in $runtimeReviewLoads) {
         $digest = if ($load.Hash) { " | Recorded SHA-256 $($load.Hash)" } else { ' | Path only' }
-        Add-Timeline $load.At 'DLL load recorded in Minecraft' "Minecraft PID $($load.Pid) | $($load.Path)" "Sysmon event 7, record $($load.RecordId)$digest" 'NativeLoad'
+        if ($load.Pid -match '^[1-9]\d*$') {
+            Add-Timeline $load.At 'DLL load recorded in Minecraft' "Minecraft PID $($load.Pid) | $($load.Path)" "Sysmon event 7, record $($load.RecordId)$digest" 'NativeLoad' -GamePid $load.Pid
+        }
     }
     $nativeRanges = Read-NativeModuleHistory $NativeModuleHistory
     $nativeRuntimeReview = @(
@@ -14102,7 +14082,7 @@ namespace RainCheck {
         }
     )
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-MatchAttributionReport @(Get-MatchTimelineEntries -OnlyMatch)) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
             Mods = $inventory
@@ -14110,7 +14090,7 @@ namespace RainCheck {
             Megabase = $megabaseEvidence
             Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
             Watch = $liveWatch
-            MatchTimeline = @(Get-MatchTimelineEntries); MacroFiles = $macroFilePaths
+            RecordedGameIntervals = @($gameIntervals | Where-Object EndKind -eq 'exit'); MacroFiles = $macroFilePaths
             CurrentStatus = $consoleLive -replace '^Live\s+', ''
             ScanPrivileges = $scanPrivileges
         }
@@ -14527,7 +14507,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-MatchAttributionReport @(Get-MatchTimelineEntries -OnlyMatch)) + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport
@@ -14542,7 +14522,7 @@ if ($Combined) {
         Megabase = $megabaseEvidence
         Bans = $htmlBanRows; BanCoverage = $htmlBanCoverage
         Watch = $liveWatch
-        MatchTimeline = @(Get-MatchTimelineEntries); MacroFiles = $macroFilePaths
+        RecordedGameIntervals = @($gameIntervals | Where-Object EndKind -eq 'exit'); MacroFiles = $macroFilePaths
         CurrentStatus = $consoleLive -replace '^Live\s+', ''
         AccountSummary = $resultSummary
         ScanPrivileges = $scanPrivileges

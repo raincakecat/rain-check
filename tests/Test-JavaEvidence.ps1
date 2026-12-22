@@ -501,16 +501,15 @@ function Get-Process {
     if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
 }
 
-$matchStart = $when.AddSeconds(-3).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-$matchEnd = $when.AddSeconds(3).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 -MatchStartUtc $matchStart -MatchEndUtc $matchEnd | Out-Null
+& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 -TestWindowMinutes 1 | Out-Null
 $reportPath = Get-FixtureReportLog $downloads
 $report = Get-Content -LiteralPath $reportPath -Raw
 $matchLoads = [regex]::Match($report,'(?ms)^Mod load \(\d+\)\r?\n.*?(?=^Native module load)').Value
 if ($matchLoads -notmatch "Minecraft PID $fixturePid .*Class RelatedFixture .*jvm-only\.jar.*bytes at load time unverified" -or
     $matchLoads -notmatch 'Class TracedAttack .*renamed-first\.jar' -or
-    $matchLoads -match 'EarlierFixture|DifferentEntity|UnrelatedProcess|loader-listed\.jar|meteor-client') {
-    throw "Match attribution promoted a file-only or out-of-window mod, or missed a class load for the correct JVM. $matchLoads"
+    $matchLoads -notmatch 'Class EarlierFixture .*jvm-only\.jar' -or
+    $matchLoads -match 'DifferentEntity|UnrelatedProcess|loader-listed\.jar|meteor-client') {
+    throw "Session attribution promoted a file-only or pre-launch mod, or missed a class load for the correct JVM. $matchLoads"
 }
 if (-not $report.Contains("Path: $dependencyPath") -or
     -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or

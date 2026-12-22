@@ -295,7 +295,7 @@ try {
         @{Id=5; Offset=-10.5; Image=$pipeMacro; ProcessGuid=$priorIpcGuid; ProcessId='185'},
         @{Id=1; Offset=-7; Image=$pipeMacro; ProcessGuid=$differentIpcGuid; ProcessId='186'; Hashes=('SHA256=' + ('A' * 64)); RecordId=19507},
         @{Id=1; Offset=-6; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-in-match}'; ProcessId='189'; CommandLine='AutoHotkey64.exe real-keyboard.ahk'; CurrentDirectory=$macros; RecordId=19508},
-        @{Id=1; Offset=-4; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-match-end}'; ProcessId='190'; CommandLine='AutoHotkey64.exe real-clicks.ahk'; CurrentDirectory=$macros; RecordId=19509},
+        @{Id=1; Offset=-2; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-session-end}'; ProcessId='190'; CommandLine='AutoHotkey64.exe real-clicks.ahk'; CurrentDirectory=$macros; RecordId=19509},
         @{Id=1; Offset=-6; Image='C:\Fixtures\AutoHotkey64.exe'; ProcessGuid='{macro-validation}'; ProcessId='191'; CommandLine='AutoHotkey64.exe /validate legacy-send.ahk'; CurrentDirectory=$macros; RecordId=19510},
         @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
         @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
@@ -416,9 +416,7 @@ try {
         @{ AppId=$first; EventTimestamp=(Get-Date).AddDays(-40).ToUniversalTime().ToString('o') }
         @{ AppId='C:\Fixtures\unrelated-srum.exe'; EventTimestamp=(Get-Date).ToUniversalTime().ToString('o') }
     ) | ForEach-Object { [pscustomobject]$_ } | Export-Csv -LiteralPath $srumPath -NoTypeInformation
-    $matchStart = $clock.AddMinutes(-7).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    $matchEnd = $clock.AddMinutes(-4).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
-    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -SrumCsv $srumPath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5 -MatchStartUtc $matchStart -MatchEndUtc $matchEnd
+    & $scanner -Combined -MinecraftDirectory $game -DownloadsDirectory $downloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -CheatCatalog $catalog -AmcacheCsv $amcachePath -SrumCsv $srumPath -FileHistoryCsv $fileHistoryPath -NativeModuleHistory $intervalPath -WriteReportManifest -WriteTimelineCsv -LiveWatchSeconds 5
     $reportPath = Get-FixtureReportLog $downloads
     $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
     $timelinePath = [IO.Path]::ChangeExtension($reportPath, '.timeline.csv')
@@ -484,22 +482,23 @@ try {
         throw 'Live watch must report its observation window even when no verified game is seen.'
     }
     $matchHtml = [IO.File]::ReadAllText($htmlPath)
-    if ($matchHtml -notmatch 'id="match"' -or $matchHtml -notmatch 'data-match-start' -or $matchHtml -notmatch '<li data-match-time="\d+"') {
-        throw 'The report must offer match-window controls and timestamped events.'
+    if ($matchHtml -notmatch 'id="match" tabindex="-1"><h2>Minecraft session</h2>' -or $matchHtml -match 'data-match-start|data-match-end') {
+        throw 'The report must show Minecraft session evidence without asking for times.'
     }
-    $matchLog = [regex]::Match($report,'(?ms)^Match-window attribution\r?\n.*?(?=^Test-window timeline)').Value
+    $matchLog = [regex]::Match($report,'(?ms)^Minecraft session evidence\r?\n.*?(?=^Scan timings)').Value
     $execution = [regex]::Match($matchLog,'(?ms)^Execution \(\d+\)\r?\n.*?(?=^Mod load)').Value
-    if ($execution -notmatch 'Started before match; recorded lifetime overlaps.*record 19501' -or
+    if ($matchLog -notmatch 'Minecraft PID 170 \| Sysmon ProcessGuid' -or $execution -notmatch 'PID 186.*record 19501' -or
         $execution -notmatch 'PID 189.*real-keyboard\.ahk.*Script activation unverified.*record 19508' -or
         $execution -match '19506|19507|19509|19510|assigned-sequence\.cueprofile|timed-input\.au3') {
-        throw "Match-window execution accepted an unproven or out-of-window macro, or missed a corroborated launch. $execution"
+        throw "Session execution accepted an unproven or out-of-session macro, or missed a corroborated launch. $execution"
     }
-    if ($matchLog -notmatch '(?m)^  .*DLL load recorded in Minecraft.*Minecraft PID 171.*Sysmon event 7, record 7101') {
-        throw 'The match log omitted the recorded native module load.'
+    if ($matchLog -match 'DLL load recorded in Minecraft.*record 7101' -or
+        $matchLog -notmatch 'DLL load recorded in Minecraft.*Minecraft PID 170.*record 7102') {
+        throw 'The session must include the native load for its own JVM and omit the one from a different JVM.'
     }
     $matchTab = [regex]::Match($matchHtml,'(?s)<section id="match".*?</section>').Value
-    if ($matchTab -notmatch 'data-match-group="Execution"' -or $matchTab -notmatch 'data-match-group="Input"' -or
-        $matchTab -notmatch 'data-match-finish="\d+"' -or
+    if ($matchTab -notmatch '<h4>Execution \(' -or $matchTab -notmatch '<h4>Input delivery \(' -or
+        $matchTab -notmatch 'Minecraft PID 170 \| Sysmon ProcessGuid' -or
         $matchTab -notmatch '<h3>File flags</h3>.*?(?s:.)*?timed-input\.au3') {
         throw 'The match tab lost the execution lifetime, input delivery category, or macro file flags.'
     }
