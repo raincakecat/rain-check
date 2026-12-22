@@ -638,7 +638,7 @@ if ($comparison -notmatch 'Same hash at another reported path' -or -not $compari
 $tokens = $null
 $parseErrors = $null
 $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-TicketModuleLabelEvidence','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
+foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-TicketModuleLabelEvidence','Get-ReportSection','New-HtmlScanReport','Format-InputTrace','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
     $definition = $scannerAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     },$true)
@@ -653,6 +653,11 @@ if ($moduleExcerpt -ne 'Related module labels | AimAssist [Fixture.roll, rolling
     throw 'The ticket excerpt did not prioritize recovered module labels.'
 }
 $jvmFindingId = [regex]::Match($report, '(?m)^(F\d+) \| jvm-only\.jar \| ').Groups[1].Value
+$builtOverview = [regex]::Match($html,'(?s)<section id="overview".*?</section>').Value
+if (-not $builtOverview.Contains([Net.WebUtility]::HtmlEncode($jvmOnly)) -or
+    -not $report.Contains("Loaded archive path: $jvmOnly")) {
+    throw 'The loaded archive path was lost from the log or Overview.'
+}
 $copiedFindings = [Net.WebUtility]::HtmlDecode($html)
 if (-not $jvmFindingId -or $copiedFindings -notmatch "(?m)<pre hidden data-short-copy>$jvmFindingId \| jvm-only\.jar\r?\nRelated module labels \| TriggerBot \[RelatedFixture\.registry, constant XOR\]") {
     throw 'The HTML ticket copy did not put recovered module labels first.'
@@ -712,6 +717,49 @@ if ($fixtureHtml -notmatch 'data-category="flagged"><summary>published-combat\.j
     $fixtureHtml -notmatch 'Megabase: Skipped by scan options') {
     throw 'Release labels were missing, misplaced, or shown for an unverified archive.'
 }
+$overviewFixture = @(
+    'Native file review'
+    '------------------'
+    '  Running process observed | PID 23 | Executable path only | Executable path: C:\Fixture & Tools\ipc.exe'
+    'Minecraft input trace'
+    '---------------------'
+)
+$inputAt = [datetimeoffset]'2026-12-22T19:44:05Z'
+$overviewFixture += @(Format-InputTrace @{ Rows=@(@{
+    Pid=30; Keyboard=1; Mouse=0; First=$inputAt; Last=$inputAt
+    MinecraftPath='C:\Fixture\javaw.exe'; SenderPath='C:\Fixture\unverified-sender.exe'
+}) })
+$overviewEvidence = @{
+    Findings=@(@{
+        Id='F001'; Name='published-combat.jar'; Headline='Possible Auto Totem'; Paths=@($publishedFixture)
+        ExactMatch=$true; Current='Mod ID listed by loader this session'; Details=@('Test bytecode evidence')
+    })
+}
+$overviewHtml = New-HtmlScanReport 'Fixture' $overviewFixture 'Fixture.log' $logHash $overviewEvidence
+$overview = [regex]::Match($overviewHtml,'(?s)<section id="overview".*?</section>').Value
+foreach ($expected in 'What was verified','No SHA-256-matched executable launch','Their file identity is unverified',
+    'No JVM class-load record for a flagged file','Input delivery unverified','Sender unverified',
+    'C:\Fixture &amp; Tools\ipc.exe','Minecraft executable path: C:\Fixture\javaw.exe') {
+    if (-not $overview.Contains($expected)) { throw "Overview did not distinguish review evidence: $expected" }
+}
+if ($overview.Contains('published-combat.jar') -or $overviewHtml.Contains('unverified-sender.exe') -or $overviewHtml -notmatch '<h2>Flagged files</h2>') {
+    throw 'The flagged file details did not stay in their own section.'
+}
+$overviewEvidence.Findings[0].Current = 'Loaded in current instance (class-load record)'
+$overviewEvidence.Findings[0].Paths += 'C:\Fixture\another-copy.jar'
+$overviewEvidence.Findings[0].LoadedArchives = @(@{Path=$publishedFixture; Records=@('JVM class-load log: C:\Fixture\classes.log:18')})
+$overviewFixture[2] = '  Execution verified by matching SHA-256 and path | Sysmon event 1, record 739 | PID 23 | Executable path: C:\Fixture & Tools\ipc.exe'
+$overviewFixture += @(Format-InputTrace @{ Rows=@(@{
+    Pid=30; SenderPid=23; Receipt=$inputAt; TriggeredAt=$inputAt.AddMilliseconds(-20)
+    MinecraftPath='C:\Fixture\javaw.exe'; SenderPath='C:\Fixture & Tools\ipc.exe'
+}) })
+$overviewHtml = New-HtmlScanReport 'Fixture' $overviewFixture 'Fixture.log' $logHash $overviewEvidence
+$overview = [regex]::Match($overviewHtml,'(?s)<section id="overview".*?</section>').Value
+foreach ($expected in '1 SHA-256-matched launch record','one flagged file group to a class loaded','Verified delivery in a controlled test','Sender unverified',
+    'JVM class-load log: C:\Fixture\classes.log:18','Sender executable path: C:\Fixture &amp; Tools\ipc.exe') {
+    if (-not $overview.Contains($expected)) { throw "Overview omitted verified evidence: $expected" }
+}
+if ($overview.Contains('another-copy.jar')) { throw 'An unverified copy was presented as the loaded archive.' }
 $totemLabel = @(Format-SuspectedCheat @('AutoTotem indicator') @('Automatic totem equip | Mod ID totemequip'))
 if ($totemLabel[0] -ne 'Suspected cheat: Auto Totem (identifier lead)' -or $totemLabel[1] -notmatch 'declares the totemequip mod ID') {
     throw 'A totem identifier was presented as a behavior match.'

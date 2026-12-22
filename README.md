@@ -28,6 +28,14 @@ curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/rainca
 
 The watch starts with the scan. It picks up Minecraft Java processes that start or restart before native file review. The report lists the time covered and any gaps for each process it found.
 
+### Windows live input watch
+
+Keep Minecraft open and paste this into Command Prompt. The report records counts and times for synthetic input while the Minecraft window has focus. The sender is unverified unless a trace identifies it.
+
+```cmd
+curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd" live-input
+```
+
 ### Linux or macOS
 
 1. Install PowerShell 7. [Linux](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-linux) · [macOS](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-macos)

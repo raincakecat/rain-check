@@ -256,6 +256,10 @@ try {
     $java = 'C:\Fixtures\javaw.exe'
     $gameTwoGuid = '{02200000-0000-4000-8000-000000000002}'
     $gameThreeGuid = '{03300000-0000-4000-8000-000000000003}'
+    $ipcGuid = '{04400000-0000-4000-8000-000000000004}'
+    $priorIpcGuid = '{05500000-0000-4000-8000-000000000005}'
+    $differentIpcGuid = '{06600000-0000-4000-8000-000000000006}'
+    $ipcHash = (Get-FileHash -LiteralPath $pipeMacro -Algorithm SHA256).Hash
     $intervalPath = Join-Path $workspace 'module-intervals.csv'
     $from = $clock.AddMinutes(-8).ToUniversalTime().ToString('o')
     $expired = $clock.AddSeconds(-450).ToUniversalTime().ToString('o')
@@ -280,6 +284,15 @@ try {
         @{Id=7; Offset=-8; Image=$java; ImageLoaded=$nativeCopy; ProcessGuid=$gameTwoGuid; Hashes=('SHA256=' + ('A' * 64)); RecordId=7102},
         @{Id=10; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage='C:\Fixtures\ordinary-observer.exe'; RecordId=10101},
         @{Id=10; Offset=-6; TargetImage=$java; TargetProcessGuid=$gameTwoGuid; SourceImage=$eventExe; SourceProcessGuid='{fixture-input-source}'; RecordId=10102},
+        @{Id=1; Offset=-8; Image=$pipeMacro; ProcessGuid=$ipcGuid; ProcessId='186'; Hashes="SHA256=$ipcHash"; RecordId=19501},
+        @{Id=5; Offset=-5; Image=$pipeMacro; ProcessGuid=$ipcGuid; ProcessId='186'},
+        @{Id=17; Offset=-7; Image=$pipeMacro; ProcessGuid=$ipcGuid; ProcessId='186'; RecordId=19502},
+        @{Id=18; Offset=-6; Image=$pipeMacro; ProcessGuid=$ipcGuid; ProcessId='186'; RecordId=19503},
+        @{Id=18; Offset=-4; Image=$pipeMacro; ProcessGuid=$ipcGuid; ProcessId='186'; RecordId=19504},
+        @{Id=18; Offset=-6; Image=$pipeMacro; ProcessGuid=$differentIpcGuid; ProcessId='186'; RecordId=19505},
+        @{Id=1; Offset=-11; Image=$pipeMacro; ProcessGuid=$priorIpcGuid; ProcessId='185'; Hashes="SHA256=$ipcHash"; RecordId=19506},
+        @{Id=5; Offset=-10.5; Image=$pipeMacro; ProcessGuid=$priorIpcGuid; ProcessId='185'},
+        @{Id=1; Offset=-7; Image=$pipeMacro; ProcessGuid=$differentIpcGuid; ProcessId='186'; Hashes=('SHA256=' + ('A' * 64)); RecordId=19507},
         @{Id=1; Offset=-8;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'; Hashes="SHA256=$sha"},
         @{Id=5; Offset=-5;  Image=$first; ProcessGuid='{tool}'; ProcessId='180'},
         @{Id=1; Offset=-7;  Image='C:\Fixtures\AutoClicker.exe'; ProcessGuid='{unbounded}'; ProcessId='181'},
@@ -672,6 +685,19 @@ try {
         -not $nativeBlock.Contains($pipeEvidence) -or $nativeBlock.Contains($pipeWithoutInput) -or $nativeBlock.Contains($ordinaryPipe)) {
         throw "Named-pipe input evidence was missed or attributed to a benign fixture. $nativeBlock"
     }
+    $confirmedIpcEvidence = @(
+        'Execution verified by matching SHA-256 and path | Sysmon event 1, record 19501 | PID 186'
+        'Timing: Execution within the observed lifetime of Minecraft PID 171'
+        'Named pipe created by the same process | Sysmon event 17, record 19502'
+        'Named pipe connected by the same process | Sysmon event 18, record 19503'
+        'Execution verified by matching SHA-256 and path | Sysmon event 1, record 19506 | PID 185'
+        'Timing: Launch within five minutes before Minecraft PID 171'
+        'Input delivery to Minecraft: Unverified.'
+    )
+    foreach ($line in $confirmedIpcEvidence) {
+        if (-not $nativeBlock.Contains($line)) { throw "Missing IPC runtime evidence: $line" }
+    }
+    if ($nativeBlock -match 'record 1950[457]') { throw 'An unrelated, post-exit, or hash-mismatched event was linked to IPC runtime evidence.' }
     if ($nativeBlock -notmatch 'USER32 imports SendInput, FindWindowW' -or $nativeBlock -notmatch 'Sysmon event 10 \| Record 10102' -or
         $nativeBlock.Contains($otherInput) -or $nativeBlock.Contains($readOnlyInput) -or $runtimeBlock -match '10102') {
         throw "Executable import evidence was missed or conflated with injection. $nativeBlock"
@@ -680,8 +706,19 @@ try {
         throw 'Native strings, runtime evidence, or unrelated events were conflated.'
     }
     $htmlReport = Get-Content -Raw -LiteralPath $htmlPath
+    $overview = [regex]::Match($htmlReport,'(?s)<section id="overview".*?</section>').Value
+    if ($overview -notmatch '2 SHA-256-matched launch records' -or $overview -notmatch 'Input delivery unverified\.') {
+        throw 'Overview did not distinguish verified execution from unverified input delivery.'
+    }
+    if (-not $overview.Contains([Net.WebUtility]::HtmlEncode($pipeMacro)) -or
+        -not $nativeBlock.Contains("Executable path: $pipeMacro")) {
+        throw 'The executable path was lost from the launch evidence.'
+    }
     if ($htmlReport -notmatch 'Possible Minecraft input automation' -or $htmlReport -notmatch '10102' -or -not $htmlReport.Contains($pipeEvidence)) {
         throw 'The HTML report omitted external executable review evidence.'
+    }
+    foreach ($line in $confirmedIpcEvidence) {
+        if (-not $htmlReport.Contains($line)) { throw "HTML omitted IPC runtime evidence: $line" }
     }
     $manifest = [IO.Path]::ChangeExtension($reportPath, '.manifest.json')
     $verifiedReports = @(& $scanner -VerifyReportManifest $manifest)

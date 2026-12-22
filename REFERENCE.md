@@ -145,6 +145,8 @@ Run `.\RainCheck.ps1 -Combined -LiveWatchSeconds 30` with Minecraft already open
 
 On 64-bit Windows, the watch also counts committed private executable memory regions. Ordinary JVM activity, including JIT compilation, can change those counts. Rain Check queries region metadata and leaves memory contents unread. When permissions, a process exit, or a sampling limit interrupts coverage, the watch reports the gap. The timestamps show when a change was observed and short-lived activity can fall between samples.
 
+Add `-WatchSyntheticInput` to the Windows live watch to count injected key presses and mouse button presses while an identified Minecraft window has focus. The input evidence section records the PID, counts, and observation times. Passive observations appear as **Sender unverified**. They include no key codes, typed text, or mouse coordinates.
+
 ### Native file review
 
 The combined scan gives priority to DLLs named by retained Minecraft remote-thread and image-load events, current module observations, and DLLs already found by the existing discovery scan. It examines up to 96 paths, with a 16 MiB per-file and 128 MiB per-scan byte limit. The report shows skips, unreadable or unsupported inputs, and partial inspection. Use `-InspectNativeFile <path>` for an individual PE file, including one with a changed extension.

@@ -21,6 +21,7 @@ param(
     [switch]$KeepReviewZip,
     [switch]$DetailedReport = $true,
     [ValidateRange(5,300)] [int]$LiveWatchSeconds,
+    [switch]$WatchSyntheticInput,
     [string]$LiveBaseline,
     [switch]$RecordLiveBaseline,
     [string]$CheatCatalog,
@@ -244,6 +245,7 @@ $windowsHost = $PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows
 if ($LiveWatchSeconds -and (-not $windowsHost -or -not ($Combined -or $CheatScan) -or $InspectJar -or $InspectNativeFile)) {
     throw 'Use -LiveWatchSeconds with a combined or mods scan on Windows.'
 }
+if ($WatchSyntheticInput -and -not $LiveWatchSeconds) { throw 'Use -WatchSyntheticInput with -LiveWatchSeconds.' }
 if (-not ($windowsHost -or $IsLinux -or $IsMacOS)) { throw 'The checker supports Windows, Linux, and macOS.' }
 $tempDirectory = [IO.Path]::GetTempPath()
 $dataHome = if ($windowsHost) { $env:APPDATA } elseif ($IsMacOS) { Join-Path $HOME 'Library/Application Support' }
@@ -361,11 +363,12 @@ function Get-LiveWatchSample([int]$GamePid, $Instance) {
     $memory = $null
     try {
         $process = Get-Process -Id $GamePid -ErrorAction Stop
-        if ([Math]::Abs($process.StartTime.ToFileTimeUtc() - $Instance.Start.ToFileTimeUtc()) -gt $Instance.StartTolerance) {
+        $processStart = $process.StartTime
+        if ([Math]::Abs($processStart.ToFileTimeUtc() - $Instance.Start.ToFileTimeUtc()) -gt $Instance.StartTolerance) {
             return @{ Stopped='PID was reused' }
         }
         $memory = try {
-            [RainCheck.ArchiveIndicators]::CountPrivateExecutableRegions($GamePid,$process.StartTime.ToFileTimeUtc())
+            [RainCheck.ArchiveIndicators]::CountPrivateExecutableRegions($GamePid,$processStart.ToFileTimeUtc())
         } catch { $null }
         try {
             $dlls = @{}
@@ -406,7 +409,7 @@ function Get-LiveWatchSample([int]$GamePid, $Instance) {
             $files = $entries
         } catch {}
     }
-    @{ 'Loaded DLL list'=$modules; 'Mods folder'=$files; Memory=$memory }
+    @{ 'Loaded DLL list'=$modules; 'Mods folder'=$files; Memory=$memory; ProcessStartUtcTicks=$processStart.ToUniversalTime().Ticks }
 }
 
 function Compare-LiveWatchSnapshot([hashtable]$Before, [hashtable]$After, [bool]$ModuleList) {
@@ -452,7 +455,7 @@ function Add-LiveWatchExecutables([hashtable]$Instances, [int]$Session,
 }
 
 function Invoke-LiveWatch([int]$Seconds, [Threading.ManualResetEventSlim]$Finish,
-    [Collections.Generic.HashSet[string]]$NativePaths, [Collections.Generic.HashSet[string]]$ExecutablePaths) {
+    [Collections.Generic.HashSet[string]]$NativePaths, [Collections.Generic.HashSet[string]]$ExecutablePaths, $InputObserver) {
     $watch = [pscustomobject]@{
         Started=Get-Date; Ended=$null; Processes=[Collections.Generic.List[object]]::new()
         Skipped=0; DiscoveryFailures=0; Changes=0; CoverageOmitted=0
@@ -511,6 +514,7 @@ function Invoke-LiveWatch([int]$Seconds, [Threading.ManualResetEventSlim]$Finish
             if (-not $state.Scope.First) { $state.Scope.First = $at }
             $state.Scope.Last = $at
             $state.Scope.Samples++
+            $state.ProcessStartUtcTicks = $sample.ProcessStartUtcTicks
             $previous = $state.Previous
             if (-not $previous.ContainsKey('Memory') -or $previous.Memory -ne $sample.Memory) {
                 if ($null -eq $sample.Memory) {
@@ -542,6 +546,15 @@ function Invoke-LiveWatch([int]$Seconds, [Threading.ManualResetEventSlim]$Finish
         if ($active.Count -and $null -ne $ExecutablePaths -and $ExecutablePaths.Count -lt 24) {
             Add-LiveWatchExecutables $active $watchSession $seenWindows $ExecutablePaths
         }
+        if ($InputObserver) {
+            $targets = [Collections.Generic.Dictionary[int,long]]::new()
+            foreach ($state in $active.Values) {
+                if ($state.ProcessStartUtcTicks -and -not $state.IdentityGap) {
+                    $targets[[int]$state.Scope.Pid] = $state.ProcessStartUtcTicks
+                }
+            }
+            $InputObserver.SetTargets($targets)
+        }
         if (-not $Finish.IsSet -or $timer.Elapsed.TotalSeconds -lt $Seconds) { Start-Sleep -Milliseconds 1000 }
     } while ((-not $Finish.IsSet -or $timer.Elapsed.TotalSeconds -lt $Seconds))
     foreach ($state in $active.Values) {
@@ -550,6 +563,22 @@ function Invoke-LiveWatch([int]$Seconds, [Threading.ManualResetEventSlim]$Finish
     $watch.Skipped = @($limited | Where-Object { -not $seen.Contains($_) }).Count
     $watch.Ended = Get-Date
     $watch
+}
+
+function Format-InputTrace($Trace) {
+    if (-not $Trace) { return }
+    if ($Trace.Coverage) { $Trace.Coverage }
+    foreach ($row in $Trace.Rows) {
+        if ($row.Receipt) {
+            "Verified delivery | Controlled test | Minecraft PID $($row.Pid)"
+            "  Sender PID $($row.SenderPid) | Pipe trigger $($row.TriggeredAt.ToString('o')) | Minecraft receipt $($row.Receipt.ToString('o'))"
+            if ($row.SenderPath -match '^[A-Z]:\\[^|\p{C}]+$') { "  Sender executable path: $($row.SenderPath)" }
+        } else {
+            "Sender unverified | Synthetic input while Minecraft PID $($row.Pid) had foreground focus"
+            "  $($row.Keyboard) keyboard events | $($row.Mouse) mouse button events | $($row.First.ToString('o')) to $($row.Last.ToString('o'))"
+        }
+        if ($row.MinecraftPath -match '^[A-Z]:\\[^|\p{C}]+$') { "  Minecraft executable path: $($row.MinecraftPath)" }
+    }
 }
 
 function Get-LiveWatchNotes($Watch) {
@@ -2159,17 +2188,30 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     }
     $sections = [ordered]@{}
     if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
-    if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Findings' }
+    if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Flagged files' }
     if ($Evidence.ContainsKey('Mods')) { $sections.mods = 'Mods' }
     if ($Evidence.Accounts) { $sections.accounts = 'Minecraft accounts' }
     if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
     $nativeLines = @(Get-ReportSection $Lines 'Native file review')
     $runtimeLines = @(Get-ReportSection $Lines 'Minecraft native runtime evidence')
+    $inputTraceLines = @(Get-ReportSection $Lines 'Minecraft input trace')
+    $verifiedStarts = @($nativeLines -match '^  Execution verified by matching SHA-256 and path \| Sysmon event 1, record ')
+    $pathObservations = @($nativeLines -match '^  Running process observed \| PID ')
+    $loadedFindings = @($findings | Where-Object Current -eq 'Loaded in current instance (class-load record)')
+    $verifiedInputs = @($inputTraceLines -match '^Verified delivery \| Controlled test \| Minecraft PID \d+$')
+    $unattributedInputs = @($inputTraceLines -match '^Sender unverified \| Synthetic input while Minecraft PID \d+ had foreground focus$')
+    $executionPaths = @(foreach ($row in @($verifiedStarts) + @($pathObservations)) {
+        if ($row -match '^\s*(.+) \| Executable path: (.+)$') {
+            [pscustomobject]@{ Path=$Matches[2]; Record=$Matches[1] }
+        }
+    })
+    $inputPaths = @($inputTraceLines -match '^  (?:Sender|Minecraft) executable path: ' | Sort-Object -Unique)
     $watch = $Evidence.Watch
     if ($watch) { $sections.watch = 'Windows live watch' }
     if ($Evidence.ContainsKey('Timeline')) { $sections.match = 'Match window' }
     if ($nativeLines.Count) { $sections.native = 'Native file review' }
     if ($runtimeLines.Count) { $sections.runtime = 'Native runtime evidence' }
+    if ($inputTraceLines.Count) { $sections.input = 'Input evidence' }
     $historyLines = @(foreach ($heading in 'Windows history','Windows service history','Windows system incidents','Minecraft crash reports','Scheduled tasks','Deleted files and Recycle Bin') {
         $rows = @(Get-ReportSection $Lines $heading)
         if ($rows.Count) { $heading; $rows; '' }
@@ -2242,6 +2284,9 @@ h2 { font-size: 1.0625rem; font-weight: 650; line-height: 1.4; margin-bottom: .5
 .overview dt, .overview dd { padding-block: .35rem; border-bottom: 1px solid var(--edge); }
 .overview dd { color: var(--text); }
 .overview .note { margin-block: .55rem; }
+.overview-verification { margin-block: 1.2rem .65rem; font-size: .95rem; }
+.verification-paths { margin-top: .25rem; border: 0; }
+.verification-paths li { overflow-wrap: anywhere; padding-block: .2rem; }
 .status, .note { color: var(--muted); }
 .note { font-size: .875rem; }
 .ban-record { border-bottom: 1px solid var(--edge); padding-block: .8rem; overflow-wrap: anywhere; }
@@ -2590,7 +2635,7 @@ button:hover { background: var(--hover); }
             '<dt><a href="#current">Current instance</a></dt><dd>{0}<br>{1} flagged file groups linked to this session</dd>' -f (& $encode $currentText),$currentCount
         }
         if ($sections.Contains('findings')) {
-            '<dt><a href="#findings">Findings</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
+            '<dt><a href="#findings">Flagged files</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
         }
         if ($watch) {
             $watchSummary = if ($watch.Processes.Count) {
@@ -2620,11 +2665,65 @@ button:hover { background: var(--hover); }
             '<dt><a href="#diagnostic">Inspection details</a></dt><dd>{0}</dd>' -f (& $encode $inspection)
         }
         '</dl>'
+        if ($sections.Contains('findings') -or $sections.Contains('input')) {
+            $executionSummary = if ($verifiedStarts.Count) {
+                '{0} SHA-256-matched launch {1}.' -f $verifiedStarts.Count, $(if ($verifiedStarts.Count -eq 1) { 'record' } else { 'records' })
+            } else { 'No SHA-256-matched executable launch in the available evidence.' }
+            if ($pathObservations.Count) {
+                $executionSummary += ' Running processes were also observed by path. Their file identity is unverified.'
+            }
+            $modLoadSummary = if ($loadedFindings.Count -eq 1) { 'A JVM record links one flagged file group to a class loaded in the current instance.' }
+                elseif ($loadedFindings.Count) { "JVM records link $($loadedFindings.Count) flagged file groups to classes loaded in the current instance." }
+                else { 'No JVM class-load record for a flagged file in the current instance.' }
+            $inputSummary = if ($verifiedInputs.Count) { 'Verified delivery in a controlled test.' } else { 'Input delivery unverified.' }
+            if ($unattributedInputs.Count) { $inputSummary += ' Synthetic input was observed with Minecraft focused. Sender unverified.' }
+            elseif (-not $inputTraceLines.Count) { $inputSummary += ' No live input trace in this report.' }
+            '<h3 id="what-was-verified" class="overview-verification">What was verified</h3>'
+            '<dl aria-labelledby="what-was-verified">'
+            if ($sections.Contains('native')) { '<dt><a href="#native">Execution</a></dt>' } else { '<dt>Execution</dt>' }
+            '<dd>{0}' -f (& $encode $executionSummary)
+            if ($executionPaths.Count) {
+                '<details class="verification-paths"><summary>Executable paths and records</summary><ul>'
+                foreach ($item in $executionPaths) {
+                    '<li><code>{0}</code><br><small>{1}</small></li>' -f (& $encode $item.Path),(& $encode $item.Record)
+                }
+                '</ul></details>'
+            }
+            '</dd>'
+            if ($sections.Contains('current')) { '<dt><a href="#current">Mod load</a></dt>' } else { '<dt>Mod load</dt>' }
+            '<dd>{0}' -f (& $encode $modLoadSummary)
+            $loadedArchives = @($loadedFindings | ForEach-Object { $_.LoadedArchives } | Where-Object { $_ })
+            if ($loadedArchives.Count) {
+                '<details class="verification-paths"><summary>Loaded archive paths and records</summary><ul>'
+                foreach ($item in $loadedArchives) {
+                    '<li><code>{0}</code>' -f (& $encode $item.Path)
+                    foreach ($record in $item.Records) { '<br><small>{0}</small>' -f (& $encode $record) }
+                    '</li>'
+                }
+                '</ul></details>'
+            }
+            '</dd>'
+            if ($sections.Contains('input')) { '<dt><a href="#input">Input delivery</a></dt>' } else { '<dt>Input delivery</dt>' }
+            '<dd>{0}' -f (& $encode $inputSummary)
+            if ($inputPaths.Count) {
+                '<details class="verification-paths"><summary>Input trace paths</summary><ul>'
+                foreach ($line in $inputPaths) { '<li><code>{0}</code></li>' -f (& $encode $line.Trim()) }
+                '</ul></details>'
+            }
+            '</dd>'
+            '</dl>'
+            '<p class="note">Match use requires evidence from the match.</p>'
+        }
         $summaryExcerpt = @(
             $Name
             "Scan date: $scanDate"
             if ($sections.Contains('current')) { "$currentCount flagged file groups linked to the current session" }
             if ($sections.Contains('findings')) { "$exactCount exact file matches | $reviewCount to review" }
+            if ($executionSummary) {
+                "Execution: $executionSummary"
+                "Mod load: $modLoadSummary"
+                "Input delivery: $inputSummary"
+            }
             if ($sections.Contains('accounts')) { "Minecraft accounts: $accountSummary" }
             if ($sections.Contains('bans')) { $Evidence.BanCoverage }
             if ($limits.Count) { 'Some sources had limited coverage. See the Coverage section.' }
@@ -2648,9 +2747,10 @@ button:hover { background: var(--hover); }
             '</section>'
         }
         if ($sections.Contains('findings')) {
-            '<section id="findings" tabindex="-1"><div class="section-heading"><h2>Findings</h2>'
+            '<section id="findings" tabindex="-1"><div class="section-heading"><h2>Flagged files</h2>'
             if ($findings.Count) { '<p>{0} file groups</p>' -f $findings.Count }
             '</div>'
+            '<p class="note">File flags explain what matched on disk. Check the session column or runtime evidence for what was observed running or loaded.</p>'
             if ($findings.Count) {
                 '<div class="filter-bar" role="group" aria-label="Filter findings" data-enhanced hidden>'
                 '<label class="search">Search findings<input type="search" placeholder="File, mod ID, path, behavior"></label>'
@@ -2913,6 +3013,15 @@ button:hover { background: var(--hover); }
         if ($sections.Contains('runtime')) {
             '<section id="runtime" tabindex="-1"><h2>Native runtime evidence</h2><pre>{0}</pre></section>' -f (& $encode ($runtimeLines -join "`n").Trim())
         }
+        if ($sections.Contains('input')) {
+            '<section id="input" tabindex="-1"><h2>Input evidence</h2>'
+            foreach ($line in $inputTraceLines) {
+                if ($line -match '^(Verified delivery|Sender unverified) \| (.+)$') {
+                    '<h3>{0}</h3><p>{1}</p>' -f (& $encode $Matches[1]),(& $encode $Matches[2])
+                } elseif ($line.Trim()) { '<p class="note">{0}</p>' -f (& $encode $line.Trim()) }
+            }
+            '</section>'
+        }
         if ($sections.Contains('history')) {
             '<section id="history" tabindex="-1"><h2>{0}</h2><pre>{1}</pre></section>' -f (& $encode $sections.history),(& $encode ($historyLines -join "`n").Trim())
         }
@@ -3139,10 +3248,133 @@ function Get-LiveWatchInstances {
     }
 }
 
-function Start-LiveWatchWorker([int]$Seconds) {
+function New-SyntheticInputObserver {
+    if (-not ('RainCheck.SyntheticInputObserver' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace RainCheck {
+    public sealed class SyntheticInputObserver : IDisposable {
+        private delegate IntPtr Hook(int code, IntPtr message, IntPtr data);
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Message {
+            public IntPtr Window;
+            public uint Id;
+            public UIntPtr WParam;
+            public IntPtr LParam;
+            public uint Time;
+            public int X, Y;
+            public uint Private;
+        }
+        [DllImport("user32.dll")] private static extern IntPtr SetWindowsHookEx(int id, Hook hook, IntPtr module, uint thread);
+        [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(IntPtr hook);
+        [DllImport("user32.dll")] private static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr message, IntPtr data);
+        [DllImport("user32.dll")] private static extern bool PeekMessage(out Message message, IntPtr window, uint first, uint last, uint remove);
+        [DllImport("user32.dll")] private static extern int GetMessage(out Message message, IntPtr window, uint first, uint last);
+        [DllImport("user32.dll")] private static extern bool PostThreadMessage(uint thread, uint message, UIntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+
+        public sealed class Observation {
+            public int Pid, Keyboard, Mouse;
+            public DateTime First, Last;
+        public string MinecraftPath;
+        }
+        private readonly Dictionary<Tuple<int, long>, Observation> rows = new Dictionary<Tuple<int, long>, Observation>();
+        private volatile Dictionary<int, long> targets = new Dictionary<int, long>();
+        private readonly ManualResetEventSlim ready = new ManualResetEventSlim();
+        private readonly Thread thread;
+        private readonly Hook keyboard, mouse;
+        private uint threadId;
+        private volatile bool stopping;
+        public bool Available { get; private set; }
+        public bool Limited { get; private set; }
+
+        public SyntheticInputObserver() {
+            keyboard = (code, message, data) => Observe(code, message, data, true);
+            mouse = (code, message, data) => Observe(code, message, data, false);
+            thread = new Thread(Run) { IsBackground = true };
+            thread.Start();
+            if (!ready.Wait(3000)) Dispose();
+        }
+        public void SetTargets(Dictionary<int, long> value) { targets = value; }
+        public Observation[] Results() {
+            lock (rows) { return new List<Observation>(rows.Values).ToArray(); }
+        }
+        private void Run() {
+            Message message;
+            PeekMessage(out message, IntPtr.Zero, 0, 0, 0);
+            threadId = GetCurrentThreadId();
+            IntPtr module = GetModuleHandle(null);
+            IntPtr keys = SetWindowsHookEx(13, keyboard, module, 0);
+            IntPtr buttons = SetWindowsHookEx(14, mouse, module, 0);
+            Available = keys != IntPtr.Zero && buttons != IntPtr.Zero;
+            ready.Set();
+            try {
+                if (Available && !stopping) while (GetMessage(out message, IntPtr.Zero, 0, 0) > 0) {}
+            } finally {
+                if (keys != IntPtr.Zero) UnhookWindowsHookEx(keys);
+                if (buttons != IntPtr.Zero) UnhookWindowsHookEx(buttons);
+            }
+        }
+        private IntPtr Observe(int code, IntPtr message, IntPtr data, bool key) {
+            int kind = message.ToInt32();
+            bool down = key ? kind == 256 || kind == 260 : kind == 513 || kind == 516 || kind == 519 || kind == 523;
+            if (code >= 0 && down && (Marshal.ReadInt32(data, key ? 8 : 12) & (key ? 16 : 1)) != 0) {
+                int pid;
+                long started;
+                GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+                if (targets.TryGetValue(pid, out started)) {
+                    try {
+                        using (Process process = Process.GetProcessById(pid)) {
+                            if (process.StartTime.ToUniversalTime().Ticks == started) {
+                                lock (rows) {
+                                    Observation row;
+                                    var identity = Tuple.Create(pid, started);
+                                    if (rows.TryGetValue(identity, out row) || rows.Count < 32) {
+                                        DateTime now = DateTime.UtcNow;
+                                        if (row == null) {
+                                            row = new Observation { Pid = pid, First = now };
+                                            try {
+                                                ProcessModule image = process.MainModule;
+                                                if (image != null) row.MinecraftPath = image.FileName;
+                                            }
+                                            catch (System.ComponentModel.Win32Exception) {} catch (InvalidOperationException) {}
+                                            rows.Add(identity, row);
+                                        }
+                                        if (key) row.Keyboard++; else row.Mouse++;
+                                        row.Last = now;
+                                    } else Limited = true;
+                                }
+                            }
+                        }
+                    } catch (ArgumentException) {} catch (InvalidOperationException) {} catch (System.ComponentModel.Win32Exception) {}
+                }
+            }
+            return CallNextHookEx(IntPtr.Zero, code, message, data);
+        }
+        public void Dispose() {
+            stopping = true;
+            if (thread.IsAlive && threadId != 0) PostThreadMessage(threadId, 18, UIntPtr.Zero, IntPtr.Zero);
+            thread.Join(3000);
+        }
+    }
+}
+'@
+    }
+    [RainCheck.SyntheticInputObserver]::new()
+}
+
+function Start-LiveWatchWorker([int]$Seconds, [bool]$ObserveInput) {
     $helperNames = @('Get-LocalJavaPath','Read-JavaLaunchArguments','Get-LaunchGameDirectory','Get-WatchJavaIdentity',
         'Get-LiveWatchInstances','Get-LiveWatchSample','Compare-LiveWatchSnapshot','Add-LiveWatchObservation',
-        'Add-LiveWatchExecutables','Invoke-LiveWatch')
+        'Add-LiveWatchExecutables','Invoke-LiveWatch','New-SyntheticInputObserver')
     $definitions = foreach ($name in $helperNames) {
         $function = Get-Command -Name $name -CommandType Function
         "function $name {$($function.Definition)}"
@@ -3155,12 +3387,24 @@ function Start-LiveWatchWorker([int]$Seconds) {
             $ErrorActionPreference = 'Stop'
             $native = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             $executables = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            $watch = Invoke-LiveWatch $Seconds $Finish $native $executables
-            [pscustomobject]@{ Watch=$watch; Native=$native; Executables=$executables }
+            $observer = $null
+            if ($ObserveInput) { try { $observer = New-SyntheticInputObserver } catch {} }
+            try { $watch = Invoke-LiveWatch $Seconds $Finish $native $executables $observer }
+            finally { if ($observer) { $observer.Dispose() } }
+            $inputTrace = if ($ObserveInput) {
+                $rows = if ($observer -and $observer.Available) { @($observer.Results()) }
+                [pscustomobject]@{
+                    Rows = $rows
+                    Coverage = if (-not $observer -or -not $observer.Available) { 'Synthetic input observation unavailable in this desktop session.' }
+                        elseif ($observer.Limited) { 'Synthetic input observation reached its process limit.' }
+                        elseif (-not $rows.Count) { 'No synthetic input was observed while an identified Minecraft window had focus.' }
+                }
+            }
+            [pscustomobject]@{ Watch=$watch; Native=$native; Executables=$executables; InputTrace=$inputTrace }
         }
-        $parameters = 'param($Seconds,$Finish,$clientEntryPattern,$javaOptionEndPattern,$localJavaDrives)'
+        $parameters = 'param($Seconds,$Finish,$clientEntryPattern,$javaOptionEndPattern,$localJavaDrives,$ObserveInput)'
         $workerScript = (@($parameters) + $definitions + @($bootstrap.ToString())) -join "`n"
-        [void]$worker.AddScript($workerScript).AddArgument($Seconds).AddArgument($finish).AddArgument($clientEntryPattern).AddArgument($javaOptionEndPattern).AddArgument($localJavaDrives)
+        [void]$worker.AddScript($workerScript).AddArgument($Seconds).AddArgument($finish).AddArgument($clientEntryPattern).AddArgument($javaOptionEndPattern).AddArgument($localJavaDrives).AddArgument($ObserveInput)
         @{ Worker=$worker; Invocation=$worker.BeginInvoke(); Finish=$finish }
     } catch {
         $worker.Dispose()
@@ -3340,7 +3584,7 @@ namespace RainCheck {
 $liveWatchWorker = $null
 try {
 if ($LiveWatchSeconds) {
-    try { $liveWatchWorker = Start-LiveWatchWorker $LiveWatchSeconds }
+    try { $liveWatchWorker = Start-LiveWatchWorker $LiveWatchSeconds $WatchSyntheticInput.IsPresent }
     catch { $liveWatchStartError = $_.Exception.Message }
 }
 $checkedDrives = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -10462,6 +10706,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             $loadedClass = Get-LinkedJvmClassLoad $Path $Mod $gamePid
             if ($loadedClass) {
                 "JVM loaded class $($loadedClass.Class) from this archive | PID $gamePid | $(Format-LocalTimestamp $loadedClass.At)"
+                if ($loadedClass.Source) { "JVM class-load log: $($loadedClass.Source -replace '[\p{C}]',' ')" }
                 Get-ModifiedAfterRecord $Path $loadedClass.At
             }
         }
@@ -11877,6 +12122,7 @@ namespace RainCheck {
     $toolGuids = @{}
     $gameStarts = @{}
     $recordedToolStarts = @{}
+    $nativeProcessStarts = @{}
     $recordedEnds = @{}
     $recordedGameLoads = @{}
     $nativeGameLoads = @{}
@@ -11908,6 +12154,16 @@ namespace RainCheck {
                     $gameStarts[$guid] = [pscustomobject]@{ Time=$ev.TimeCreated; Image=$image; Pid=$data['ProcessId'] }
                 }
                 $digest = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
+                $processGuid = [guid]::Empty
+                $processId = 0
+                if ($digest.Success -and $image -match '^[A-Z]:\\[^|\p{C}]+\.exe$' -and $ev.TimeCreated -and
+                    [guid]::TryParse($guid,[ref]$processGuid) -and $processGuid -ne [guid]::Empty -and
+                    [int]::TryParse($data['ProcessId'],[ref]$processId) -and $processId -gt 0) {
+                    if (-not $nativeProcessStarts.ContainsKey($image)) { $nativeProcessStarts[$image] = [Collections.Generic.List[object]]::new() }
+                    $nativeProcessStarts[$image].Add([pscustomobject]@{
+                        Guid=$guid; Pid=$processId; At=$ev.TimeCreated; Hash=$digest.Groups[1].Value; RecordId=$ev.RecordId
+                    })
+                }
                 $tool = if ($digest.Success) { $signatures[$digest.Groups[1].Value] }
                 if ($tool.Kind -eq 'Standalone') { $toolGuids[$guid] = $tool.Name }
                 if ($image -match '^[A-Z]:\\[^|\r\n]+\.exe$' -and ($tool.Kind -eq 'Standalone' -or (Test-TrackedPath $image))) {
@@ -11994,6 +12250,7 @@ namespace RainCheck {
         $gameStarts = @{}
         $recordedEnds = @{}
         $recordedToolStarts = @{}
+        $nativeProcessStarts = @{}
         $recordedGameLoads = @{}
         $nativeGameLoads = @{}
         $nativeThreadRows = [Collections.Generic.List[object]]::new()
@@ -12463,6 +12720,7 @@ namespace RainCheck {
         else { 'Loaded DLLs checked' }
     $watchNativePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $watchExePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $inputTrace = $null
     $liveWatch = if ($LiveWatchSeconds) {
         Start-ScanPhase 'Windows live watch'
         if ($liveWatchWorker) {
@@ -12476,6 +12734,7 @@ namespace RainCheck {
                 if (-not $result.Watch) { throw 'The live watch returned no result.' }
                 $watchNativePaths = $result.Native
                 $watchExePaths = $result.Executables
+                $inputTrace = $result.InputTrace
                 foreach ($row in @($result.Watch.Events) + @($result.Watch.Coverage)) {
                     if ($row.Kind -notin 'Change','Stopped') { continue }
                     $subject = if ($row.Detail) { "PID $($row.Pid) | $($row.Detail)" } else { "PID $($row.Pid)" }
@@ -12556,6 +12815,99 @@ namespace RainCheck {
         } elseif ($result.Status -like '*limit*') { $exeCounts.Skipped++; $exeCounts.Limited++ }
         elseif ($result.Status -like 'Linked*') { $exeCounts.Skipped++ }
         else { $exeCounts.Failed++ }
+    }
+    $nativeExecutions = @{}
+    $ipcStarts = @{}
+    $ipcEventsByGuid = @{}
+    $observedNativeProcesses = @{}
+    $nativeEvidenceAt = Get-Date
+    if ($windowsHost -and ($nativeFindings.Count -or $exeFindings.Count)) {
+        foreach ($process in (Get-Process -ErrorAction SilentlyContinue)) {
+            try {
+                $path = $process.Path
+                if (-not $path -or (-not $nativeFindings.Contains($path) -and -not $exeFindings.Contains($path))) { continue }
+                $started = $process.StartTime
+                $observed = Get-Date
+                if (-not $started -or $started -gt $observed -or $process.HasExited) { continue }
+                $observedNativeProcesses[$path] = @($observedNativeProcesses[$path] | Where-Object { $_ }) +
+                    [pscustomobject]@{ Pid=$process.Id; At=$observed; Start=$started }
+            } catch {}
+        }
+    }
+    foreach ($findings in @($nativeFindings,$exeFindings)) {
+        foreach ($path in $findings.Keys) {
+            $result = $findings[$path]
+            if ($path -notmatch '\.exe$' -or -not $result.Hash -or -not $nativeProcessStarts.ContainsKey($path)) { continue }
+            $starts = @(foreach ($start in $nativeProcessStarts[$path]) {
+                if ($start.Hash -ne $result.Hash -or $start.At -gt $nativeEvidenceAt) { continue }
+                $end = Get-RecordedProcessEnd $start.At $recordedEnds[$start.Guid] $path
+                if ($start.At -lt $testWindow -and $end -and $end -lt $testWindow) { continue }
+                [pscustomobject]@{ Guid=$start.Guid; Pid=$start.Pid; At=$start.At; End=$end; RecordId=$start.RecordId }
+            })
+            if (-not $starts.Count) { continue }
+            $nativeExecutions[$path] = @($starts | Sort-Object At -Descending | Select-Object -First 5)
+            if ($result.NamedPipeImports.Count) {
+                foreach ($start in $nativeExecutions[$path]) { $ipcStarts[$start.Guid] = @{ Path=$path; Start=$start } }
+            }
+        }
+    }
+    $ipcEventStatus = 'No hash-matched launch for a named-pipe finding'
+    if ($ipcStarts.Count) {
+        try {
+            $pipeEvents = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Sysmon/Operational';Id=17,18;StartTime=$testWindow} -MaxEvents 500 -ErrorAction Stop)
+            $ipcEventStatus = if ($pipeEvents.Count -eq 500) { '500-event read limit reached' } else { 'Checked available events' }
+            foreach ($event in $pipeEvents) {
+                if ($event.Id -notin 17,18 -or -not $event.TimeCreated -or $event.TimeCreated -lt $testWindow -or $event.TimeCreated -gt $nativeEvidenceAt) { continue }
+                $fields = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $fields[[string]$field.Name] = [string]$field.'#text' }
+                if (-not $fields['ProcessGuid']) { continue }
+                $identity = $ipcStarts[$fields['ProcessGuid']]
+                if (-not $identity -or $fields['Image'] -ne $identity.Path -or $fields['ProcessId'] -ne $identity.Start.Pid -or
+                    $event.TimeCreated -lt $identity.Start.At -or ($identity.Start.End -and $event.TimeCreated -ge $identity.Start.End)) { continue }
+                if (-not $ipcEventsByGuid.ContainsKey($identity.Start.Guid)) { $ipcEventsByGuid[$identity.Start.Guid] = [Collections.Generic.List[object]]::new() }
+                $ipcEventsByGuid[$identity.Start.Guid].Add([pscustomobject]@{ At=$event.TimeCreated; Id=$event.Id; RecordId=$event.RecordId })
+            }
+        } catch {
+            $ipcEventStatus = if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { 'No retained named-pipe events in the test window' }
+                else { 'Named-pipe event history unavailable or incomplete' }
+        }
+    }
+    function Format-NativeExecutionEvidence([string]$Path, $Result) {
+        foreach ($process in $observedNativeProcesses[$Path]) {
+            "  Running process observed | PID $($process.Pid) | Started $(Format-LocalTimestamp $process.Start) | Seen $(Format-LocalTimestamp $process.At) | Executable path only | Executable path: $Path"
+        }
+        foreach ($start in $nativeExecutions[$Path]) {
+            $pipeEvents = @($ipcEventsByGuid[$start.Guid] | Where-Object { $_ })
+            $during = $null
+            $prior = $null
+            $recent = $start.At -ge $testWindow -or ($start.End -and $start.End -ge $testWindow) -or $pipeEvents.Count
+            foreach ($game in $recentGames) {
+                if ($game.End -and $game.End -ge $testWindow) {
+                    $from = if ($game.Start -gt $testWindow) { $game.Start } else { $testWindow }
+                    $startedDuring = $start.At -ge $from -and $start.At -lt $game.End
+                    $boundedOverlap = $start.End -and $start.End -gt $from -and $start.At -lt $game.End
+                    $pipeDuring = $pipeEvents | Where-Object { $_.At -ge $from -and $_.At -lt $game.End } | Select-Object -First 1
+                    if ($startedDuring -or $boundedOverlap -or $pipeDuring) { $during = $game; break }
+                }
+                if (-not $prior -and $game.Start -ge $testWindow -and $start.At -lt $game.Start -and $start.At -ge $game.Start.AddMinutes(-5)) {
+                    $prior = $game
+                }
+            }
+            if (-not ($during -or $prior -or $recent)) { continue }
+            "  Execution verified by matching SHA-256 and path | Sysmon event 1, record $($start.RecordId) | PID $($start.Pid) | $(Format-LocalTimestamp $start.At) | Executable path: $Path"
+            if ($during) { "  Timing: Execution within the observed lifetime of Minecraft PID $($during.Pid) | Minecraft started $(Format-LocalTimestamp $during.Start) | $($during.Source)" }
+            elseif ($prior) { "  Timing: Launch within five minutes before Minecraft PID $($prior.Pid) started at $(Format-LocalTimestamp $prior.Start) | Overlap unverified" }
+            else { '  Timing: Minecraft session overlap unverified' }
+            foreach ($pipe in ($pipeEvents | Sort-Object At -Descending | Select-Object -First 3)) {
+                $action = if ($pipe.Id -eq 17) { 'created' } else { 'connected' }
+                "  Named pipe $action by the same process | Sysmon event $($pipe.Id), record $($pipe.RecordId) | $(Format-LocalTimestamp $pipe.At)"
+            }
+        }
+        if ($Result.NamedPipeImports.Count) {
+            $coverage = if ($nativeExecutions.ContainsKey($Path)) { $ipcEventStatus } else { 'No hash-matched launch for this executable' }
+            "  Pipe event coverage: $coverage"
+            '  Input delivery to Minecraft: Unverified. Process starts and pipe events do not identify the recipient of synthetic input.'
+        }
     }
     $liveNativeRows = @(foreach ($path in $nativeFindings.Keys) {
         if (-not $liveModules.ContainsKey($path)) { continue }
@@ -12886,6 +13238,7 @@ namespace RainCheck {
                 Current = if ($liveLoad) { "Loaded in current instance ($($liveLoad.Source))" } else { '' }
                 EvidenceSummary = $evidenceSummary
                 TicketModuleEvidence = $ticketModuleEvidence
+                LoadedArchives = [Collections.Generic.List[object]]::new()
                 Details = @()
             }
             $htmlFindings.Add($htmlFinding)
@@ -12921,6 +13274,10 @@ namespace RainCheck {
                     $htmlFinding = $htmlFindingsById[$block.Id]
                     if ($links -like 'JVM loaded class*') {
                         $htmlFinding.Current = 'Loaded in current instance (class-load record)'
+                        $htmlFinding.LoadedArchives.Add([pscustomobject]@{
+                            Path = $path
+                            Records = @($links -match '^JVM (?:loaded class |class-load log: )')
+                        })
                     }
                     elseif (-not $htmlFinding.Current) {
                         $htmlFinding.Current = if ($links -like 'Loader discovered this archive*') { 'Archive named by loader this session' }
@@ -12930,6 +13287,7 @@ namespace RainCheck {
                     }
                     $currentName = [IO.Path]::GetFileName($path) -replace '[\x00-\x1f|]', ' '
                     "$($block.Id) | $currentName | $($findingHeadlines[$block.Id])"
+                    if ($links -like 'JVM loaded class*') { "  Loaded archive path: $($path -replace '[\p{C}]',' ')" }
                     foreach ($line in $suspectedCheatByPath[$path]) { "  $line" }
                     foreach ($link in $links) { "  $link" }
                 } else {
@@ -13232,11 +13590,15 @@ namespace RainCheck {
         '------------------'
         "PE files inspected: $($nativeCounts.Checked) | Skipped: $($nativeCounts.Skipped) | Unreadable or unsupported: $($nativeCounts.Failed) | Partial: $($nativeCounts.Partial)"
         "Native file bytes read: $($nativeCounts.Bytes)"
-        foreach ($path in $nativeFindings.Keys) { Format-NativeStringReview $path $nativeFindings[$path] }
+        foreach ($path in $nativeFindings.Keys) {
+            Format-NativeStringReview $path $nativeFindings[$path]
+            Format-NativeExecutionEvidence $path $nativeFindings[$path]
+        }
         "External executable candidates | PE files inspected: $($exeCounts.Checked) | Skipped: $($exeCounts.Skipped) | Unreadable or unsupported: $($exeCounts.Failed) | Partial: $($exeCounts.Partial) | Section samples: $($exeCounts.Sampled) | Bytes read: $($exeCounts.Bytes)"
         if ($exeCounts.Limited) { "Executable candidates skipped by limits: $($exeCounts.Limited) | Path cap $exePathLimit | PE cap $exeImageLimit | Byte cap $exeByteLimit" }
         foreach ($path in $exeFindings.Keys) {
             Format-NativeStringReview $path $exeFindings[$path]
+            Format-NativeExecutionEvidence $path $exeFindings[$path]
             $source = $nativeExecutableSources[$path]
             if ($source) {
                 "  Runtime lead: Same path in Sysmon event $($source.Id) | Record $($source.RecordId) | Minecraft PID $($source.Pid) | $(Format-LocalTimestamp $source.At)"
@@ -13595,7 +13957,16 @@ namespace RainCheck {
         if ($consoleLoads.Count) { "Observed   $($consoleLoads -join ' | ')" }
         if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
     )
-    $watchReportLines = @(if ($liveWatch) { Format-LiveWatchReport $liveWatch; '' })
+    $watchReportLines = @(
+        if ($liveWatch) { Format-LiveWatchReport $liveWatch; '' }
+        if ($WatchSyntheticInput) {
+            'Minecraft input trace'
+            '---------------------'
+            if ($inputTrace) { Format-InputTrace $inputTrace }
+            else { 'Synthetic input observation did not finish.' }
+            ''
+        }
+    )
     if (-not $Combined) {
         $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
