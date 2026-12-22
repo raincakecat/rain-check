@@ -5564,7 +5564,7 @@ namespace RainCheck {
         private static readonly string[][] ModuleLabelsByFamily = {
             new[] { "killaura", "triggerbot", "aimassist", "velocitycontrol", "autoclicker", "autocrystal", "clickcrystals" },
             new[] { "cheststealer", "inventorycleaner", "autoarmor", "autototem", "autorefill" },
-            new[] { "nofall", "noslow", "scaffold", "speedhack", "stepassist" },
+            new[] { "nofall", "noslow", "scaffold", "speedhack", "stepassist", "reach" },
             new[] { "entityesp", "playeresp", "storageesp", "blockesp", "xray", "tracers" }
         };
 
@@ -5918,7 +5918,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             if (!method.CleartextReviewLabels.Contains(label)) method.CleartextReviewLabels.Add(label);
                         }
                     }
-                } else if (op == 188 && code[i + 1] == 10 && previousOffset >= 0) {
+                } else if (op == 188 && (code[i + 1] == 10 || code[i + 1] == 8) && previousOffset >= 0) {
                     int offset = previousOffset, size;
                     if (TryIntLiteral(code, ref offset, out size) && offset == i) ReadEncodedLabel(code, next, size, symbols, method);
                 }
@@ -6685,7 +6685,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 }
                 var results = new List<string>();
                 foreach (var group in groups) {
-                    if (group.Count >= 2) results.Add(String.Join("; ", group.Values));
+                    if (group.Count >= 1) results.Add(String.Join("; ", group.Values));
                 }
                 return results.ToArray();
             }
