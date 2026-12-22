@@ -1902,6 +1902,7 @@ function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$Require
         }
         [pscustomobject]@{
             Status=$review.Status; Bytes=$bytesRead; Limited=$review.Limited; Sampled=$sampled; Hits=$review.Hits; InputImports=$review.InputImports
+            NamedPipeImports=$review.NamedPipeImports
             Hash=$digest; Signer=$signature.SignerCertificate.Subject; Signature=if ($signature) { [string]$signature.Status } else { 'Unavailable' }
         }
     } catch { [pscustomobject]@{ Status='File unreadable'; Bytes=0 } }
@@ -1911,14 +1912,22 @@ function Get-NativeStringReview([string]$Path, [long]$MaxBytes, [switch]$Require
 function Format-NativeStringReview([string]$Path, $Result) {
     if (-not ($Result.Hits.Count -or $Result.InputImports.Count)) { return }
     $reasons = @($Result.Hits | ForEach-Object Family)
-    if ($Result.InputImports.Count) { $reasons += 'Possible Minecraft input automation' }
+    if ($Result.InputImports.Count) {
+        $reasons += if ($Result.NamedPipeImports.Count) { 'Possible Minecraft input automation with named-pipe IPC' }
+        else { 'Possible Minecraft input automation' }
+    }
     "$Path | Review: $(@($reasons | Sort-Object -Unique) -join ', ')"
     if ($Result.Sampled) { '  Coverage: Partial PE section sample. Full-file SHA-256 and signature were skipped.' }
     else { "  File SHA-256: $($Result.Hash) | Signature: $($Result.Signature)" }
     if ($Result.Signer) { "  Signer: $($Result.Signer -replace '[\p{C}]',' ')" }
     if ($Result.InputImports.Count) {
         "  Evidence: Minecraft string and USER32 imports $($Result.InputImports -join ', ')"
-        '  Review the code path to establish whether the program sends input to Minecraft.'
+        if ($Result.NamedPipeImports.Count) {
+            "  Evidence: Named-pipe imports in the same executable: $($Result.NamedPipeImports -join ', ')"
+            '  Review lead only. The scanner did not establish that pipe messages trigger inputs or that the program ran.'
+        } else {
+            '  Review the code path to establish whether the program sends input to Minecraft.'
+        }
     }
     foreach ($group in ($Result.Hits | Group-Object Family,Text,Encoding)) {
         $hit = $group.Group | Where-Object CodeReference -ge 0 | Sort-Object DecodedReference -Descending | Select-Object -First 1
@@ -4529,6 +4538,7 @@ namespace RainCheck {
             public string Status;
             public NativeStringHit[] Hits = new NativeStringHit[0];
             public string[] InputImports = new string[0];
+            public string[] NamedPipeImports = new string[0];
             public int SampleBytes;
             public bool Limited;
         }
@@ -4738,7 +4748,9 @@ namespace RainCheck {
             return "";
         }
 
-        private static string[] FindNativeInputImports(byte[] bytes, List<NativeSection> sections, int optional, int optionalSize, bool wide) {
+        private static string[] FindNativeInputImports(byte[] bytes, List<NativeSection> sections, int optional, int optionalSize, bool wide,
+            out string[] namedPipeImports) {
+            namedPipeImports = new string[0];
             int directory = wide ? 112 : 96;
             if (optionalSize < directory + 16 || BitConverter.ToUInt32(bytes, optional + directory - 4) < 2) return new string[0];
             uint imports = BitConverter.ToUInt32(bytes, optional + directory + 8);
@@ -4746,13 +4758,19 @@ namespace RainCheck {
             if (imports == 0 || size < 20) return new string[0];
             var input = new SortedSet<string>(StringComparer.Ordinal);
             var windows = new SortedSet<string>(StringComparer.Ordinal);
+            var namedPipes = new SortedSet<string>(StringComparer.Ordinal);
             uint width = wide ? 8u : 4u;
             for (uint i = 0; i < Math.Min(size / 20, 128u) && (ulong)imports + i * 20 <= UInt32.MaxValue; i++) {
                 int descriptor = NativeOffset(sections, imports + i * 20, 20);
                 if (descriptor < 0) break;
                 uint library = BitConverter.ToUInt32(bytes, descriptor + 12);
                 if (library == 0) break;
-                if (!String.Equals(NativeAscii(bytes, sections, library), "user32.dll", StringComparison.OrdinalIgnoreCase)) continue;
+                string libraryName = NativeAscii(bytes, sections, library);
+                bool user32 = String.Equals(libraryName, "user32.dll", StringComparison.OrdinalIgnoreCase);
+                bool pipeLibrary = String.Equals(libraryName, "kernel32.dll", StringComparison.OrdinalIgnoreCase)
+                    || String.Equals(libraryName, "kernelbase.dll", StringComparison.OrdinalIgnoreCase)
+                    || libraryName.StartsWith("api-ms-win-core-namedpipe-", StringComparison.OrdinalIgnoreCase);
+                if (!user32 && !pipeLibrary) continue;
                 uint table = BitConverter.ToUInt32(bytes, descriptor);
                 if (table == 0) table = BitConverter.ToUInt32(bytes, descriptor + 16);
                 if (table == 0) continue;
@@ -4763,6 +4781,15 @@ namespace RainCheck {
                     if (name == 0) break;
                     if (name > 0x7ffffffd) continue; // Ordinal or an invalid name RVA.
                     string api = NativeAscii(bytes, sections, (uint)name + 2);
+                    if (pipeLibrary) {
+                        switch (api) {
+                            case "CreateNamedPipeA": case "CreateNamedPipeW": case "ConnectNamedPipe":
+                            case "CallNamedPipeA": case "CallNamedPipeW": case "TransactNamedPipe":
+                            case "WaitNamedPipeA": case "WaitNamedPipeW":
+                                namedPipes.Add(api); break;
+                        }
+                        continue;
+                    }
                     switch (api) {
                         case "SendInput": case "mouse_event": case "keybd_event":
                             input.Add(api); break;
@@ -4771,7 +4798,9 @@ namespace RainCheck {
                     }
                 }
             }
-            return input.Count == 0 || windows.Count == 0 ? new string[0] : input.Concat(windows).ToArray();
+            if (input.Count == 0 || windows.Count == 0) return new string[0];
+            namedPipeImports = namedPipes.ToArray();
+            return input.Concat(windows).ToArray();
         }
 
         private sealed class NativeSectionSample {
@@ -4893,7 +4922,9 @@ namespace RainCheck {
 
             var hits = new List<NativeStringHit>();
             bool executable = (BitConverter.ToUInt16(bytes, pe + 22) & 0x2000) == 0;
-            string[] inputImports = executable ? FindNativeInputImports(bytes, sections, pe + 24, optionalSize, magic == 0x20B) : new string[0];
+            string[] namedPipeImports = new string[0];
+            string[] inputImports = executable
+                ? FindNativeInputImports(bytes, sections, pe + 24, optionalSize, magic == 0x20B, out namedPipeImports) : new string[0];
             bool minecraftTarget = false;
             byte[] target = Encoding.ASCII.GetBytes("Minecraft");
             byte[] targetWide = Encoding.Unicode.GetBytes("Minecraft");
@@ -4928,7 +4959,10 @@ namespace RainCheck {
             }
             result.Status = "Inspected";
             result.Hits = hits.ToArray();
-            if (minecraftTarget) result.InputImports = inputImports;
+            if (minecraftTarget) {
+                result.InputImports = inputImports;
+                result.NamedPipeImports = namedPipeImports;
+            }
             return result;
         }
 

@@ -32,7 +32,7 @@ try {
     [IO.File]::WriteAllLines((Join-Path $macros 'timed-input.au3'),@('For $i = 1 To 4','  MouseClick("left")','  Sleep(25)','Next'))
     [IO.File]::WriteAllLines((Join-Path $macros 'comment-only.au3'),@('#cs','For $i = 1 To 4','MouseClick("left")','Sleep(25)','Next','#ce'))
     [IO.File]::WriteAllLines((Join-Path $game 'hs_err_pid101.log'),@('#','# A fatal error has been detected by the Java Runtime Environment:','# Problematic frame:','# C [fixture.dll+0x20]','Command Line: --accessToken crash-fixture-secret'))
-    function New-NativeFixture([string]$Name, [string]$Plain, [string]$Encoded, [switch]$Reference, [switch]$DecodedReference, [switch]$UnwindReference, [switch]$InputImports, [switch]$SkipInput) {
+    function New-NativeFixture([string]$Name, [string]$Plain, [string]$Encoded, [switch]$Reference, [switch]$DecodedReference, [switch]$UnwindReference, [switch]$InputImports, [switch]$SkipInput, [switch]$NamedPipe) {
         $bytes = [byte[]]::new(1280)
         function Write-NativeFixtureBytes([int]$Offset,[byte[]]$Data) { [Array]::Copy($Data,0,$bytes,$Offset,$Data.Length) }
         Write-NativeFixtureBytes 0 @([byte]0x4D,[byte]0x5A)
@@ -66,6 +66,14 @@ try {
             if (-not $SkipInput) { Write-NativeFixtureBytes 984 ([BitConverter]::GetBytes([long]0x2120)) }
             Write-NativeFixtureBytes 1026 ([Text.Encoding]::ASCII.GetBytes('FindWindowW'))
             Write-NativeFixtureBytes 1058 ([Text.Encoding]::ASCII.GetBytes('SendInput'))
+            if ($NamedPipe) {
+                Write-NativeFixtureBytes 276 ([BitConverter]::GetBytes([int]60))
+                Write-NativeFixtureBytes 916 ([BitConverter]::GetBytes([int]0x2150))
+                Write-NativeFixtureBytes 928 ([BitConverter]::GetBytes([int]0x2136))
+                Write-NativeFixtureBytes 1078 ([Text.Encoding]::ASCII.GetBytes('KERNEL32.dll'))
+                Write-NativeFixtureBytes 1104 ([BitConverter]::GetBytes([long]0x2170))
+                Write-NativeFixtureBytes 1138 ([Text.Encoding]::ASCII.GetBytes('CallNamedPipeW'))
+            }
         }
         if ($DecodedReference) { Write-NativeFixtureBytes 168 ([BitConverter]::GetBytes([int]0x1000)) }
         if ($UnwindReference) {
@@ -104,6 +112,9 @@ try {
     [IO.File]::Copy($inputExe,$downloadExe)
     $otherInput = New-NativeFixture 'ordinary-input.exe' 'Desktop Utility' '' -InputImports
     $readOnlyInput = New-NativeFixture 'window-reader.exe' 'Minecraft' '' -InputImports -SkipInput
+    $pipeMacro = New-NativeFixture 'ipc-input.exe' 'Minecraft' '' -InputImports -NamedPipe
+    $pipeWithoutInput = New-NativeFixture 'ipc-window-reader.exe' 'Minecraft' '' -InputImports -SkipInput -NamedPipe
+    $ordinaryPipe = New-NativeFixture 'desktop-ipc.exe' 'Desktop Utility' '' -InputImports -NamedPipe
     foreach ($index in 1..40) {
         [IO.File]::Copy($otherInput,(Join-Path $downloads ('coverage-{0:D2}.exe' -f $index)))
     }
@@ -656,6 +667,11 @@ try {
             throw "Automatic executable review missed $path. $nativeBlock"
         }
     }
+    $pipeEvidence = 'Evidence: Named-pipe imports in the same executable: CallNamedPipeW'
+    if (-not $nativeBlock.Contains("$pipeMacro | Review: Possible Minecraft input automation with named-pipe IPC") -or
+        -not $nativeBlock.Contains($pipeEvidence) -or $nativeBlock.Contains($pipeWithoutInput) -or $nativeBlock.Contains($ordinaryPipe)) {
+        throw "Named-pipe input evidence was missed or attributed to a benign fixture. $nativeBlock"
+    }
     if ($nativeBlock -notmatch 'USER32 imports SendInput, FindWindowW' -or $nativeBlock -notmatch 'Sysmon event 10 \| Record 10102' -or
         $nativeBlock.Contains($otherInput) -or $nativeBlock.Contains($readOnlyInput) -or $runtimeBlock -match '10102') {
         throw "Executable import evidence was missed or conflated with injection. $nativeBlock"
@@ -664,7 +680,7 @@ try {
         throw 'Native strings, runtime evidence, or unrelated events were conflated.'
     }
     $htmlReport = Get-Content -Raw -LiteralPath $htmlPath
-    if ($htmlReport -notmatch 'Possible Minecraft input automation' -or $htmlReport -notmatch '10102') {
+    if ($htmlReport -notmatch 'Possible Minecraft input automation' -or $htmlReport -notmatch '10102' -or -not $htmlReport.Contains($pipeEvidence)) {
         throw 'The HTML report omitted external executable review evidence.'
     }
     $manifest = [IO.Path]::ChangeExtension($reportPath, '.manifest.json')
