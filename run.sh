@@ -6,8 +6,12 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
-scanner_commit='12d14c53b43f442016503085a945af5b08f17299'
-scanner_sha256='545e23f363a15dbc9d1ba667d614eb5b2e414babe52dde4fcee116064c736470'
+if ! scanner_commit=$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github.sha' \
+    'https://api.github.com/repos/raincakecat/rain-check/commits/main') ||
+    [[ ! $scanner_commit =~ ^[0-9a-f]{40}$ ]]; then
+    printf '%s\n' 'Could not resolve the latest Rain Check commit on GitHub. Try again shortly.' >&2
+    exit 1
+fi
 scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/RainCheck.ps1"; rmdir -- "$scratch"' EXIT
 scanner="$scratch/RainCheck.ps1"
@@ -17,8 +21,4 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     digest=$(shasum -a 256 < "$scanner")
 fi
-if [[ ${digest%% *} != "$scanner_sha256" ]]; then
-    printf '%s\n' 'Scanner download failed SHA-256 verification.' >&2
-    exit 1
-fi
-pwsh -NoLogo -NoProfile -File "$scanner" -ScannerCommit "$scanner_commit" -Combined "$@"
+pwsh -NoLogo -NoProfile -File "$scanner" -ScannerCommit "$scanner_commit" -ExpectedScannerSha256 "${digest%% *}" -Combined "$@"

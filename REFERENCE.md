@@ -224,7 +224,7 @@ Pass `-ReferencePack <path-to.mrpack>` to compare the selected instance's top-le
 
 The console prints the full-file `SHA-256`, including the footer. Compare it with `certutil -hashfile "C:\path\to\Rain Check.log" SHA256`. Keep the console hash from a trusted run if you need to check the shared log later. The read-only attribute prevents ordinary writes, and the file owner can remove it or save another copy.
 
-The console and footer also print `SHA-256 (report content)`. It covers every byte before the last line, including the preceding line ending. Anyone who can replace the report can replace its embedded hash. A CMD run shows the pinned scanner commit, and a direct PowerShell run shows the script's SHA-256. The mods section records a hash of the catalog, reference hashes, and standalone metadata rules. The end of the report shows how long each scan phase took and how many archive analyses and log reads were reused within the run.
+The console and footer also print `SHA-256 (report content)`. It covers every byte before the last line, including the preceding line ending. Anyone who can replace the report can replace its embedded hash. The launcher records the GitHub commit it downloaded. A direct PowerShell run shows the script's SHA-256. The mods section records a hash of the catalog, reference hashes, and standalone metadata rules. The end of the report shows how long each scan phase took and how many archive analyses and log reads were reused within the run.
 
 ## Regression checks
 
