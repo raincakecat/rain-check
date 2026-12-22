@@ -1,8 +1,8 @@
 # Rain Check
 
-Rain Check is a Minecraft Java screenshare (SS) tool by raincakecat. It checks for suspicious mods, known cheat clients, and Minecraft account history. It saves the results as an HTML report and a text log on the player’s PC. On Windows, it can also check the running game for signs of injection.
+Rain Check is a free Minecraft Java screenshare (SS) tool by raincakecat. It runs on the player's computer, checks for suspicious mods, known cheat clients, and Minecraft account history, and saves an HTML report and a text log locally. On Windows, it can also check the running game for signs of injection.
 
-Visit the [Rain Check SS Tool](https://ss.raincakecat.com/) website for launch commands and an example of how to read a report.
+The [official Rain Check site](https://ss.raincakecat.com/) has the launch commands. The [sample report and walkthrough](https://ss.raincakecat.com/sample-report/) show how to read a finding.
 
 ## How to run it
 
