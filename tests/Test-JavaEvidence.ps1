@@ -638,11 +638,24 @@ if ($comparison -notmatch 'Same hash at another reported path' -or -not $compari
 $tokens = $null
 $parseErrors = $null
 $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
+foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-TicketModuleLabelEvidence','Get-ReportSection','New-HtmlScanReport','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
     $definition = $scannerAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     },$true)
     . ([scriptblock]::Create($definition.Extent.Text))
+}
+$moduleExcerpt = Get-TicketModuleLabelEvidence @(
+    'Related module labels | AutoCrystal [Fixture.text, string constant]; KillAura [Fixture.label, constant XOR]'
+    'Related module labels | AimAssist [Fixture.roll, rolling XOR]'
+    'Unrelated evidence | excluded'
+)
+if ($moduleExcerpt -ne 'Related module labels | AimAssist [Fixture.roll, rolling XOR]; KillAura [Fixture.label, constant XOR]; AutoCrystal [Fixture.text, string constant]') {
+    throw 'The ticket excerpt did not prioritize recovered module labels.'
+}
+$jvmFindingId = [regex]::Match($report, '(?m)^(F\d+) \| jvm-only\.jar \| ').Groups[1].Value
+$copiedFindings = [Net.WebUtility]::HtmlDecode($html)
+if (-not $jvmFindingId -or $copiedFindings -notmatch "(?m)<pre hidden data-short-copy>$jvmFindingId \| jvm-only\.jar\r?\nRelated module labels \| TriggerBot \[RelatedFixture\.registry, constant XOR\]") {
+    throw 'The HTML ticket copy did not put recovered module labels first.'
 }
 $recordedPath = 'C:\Fixtures\sample.exe'
 $recordedAt = Get-Date

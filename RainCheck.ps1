@@ -1566,6 +1566,20 @@ function Wait-ScanProcess($Process,[int]$Timeout,[int]$Percent,[string]$Activity
     }
 }
 
+function Get-TicketModuleLabelEvidence([string[]]$Evidence) {
+    $prefix = 'Related module labels | '
+    $recovered = [Collections.Generic.List[string]]::new()
+    $otherLabels = [Collections.Generic.List[string]]::new()
+    foreach ($row in ($Evidence | Where-Object { $_ -like "$prefix*" } | Sort-Object -Unique)) {
+        foreach ($label in ($row.Substring($prefix.Length) -split '(?<=\]); ')) {
+            if ($label -match ', (?:constant|rolling) XOR\]$') { $recovered.Add($label) }
+            else { $otherLabels.Add($label) }
+        }
+    }
+    $labels = @($recovered.ToArray() + $otherLabels.ToArray() | Select-Object -Unique)
+    if ($labels.Count) { $prefix + ($labels -join '; ') }
+}
+
 function Get-ReportSection([string[]]$Lines, [string]$Heading) {
     for ($start = 0; $start + 1 -lt $Lines.Count; $start++) {
         if ($Lines[$start] -ne $Heading -or $Lines[$start + 1] -notmatch '^(?:-{3,}|={3,})$') { continue }
@@ -2673,6 +2687,7 @@ button:hover { background: var(--hover); }
                     }
                     $excerpt = @(
                         "$($finding.Id) | $($finding.Name)"
+                        $finding.TicketModuleEvidence
                         $suspected
                         $why
                         "Evidence: $($finding.Headline)"
@@ -9767,10 +9782,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             } catch { $issues.Add("Declared Mixin mapping could not be read: $path") }
                         }
                         $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
-                        $codeReview.Add("$label | $class$routine | $path")
+                        $classEvidence = "$label | $class$routine"
+                        $codeReview.Add("$classEvidence | $path")
                         if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -notin 'REBUILT','STRINGCONSTRUCTION') {
                             $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
-                            $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority })
+                            $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority; Evidence = $classEvidence })
                         }
                     }
                 }
@@ -10137,6 +10153,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             }
         }
     }
+    $genericEvidencePattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
     $sourceReviews = [Collections.Generic.List[string]]::new()
     $behaviorByFile = @{}
     if ($decompileTargets.Count -and -not $NoDecompile -and $Offline) {
@@ -10160,8 +10177,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 finally { $toolBytes.Dispose(); $hasher.Dispose() }
                 if ($toolHash -ine '1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d') { throw 'Vineflower digest mismatch.' }
 
-                $targets = @($decompileTargets | Sort-Object Priority, File, Class | Group-Object File, Class | ForEach-Object { $_.Group[0] } |
-                    Sort-Object Priority, File, Class | Select-Object -First 24)
+                $targets = @($decompileTargets | Sort-Object Priority, File, Class | Group-Object File, Class | ForEach-Object {
+                    [pscustomobject]@{
+                        File = $_.Group[0].File
+                        Class = $_.Group[0].Class
+                        Priority = $_.Group[0].Priority
+                        HasSpecificEvidence = @($_.Group.Evidence -notmatch $genericEvidencePattern).Count -gt 0
+                    }
+                } | Sort-Object Priority, File, Class | Select-Object -First 24)
                 $targetStream = [IO.File]::Create($inputZip)
                 $classZip = [IO.Compression.ZipArchive]::new($targetStream, 'Create')
                 $classNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -10188,14 +10211,13 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                             $to.Write($buffer, 0, $read)
                                         }
                                     } finally { $to.Dispose(); $from.Dispose() }
-                                    $sourceReviews.Add("$($target.Class) | $path")
                                     $sourceTargets[$target.Class -creplace '\.class$', '.java'] = $target
                                 }
                             } finally { $z.Dispose() }
                         } finally { $original.Dispose() }
                     }
                 } finally { $classZip.Dispose() }
-                if (-not $sourceReviews.Count) { throw 'No classes were available from verified archives.' }
+                if (-not $sourceTargets.Count) { throw 'No classes were available from verified archives.' }
                 $start = [Diagnostics.ProcessStartInfo]::new()
                 $start.FileName = $java.Source
                 $start.Arguments = '-Xmx384m -jar "{0}" --file --log-level=ERROR "{1}" "{2}"' -f $tool, $inputZip, $outputZip
@@ -10205,7 +10227,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 foreach ($variable in 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH') { $start.EnvironmentVariables.Remove($variable) }
                 $process = [Diagnostics.Process]::Start($start)
                 try {
-                    if (-not (Wait-ScanProcess $process 45000 93 "Decompiling $($sourceReviews.Count) classes")) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
+                    if (-not (Wait-ScanProcess $process 45000 93 "Decompiling $($sourceTargets.Count) classes")) { $process.Kill(); $process.WaitForExit(); throw 'Decompiler timed out.' }
                     if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($outputZip)) { throw 'Decompiler could not create source output.' }
                 } finally { $process.Dispose() }
                 $sourceFile = [IO.File]::OpenRead($outputZip)
@@ -10221,7 +10243,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 $buffer = New-Object char[] 262145
                                 $count = $reader.ReadBlock($buffer,0,$buffer.Length)
                                 if ($count -eq $buffer.Length) { continue }
-                                foreach ($note in (Get-GuardedSourceEvidence ([string]::new($buffer,0,$count)))) {
+                                $notes = @(Get-GuardedSourceEvidence ([string]::new($buffer,0,$count)))
+                                if ($notes.Count -or $target.HasSpecificEvidence) {
+                                    $sourceReviews.Add("$($target.Class) | $($target.File)")
+                                }
+                                foreach ($note in $notes) {
                                     if (-not $behaviorByFile.ContainsKey($target.File)) { $behaviorByFile[$target.File] = [Collections.Generic.HashSet[string]]::new() }
                                     [void]$behaviorByFile[$target.File].Add("$($target.Class) | $note")
                                 }
@@ -10231,7 +10257,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     finally { $sources.Dispose() }
                 } finally { $sourceFile.Dispose() }
                 if (-not $javaFiles) { throw 'Decompiler returned no Java files.' }
-                $sourceReviews.Insert(0, "Java source reconstructed for $javaFiles selected files.")
+                if ($sourceReviews.Count) {
+                    $sourceReviews.Insert(0, "Reconstructed classes tied to review evidence: $($sourceReviews.Count)")
+                }
                 if ($KeepReviewZip) {
                     [void][IO.Directory]::CreateDirectory($DownloadsDirectory)
                     $reviewName = "$productName Source Review"
@@ -10584,7 +10612,6 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
     $genericReasonPattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
-    $genericEvidencePattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
     if ($jvmLogStatus) {
         $linkedCount = 0
         foreach ($path in @($jvmArchiveLoads.Keys)) {
@@ -12811,6 +12838,9 @@ namespace RainCheck {
             )
             $findingHeadlines[$block.Id] = $headline
             $findingEvidenceLabels[$block.Id] = if ($headline) { "$label | $headline" } else { $label }
+            $ticketModuleEvidence = if ($reasons -contains 'Related module labels') {
+                Get-TicketModuleLabelEvidence @($block.Paths | ForEach-Object { $evidenceByFile[$_] })
+            }
             $disabled = if ($file -like '*.disabled') { ' (disabled on disk)' } else { '' }
             $htmlFinding = [pscustomobject]@{
                 Id = $block.Id
@@ -12821,12 +12851,14 @@ namespace RainCheck {
                 Disabled = [bool]$disabled
                 Current = if ($liveLoad) { "Loaded in current instance ($($liveLoad.Source))" } else { '' }
                 EvidenceSummary = $evidenceSummary
+                TicketModuleEvidence = $ticketModuleEvidence
                 Details = @()
             }
             $htmlFindings.Add($htmlFinding)
             $htmlFindingsById[$block.Id] = $htmlFinding
             if ($findingEvidenceLabels.Count -le 12) {
                 "$($block.Id) | $name$disabled | $($findingEvidenceLabels[$block.Id])"
+                if ($ticketModuleEvidence) { "  $ticketModuleEvidence" }
                 "  $($evidenceSummary[0]) $($evidenceSummary[1])"
                 if ($bundleIssuesByFile[$file]) { "  Inspection limit: $($bundleIssuesByFile[$file][0])" }
             }
