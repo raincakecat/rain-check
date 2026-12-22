@@ -5714,6 +5714,16 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
     }
 
     if (!matched) return;
+
+    for (int skip = 0; skip < 4 && at < code.Length; skip++) {
+        int op = code[at];
+        if (op == 184) break;
+        if (op == 25 || op == 58) { at += 2; continue; }
+        if (op >= 42 && op <= 45) { at += 1; continue; }
+        if (op >= 75 && op <= 78) { at += 1; continue; }
+        break;
+    }
+
     if (at + 3 > code.Length || code[at] != 184) return;
 
     int target = (code[at + 1] << 8) | code[at + 2];
