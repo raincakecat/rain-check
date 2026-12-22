@@ -5861,7 +5861,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             byte[] code = reader.ReadBytes(length);
             var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path, Owner = owner };
             if (symbols.TraceEmbeddedPayload) ReadPayloadMethod(code, symbols, owner, name, method);
-            if (descriptor == "([I)Ljava/lang/String;") method.LabelDecoderKey = ReadXorLabelDecoder(code, symbols, descriptor);
+                        if (descriptor == "([I)Ljava/lang/String;" || descriptor == "([B)Ljava/lang/String;")
+                method.LabelDecoderKey = ReadXorLabelDecoder(code, symbols, descriptor);
             int previousOpcode = -1, previousConstant = -1, previousOffset = -1, offhandSwapCallOffset = -1;
             bool fingerprint = symbols.FingerprintMethods && length >= 20 && length <= 8192;
             Dictionary<int, GameAction> fingerprintActions = null;
