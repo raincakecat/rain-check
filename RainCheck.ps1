@@ -5517,7 +5517,8 @@ namespace RainCheck {
             DepthOff = 1L << 40, EntityList = 1L << 41, WorldOutline = 1L << 42,
             CooldownReset = 1L << 43, LocalPlayer = 1L << 44, EntityId = 1L << 45, DepthOn = 1L << 46, DepthOutline = 1L << 47, ReadHitbox = 1L << 48, ExpandHitbox = 1L << 49, TracedEntityAttack = 1L << 50,
             CrystalEntity = 1L << 51, Elytra = 1L << 52, ChestSlot = 1L << 53, TotemOffhandButton = 1L << 54,
-            OffhandButton = 1L << 55
+            OffhandButton = 1L << 55, FishingRod = 1L << 56, FishingBite = 1L << 57, ItemUseCall = 1L << 58,
+            FishingReaction = 1L << 59, CameraTarget = 1L << 60, DetachedCamera = 1L << 61, FishingRodCheck = 1L << 62
         }
 
         internal sealed class MethodActions {
@@ -5797,6 +5798,7 @@ namespace RainCheck {
             if ((owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") &&
                 (name == "field_8288" || name == "TOTEM_OF_UNDYING")) return GameAction.Totem;
             if (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") {
+                if (opcode == 178 && (name == "FISHING_ROD" || name == "field_8378")) return GameAction.FishingRod;
                 if (name == "END_CRYSTAL" || name == "field_8301") return GameAction.Crystal;
                 if (name == "ELYTRA" || name == "field_8833") return GameAction.Elytra;
                 if (name == "RESPAWN_ANCHOR" || name == "field_23141") return GameAction.Anchor;
@@ -5808,18 +5810,19 @@ namespace RainCheck {
                  owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
                 (name == "field_47759" || name == "ENTITY_INTERACTION_RANGE" || name == "PLAYER_ENTITY_INTERACTION_RANGE")) return GameAction.Reach;
             if (owner == "net/minecraft/class_310" || owner == "net/minecraft/client/MinecraftClient" || owner == "net/minecraft/client/Minecraft") {
+                if (opcode == 182 && (name == "setCameraEntity" || name == "method_1504" || name == "m_91118_")) return GameAction.CameraTarget;
                 if (opcode == 180 && (name == "player" || name == "field_1724")) return GameAction.LocalPlayer;
                 if (opcode == 181 && previousOpcode == 3 && (name == "itemUseCooldown" || name == "field_1752" || name == "rightClickDelay")) return GameAction.CooldownReset;
                 if (name == "field_1765" || name == "field_1692" || name == "crosshairTarget" || name == "targetedEntity" ||
                     name == "hitResult" || name == "crosshairPickEntity") return GameAction.Target;
                 if (name == "method_1536" || name == "doAttack" || name == "startAttack") return GameAction.Attack;
-                if (name == "method_1583" || name == "doItemUse" || name == "startUseItem") return GameAction.Use;
+                if (name == "method_1583" || name == "doItemUse" || name == "startUseItem") return GameAction.Use | GameAction.ItemUseCall;
             }
             if (owner == "net/minecraft/class_636" || owner.EndsWith("/ClientPlayerInteractionManager", StringComparison.Ordinal) ||
                 owner.EndsWith("/MultiPlayerGameMode", StringComparison.Ordinal)) {
                 if (name == "method_2918" || name == "method_75407" || name == "attackEntity" || name == "attackWithPiercingWeapon" || name == "attack") return GameAction.Attack;
                 if (name == "method_2896" || name == "interactBlock" || name == "useItemOn") return GameAction.Use | GameAction.BlockUse;
-                if (name == "method_2919" || name == "interactItem" || name == "useItem") return GameAction.Use;
+                if (name == "method_2919" || name == "interactItem" || name == "useItem") return GameAction.Use | GameAction.ItemUseCall;
                 if (name == "method_2906" || name == "clickSlot" || name == "handleInventoryMouseClick") return GameAction.Inventory;
             }
             if (owner == "net/minecraft/class_1661" || owner.EndsWith("/PlayerInventory", StringComparison.Ordinal) ||
@@ -5890,6 +5893,11 @@ namespace RainCheck {
             int op = code[offset];
             if (op == indexed) return code[offset + 1];
             return op >= compact && op < compact + 4 ? op - compact : -1;
+        }
+
+        private static bool IsClientCameraActor(string owner) {
+            return owner == "net/minecraft/class_745" || owner == "net/minecraft/client/network/OtherClientPlayerEntity" ||
+                owner == "net/minecraft/client/player/RemotePlayer";
         }
 
         private static bool DefinesDecryptedClass(byte[] code, ClassSymbols symbols, string owner, HashSet<int> joins) {
@@ -6250,6 +6258,10 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             bool inspectStringShape = length <= 512 && (IsArrayStringHelper(descriptor) || descriptor == StringInputHelper);
             bool arrayOperation = false, transformsInLoop = false, constructsString = false;
             bool loadedStringLiteral = false;
+            bool previousBiteRead = false, previousCameraValue = false, previousFishingRod = false;
+            int biteGuardEnd = -1, cameraLocal = -1;
+            string cameraAllocation = null;
+            HashSet<int> cameraJoins = null;
             int arrayReadOffset = -1, arrayWriteOffset = -1;
             int arrayFieldStore = -1;
             string loadedArrayField = null;
@@ -6257,6 +6269,20 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
+                bool nextBiteRead = false, nextCameraValue = false, nextFishingRod = false;
+                if (previousBiteRead && op == 153) {
+                    int target = i + (short)((code[i + 1] << 8) | code[i + 2]);
+                    if (target > next && target < code.Length) biteGuardEnd = target;
+                }
+                if (cameraJoins != null) {
+                    if (cameraJoins.Contains(i)) { previousCameraValue = false; cameraLocal = -1; cameraAllocation = null; }
+                    int store = ReferenceSlot(code, i, 58, 75);
+                    if (store >= 0 && previousCameraValue) cameraLocal = store;
+                    else if ((op >= 54 && op <= 58 && code[i + 1] == cameraLocal) ||
+                             (op >= 59 && op <= 78 && (op - 59) % 4 == cameraLocal)) cameraLocal = -1;
+                    if (cameraLocal >= 0 && ReferenceSlot(code, i, 25, 42) == cameraLocal) nextCameraValue = true;
+                    if ((op >= 153 && op <= 177) || op == 191 || op >= 196) { cameraLocal = -1; cameraAllocation = null; }
+                }
                 if (inspectStringShape) {
                     if (op == 51 || op == 52) {
                         arrayReadOffset = i;
@@ -6275,7 +6301,15 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 }
                 string nextArrayField = null;
                 bool nextStringLiteral = false;
-                if (op == 187) knownReceiverTarget = NewInterfaceReceiver(code, i, symbols, reader, ref joins, out knownReceiverCall);
+                if (op == 187) {
+                    knownReceiverTarget = NewInterfaceReceiver(code, i, symbols, reader, ref joins, out knownReceiverCall);
+                    string allocated = symbols.Name((code[i + 1] << 8) | code[i + 2]);
+                    if (IsClientCameraActor(allocated) && next < code.Length && code[next] == 89) {
+                        if (joins == null) joins = GetControlFlowBoundaries(code, reader);
+                        cameraJoins = joins;
+                        cameraAllocation = allocated;
+                    }
+                }
                 if (op == 18 || op == 19) {
                     int index = op == 18 ? code[i + 1] : (code[i + 1] << 8) | code[i + 2];
                     if (symbols.Tag[index] == 8) {
@@ -6339,6 +6373,27 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         }
                     }
                     GameAction action = IdentifyAction(targetOwner, target, op, previousOpcode, previousConstant);
+                    nextFishingRod = Has(action, GameAction.FishingRod);
+                    if (previousFishingRod && (target == "isOf" || target == "is" || target == "method_31574") &&
+                        Has(action, GameAction.StackItem)) method.Actions |= GameAction.FishingRodCheck;
+                    if (op == 180 && type == "Z" &&
+                        (targetOwner == "net/minecraft/class_1536" || targetOwner == "net/minecraft/entity/projectile/FishingBobberEntity" ||
+                         targetOwner == "net/minecraft/world/entity/projectile/FishingHook") &&
+                        (target == "caughtFish" || target == "field_23232" || target == "biting" || target == "f_37099_")) {
+                        action |= GameAction.FishingBite;
+                        nextBiteRead = true;
+                    }
+                    if (op >= 182 && i < biteGuardEnd && Has(action, GameAction.ItemUseCall) &&
+                        Has(method.Actions, GameAction.FishingRodCheck | GameAction.FishingBite))
+                        method.Actions |= GameAction.FishingReaction;
+                    if (op == 183 && target == "<init>" && targetOwner == cameraAllocation) {
+                        nextCameraValue = true;
+                        cameraAllocation = null;
+                    }
+                    if (previousCameraValue && action == GameAction.CameraTarget &&
+                        (type == "(Lnet/minecraft/entity/Entity;)V" || type == "(Lnet/minecraft/class_1297;)V" ||
+                         type == "(Lnet/minecraft/world/entity/Entity;)V"))
+                        method.Actions |= GameAction.DetachedCamera;
                     if (op == 178 && previousOpcode == 16 && code[previousOffset + 1] == 40 &&
                         ((targetOwner == "net/minecraft/class_1713" && target == "field_7791") ||
                          ((targetOwner == "net/minecraft/screen/slot/SlotActionType" || targetOwner == "net/minecraft/world/inventory/ClickType") && target == "SWAP")) &&
@@ -6367,6 +6422,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if (action == GameAction.WorldOutline && depthDisabled) action |= GameAction.DepthOutline;
                     if (Has(action, GameAction.PacketWrite) && name == "<init>") action = GameAction.None;
                     method.Actions |= action;
+                    // New review signals do not change the existing method fingerprint catalog.
+                    action &= (GameAction)((1L << 56) - 1);
                     if (fingerprint && action != GameAction.None) {
                         if (fingerprintActions == null) {
                             fingerprintActions = new Dictionary<int, GameAction>();
@@ -6406,6 +6463,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if (IsContainer(type)) method.Actions |= GameAction.Container;
                 }
                 entityValue = nextEntityValue;
+                previousBiteRead = nextBiteRead;
+                previousCameraValue = nextCameraValue;
+                previousFishingRod = nextFishingRod;
                 previousOffset = i;
                 previousOpcode = op;
                 previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
@@ -6667,6 +6727,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 case "TICKPACKET": return GameAction.GamePacket | GameAction.Send;
                 case "PACKETFILTER": return GameAction.PacketTypeCheck | GameAction.Cancel;
                 case "PACKETRETURN": return GameAction.PacketTypeCheck | GameAction.CallbackReturn;
+                case "FISHINGREACTION": return GameAction.FishingReaction;
                 default: return GameAction.None;
             }
         }
@@ -6688,6 +6749,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 signals.Add("ARMOREEQUIP");
             if (Has(direct, GameAction.DepthOutline | GameAction.EntityList)) signals.Add("ENTITYOVERLAY");
             if (tick && Has(direct, GameAction.CooldownReset | GameAction.Use)) signals.Add("FASTUSE");
+            if (tick && Has(connected, GameAction.FishingReaction)) signals.Add("FISHINGREACTION");
+            if (Has(direct, GameAction.DetachedCamera)) signals.Add("DETACHEDCAMERA");
             if (Has(direct, GameAction.ReadHitbox | GameAction.ExpandHitbox) &&
                 (Has(direct, GameAction.CallbackReturn) || (tick && Has(direct, GameAction.TargetedAttack)))) signals.Add("HITBOXCHANGE");
         }
@@ -6715,6 +6778,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 !Has(observed, GameAction.Reach | GameAction.AttributeWrite) &&
                 !(Has(observed, GameAction.PacketTypeCheck) && (observed & (GameAction.Cancel | GameAction.CallbackReturn)) != 0) &&
                 !Has(observed, GameAction.PacketWrite) && !Has(observed, GameAction.DepthOutline | GameAction.EntityList) &&
+                !Has(observed, GameAction.DetachedCamera) &&
                 !Has(observed, GameAction.VelocityPacket | GameAction.Movement) &&
                 !Has(observed, GameAction.ReadHitbox | GameAction.ExpandHitbox | GameAction.CallbackReturn)) return;
             // General leads keep their existing reach. Carry direct combat evidence through one extra helper.
@@ -8090,6 +8154,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         ARMOREEQUIP = 'Bytecode behavior: armor and item checks with an inventory action from a tick'
         ENTITYOVERLAY = 'Bytecode behavior: entity overlay drawn with depth testing disabled'
         FASTUSE = 'Bytecode behavior: item-use cooldown cleared alongside automatic use'
+        FISHINGREACTION = 'Bytecode behavior: client tick reaches a fishing rod check and item use when the bobber signals a bite'
+        DETACHEDCAMERA = 'Bytecode behavior: code sets the camera to a new client player entity'
         HITBOXCHANGE = 'Bytecode behavior: entity hitbox expansion with a callback replacement or targeted attack'
         MACE = 'Mace references with combat control and automated slot or input signals in the same class'
         SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
@@ -13198,6 +13264,8 @@ namespace RainCheck {
                 '^container slot read and quick transfer' { 'Container transfer automation', 'A client tick reads a container slot and reaches a quick-transfer call.'; break }
                 '^armor and item checks with an inventory action' { 'Auto Armor', 'Tick code checks armor and item state before reaching an inventory action.'; break }
                 '^item-use cooldown cleared' { 'Fast use', 'Code clears the item-use cooldown on a path connected to automatic use.'; break }
+                '^client tick reaches a fishing rod check' { 'Possible fishing automation', 'The code checks for a fishing rod and calls the item-use method within a branch that checks for a bite.'; break }
+                '^code sets the camera to a new client player entity' { 'Possible detached camera', 'The mod creates a client player entity and makes it the camera target. Replay mods can use the same technique.'; break }
                 '^entity overlay drawn with depth testing disabled' { 'ESP-style entity overlay', 'The render path draws entity outlines with depth testing disabled.'; break }
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }

@@ -45,3 +45,18 @@ A readable Java archive can produce behavior findings for offhand swaps, aim and
 Drip states that Lite generates distinct builds. An exact hash can identify the bytes of a reference build. Additional builds need their own references or independently verified signer or code indicators. [Drip build notes](https://www.drip.gg/)
 
 The original [Coffee repository](https://github.com/Coffee-Client/Coffee) and the linked [Atomic source](https://wurst.wiki/nocomcrash) did not provide a readable reference build during this audit. The checker can use locally supplied SHA-256 references for these and other builds. See [the catalog CSV format](REFERENCE.md#mods-and-tools).
+
+## Coverage by behavior
+
+| Family | Local evidence Rain Check checks | Remaining limits |
+| --- | --- | --- |
+| Combat targeting, aim, reach, hitboxes, crystals, anchors, mace and spear | Archive identity, supported Java call patterns, and class-load records for linked archives | Loading an archive leaves individual modules, settings, and match actions unverified. |
+| Inventory, placement, and item use | Totem swaps, chest and armor actions, quick transfers, scaffold-style placement and use cooldown changes | Ordinary inventory tools share some APIs. Findings describe the observed calls and conditions. |
+| Movement, knockback, and packets | Supported velocity changes, combat movement, rotation, packet cancellation, replay and field-write patterns | Server records are needed to reconstruct the movement or packet timing the server observed. |
+| Rendering and camera | Entity outlines drawn with depth testing off, camera targets set to new client player entities, and X-ray pack or shader patterns | Replay mods can use the same camera APIs. Coverage depends on how a mod renders its changes. |
+| Fishing and world automation | A client tick that reaches a fishing rod check and uses an item when the bobber signals a bite | Other signals, such as splash sounds, need their own checks. Pathfinding bots need separate evidence. |
+| Macros and external input | Supported scripts and saved profiles, recorded interpreter starts, native input indicators, and opt-in live observations | Device-only macros may leave no readable profile. A synthetic input record can have an unknown sender or destination. |
+| Native clients and code loading | Supported PE indicators, catalog hashes, exact process and DLL records, and selected Sysmon process access and remote-thread records | Unrecorded activity or missing logs leave attribution gaps. A known file hash identifies a particular build. |
+| Retained file and execution history | Supported NTFS, Sysmon, Prefetch, BAM, PCA, Amcache and SRUM records when readable | Retention and access limit what survives. File history and execution records have different meanings. |
+
+Coverage varies with the Minecraft version and mod loader. [Wurst feature categories](https://wurst.wiki/categories) · [Rain Check reference](REFERENCE.md)

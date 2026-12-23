@@ -17,14 +17,96 @@ foreach ($directory in @($mods,$logs,$downloads,$classes)) {
 $java = [ordered]@{
     'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity {}'
     'net/minecraft/util/hit/EntityHitResult.java' = 'package net.minecraft.util.hit; public class EntityHitResult { public net.minecraft.entity.Entity getEntity() { return null; } }'
-    'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
+    'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void interactItem(Object player, Object hand) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
     'net/minecraft/entity/decoration/EndCrystalEntity.java' = 'package net.minecraft.entity.decoration; public class EndCrystalEntity extends net.minecraft.entity.Entity {}'
     'net/minecraft/entity/EquipmentSlot.java' = 'package net.minecraft.entity; public enum EquipmentSlot { CHEST }'
     'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity { public net.minecraft.item.ItemStack getOffHandStack() { return null; } }'
     'net/minecraft/screen/slot/SlotActionType.java' = 'package net.minecraft.screen.slot; public enum SlotActionType { SWAP }'
-    'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(); }'
+    'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(), FISHING_ROD = new Object(); }'
     'net/minecraft/item/ItemStack.java' = 'package net.minecraft.item; public class ItemStack { public boolean isOf(Object item) { return false; } }'
-    'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; }'
+    'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; public void setCameraEntity(net.minecraft.entity.Entity entity) {} }'
+    'net/minecraft/entity/projectile/FishingBobberEntity.java' = 'package net.minecraft.entity.projectile; public class FishingBobberEntity { public boolean caughtFish; }'
+    'net/minecraft/client/network/OtherClientPlayerEntity.java' = 'package net.minecraft.client.network; public class OtherClientPlayerEntity extends net.minecraft.entity.Entity {}'
+    'net/minecraft/class_1297.java' = 'package net.minecraft; public class class_1297 {}'
+    'net/minecraft/class_745.java' = 'package net.minecraft; public class class_745 extends class_1297 {}'
+    'net/minecraft/class_310.java' = 'package net.minecraft; public class class_310 { public void method_1504(class_1297 entity) {} }'
+    'net/minecraft/class_1536.java' = 'package net.minecraft; public class class_1536 { public boolean field_23232; }'
+    'net/minecraft/class_1802.java' = 'package net.minecraft; public class class_1802 { public static Object field_8378; }'
+    'net/minecraft/class_1799.java' = 'package net.minecraft; public class class_1799 { public boolean method_31574(Object item) { return false; } }'
+    'net/minecraft/class_636.java' = 'package net.minecraft; public class class_636 { public void method_2919(Object player, Object hand) {} }'
+    'WorldAutomationFixture.java' = @'
+import net.minecraft.*;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraft.entity.projectile.FishingBobberEntity;
+import net.minecraft.item.*;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class WorldAutomationFixture {
+    ItemStack stack;
+    FishingBobberEntity bobber;
+    ClientPlayerInteractionManager manager;
+    class_1799 mappedStack;
+    class_1536 mappedBobber;
+    class_636 mappedManager;
+    void tick(ClientTickEvent event) {
+        inspect();
+    }
+    void inspect() {
+        if (stack.isOf(Items.FISHING_ROD) && bobber.caughtFish) manager.interactItem(null, null);
+    }
+    void mapped(ClientTickEvent event) {
+        if (mappedStack.method_31574(class_1802.field_8378) && mappedBobber.field_23232) mappedManager.method_2919(null, null);
+    }
+}
+'@
+    'FishingHudFixture.java' = @'
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraft.entity.projectile.FishingBobberEntity;
+import net.minecraft.item.*;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class FishingHudFixture {
+    ItemStack stack;
+    FishingBobberEntity bobber;
+    ClientPlayerInteractionManager manager;
+    void display(ClientTickEvent event) {
+        if (stack.isOf(Items.FISHING_ROD) && bobber.caughtFish) System.out.println("Bite");
+    }
+    void separateUse(ClientTickEvent event) {
+        if (stack.isOf(Items.FISHING_ROD) && bobber.caughtFish) System.out.println("Bite");
+        manager.interactItem(null, null);
+    }
+}
+'@
+    'CameraControlFixture.java' = @'
+import net.minecraft.*;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.OtherClientPlayerEntity;
+import net.minecraft.entity.Entity;
+public class CameraControlFixture {
+    void attach(MinecraftClient game) {
+        Entity camera = new OtherClientPlayerEntity();
+        game.setCameraEntity(camera);
+    }
+    void mapped(class_310 game) { game.method_1504(new class_745()); }
+}
+'@
+    'ReplayViewFixture.java' = @'
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.network.OtherClientPlayerEntity;
+import net.minecraft.entity.Entity;
+public class ReplayViewFixture {
+    Object preview;
+    void follow(MinecraftClient game, Entity trackedActor) {
+        preview = new OtherClientPlayerEntity();
+        game.setCameraEntity(trackedActor);
+    }
+    void replace(MinecraftClient game, Entity trackedActor) {
+        Entity camera = new OtherClientPlayerEntity();
+        preview = camera;
+        camera = trackedActor;
+        game.setCameraEntity(camera);
+    }
+}
+'@
     'net/minecraftforge/event/TickEvent.java' = 'package net.minecraftforge.event; public class TickEvent { public static class ClientTickEvent {} }'
     'net/minecraftforge/fml/common/gameevent/TickEvent.java' = 'package net.minecraftforge.fml.common.gameevent; public class TickEvent { public static class ClientTickEvent {} }'
     'net/minecraft/client/Minecraft.java' = 'package net.minecraft.client; public class Minecraft {public Object field_71476_x; public void func_147116_af() {} }'
@@ -402,6 +484,10 @@ $loader = New-FixtureArchive 'random-loader-name.jar' 'CipherFixture' 'fixture-l
 [void](New-FixtureArchive 'ordinary-label-demo.jar' 'RelatedFixture' 'ordinary-library')
 
 $jvmOnly = New-FixtureArchive 'jvm-only.jar' 'RelatedFixture' 'custom-label-test' -DeclareEntry
+$cameraFixture = New-FixtureArchive 'neutral-view-tools.jar' 'CameraControlFixture' 'view-tools' -DeclareEntry
+[void](New-FixtureArchive 'neutral-world-tools.jar' 'WorldAutomationFixture' 'world-tools' -DeclareEntry)
+[void](New-FixtureArchive 'replay-viewer-control.jar' 'ReplayViewFixture' 'replay-control')
+[void](New-FixtureArchive 'fishing-hud-control.jar' 'FishingHudFixture' 'fishing-control')
 $loaderOnly = New-FixtureArchive 'loader-only.jar' 'CipherFixture' 'loader-path-test' -DeclareEntry
 $outside = Join-Path $workspace 'External Archives'
 [void][IO.Directory]::CreateDirectory($outside)
@@ -456,6 +542,7 @@ $missingUri = ([uri]$missing).AbsoluteUri
     "[$($when.AddSeconds(-15).ToString('o'))][info][class,load] EarlierFixture source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
     "[$($when.ToString('o'))][info][class,load] RelatedFixture source: $jvmOnlyUri"
+    "[$($when.ToString('o'))][info][class,load] CameraControlFixture source: $(([uri]$cameraFixture).AbsoluteUri)"
     "[$($when.ToString('o'))][$($fixturePid+5)][info][class,load] UnrelatedProcess source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] UnknownFixture source: $missingUri"
 ))
@@ -511,6 +598,17 @@ if ($matchLoads -notmatch "Minecraft PID $fixturePid .*Class RelatedFixture .*jv
     $matchLoads -match 'DifferentEntity|UnrelatedProcess|loader-listed\.jar|meteor-client') {
     throw "Session attribution promoted a file-only or pre-launch mod, or missed a class load for the correct JVM. $matchLoads"
 }
+foreach ($pattern in 'client tick reaches a fishing rod check.*WorldAutomationFixture\.tick via WorldAutomationFixture\.inspect',
+    'client tick reaches a fishing rod check.*WorldAutomationFixture\.mapped',
+    'code sets the camera to a new client player entity.*CameraControlFixture\.attach',
+    'code sets the camera to a new client player entity.*CameraControlFixture\.mapped') {
+    if ($report -notmatch $pattern) { throw "Missing behavior evidence: $pattern" }
+}
+if ($matchLoads -notmatch 'Class CameraControlFixture .*neutral-view-tools\.jar' -or
+    $matchLoads -match 'neutral-world-tools\.jar' -or
+    $report -match '(?:client tick reaches a fishing rod check|code sets the camera to a new client player entity).*?(?:FishingHudFixture|ReplayViewFixture)') {
+    throw 'Fishing or camera review evidence was confused with a benign control or JVM load.'
+}
 if (-not $report.Contains("Path: $dependencyPath") -or
     -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or
     -not $report.Contains("Manifest Class-Path archive unavailable: $(Join-Path $dependencyDirectory 'missing.jar')") -or
@@ -519,6 +617,14 @@ if (-not $report.Contains("Path: $dependencyPath") -or
 }
 $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
 $html = Get-Content -LiteralPath $htmlPath -Raw
+$sessionHtml = [regex]::Match($html,'(?s)<section id="match".*?</section>').Value
+$flagsHtml = [regex]::Match($html,'(?s)<section id="findings".*?</section>').Value
+if ($flagsHtml -notmatch 'Possible fishing automation' -or $flagsHtml -notmatch 'Possible detached camera' -or
+    $sessionHtml -notmatch 'Class CameraControlFixture .*neutral-view-tools\.jar' -or
+    $sessionHtml -match 'neutral-world-tools\.jar|Possible detached camera' -or
+    $report -notmatch 'Suspected cheat: Possible fishing automation' -or $report -notmatch 'Suspected cheat: Possible detached camera') {
+    throw 'The HTML and log must label both review findings and keep feature flags separate from JVM load evidence.'
+}
 $scriptMatch = [regex]::Match($html,'(?s)<script>(?<source>.*?)</script>')
 $scriptHasher = [Security.Cryptography.SHA256]::Create()
 try {
@@ -547,7 +653,7 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 7 lines across 2 logs and linked 4 flagged archives',
+    'Read 8 lines across 2 logs and linked 5 flagged archives',
     'Archives referenced by logs: 2 added to inspection | 1 unavailable',
     "Archive unavailable | JVM class load | $missing",
     "JVM loaded class RelatedFixture from this archive | PID $fixturePid",
