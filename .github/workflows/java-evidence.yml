@@ -1,0 +1,55 @@
+name: Rain Check regression
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [RainCheck.ps1, run.cmd, run.sh, 'tests/**', .github/workflows/java-evidence.yml]
+  pull_request:
+    paths: [RainCheck.ps1, run.cmd, run.sh, 'tests/**', .github/workflows/java-evidence.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check the shell launcher
+        shell: bash
+        run: bash -n run.sh
+      - name: Test portable Minecraft evidence
+        shell: pwsh
+        run: |
+          ./tests/Test-Portable.ps1
+          ./tests/Test-Modrinth.ps1
+          ./tests/Test-GuideEvidence.ps1
+
+  evidence:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Test Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          .\tests\Test-JavaEvidence.ps1
+          .\tests\Test-SessionEvidence.ps1
+          .\tests\Test-Modrinth.ps1
+          .\tests\Test-GuideEvidence.ps1
+      - name: Test PowerShell 7
+        shell: pwsh
+        run: .\tests\Test-JavaEvidence.ps1
