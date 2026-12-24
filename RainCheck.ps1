@@ -5525,9 +5525,16 @@ namespace RainCheck {
             public string Key, Name, Path, Owner, Archive, Fingerprint;
             public GameAction Actions;
             public bool DecryptedClass, ForgeEntry;
+            public bool ClearsMiningDelay, ClearsOwnMiningDelay, ReadsMiningState, GroundDuringFall;
+            public bool ReturnsUnscaledItemSpeed, SetsUnscaledItemSpeed;
+            public bool ReturnsFalse, SetsFalse, ForcesMiningProgress, ForcesOwnMiningProgress, SendsMiningCompletion, SendsGroundDuringFall;
+            public bool ScansBlockRegion;
+            public bool ReadsWorldEntities, ReadsInterpolatedPosition, ReadsEntityWidth, ReadsEntityHeight, HudRenderMethod;
+            public int HudOutlineCalls;
             public List<string> Calls;
             public List<int> TickCallbacks;
             public List<string> QueueFields;
+            public List<BlockCacheAccess> BlockCacheWrites, BlockCacheDraws;
             public List<string> Hooks, MixinTargets;
             public List<string> ModuleLabels;
             public List<string> CleartextReviewLabels;
@@ -5545,6 +5552,11 @@ namespace RainCheck {
                 copy.Archive = archive;
                 return copy;
             }
+        }
+
+        internal sealed class BlockCacheAccess {
+            public string Field, Element, Draw;
+            public int OutlineCalls;
         }
 
         public sealed class CombatGraph {
@@ -5900,6 +5912,41 @@ namespace RainCheck {
                 owner == "net/minecraft/client/player/RemotePlayer";
         }
 
+        private static bool IsMiningController(string owner) {
+            return owner == "net/minecraft/class_636" || owner == "net/minecraft/client/network/ClientPlayerInteractionManager" ||
+                owner == "net/minecraft/client/multiplayer/MultiPlayerGameMode";
+        }
+
+        private static bool IsClientPlayer(string owner) {
+            return owner == "net/minecraft/class_746" || owner == "net/minecraft/client/network/ClientPlayerEntity" ||
+                owner == "net/minecraft/client/player/LocalPlayer";
+        }
+
+        private static bool IsMiningProgress(string name) {
+            return name == "currentBreakingProgress" || name == "field_3715" || name == "destroyProgress" || name == "f_105193_";
+        }
+
+        private static bool HasMixinHook(MethodActions method, Func<string, bool> targetType, string injection, params string[] selectors) {
+            if (method.MixinTargets == null) return false;
+            bool matchesType = false;
+            foreach (string target in method.MixinTargets) {
+                string owner = target.StartsWith("L", StringComparison.Ordinal) && target.EndsWith(";", StringComparison.Ordinal)
+                    ? target.Substring(1, target.Length - 2) : target.Replace('.', '/');
+                if (targetType(owner)) { matchesType = true; break; }
+            }
+            if (!matchesType) return false;
+            string prefix = "@" + injection + " target ";
+            foreach (string hook in method.Hooks) {
+                if (!hook.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                int at = hook.IndexOf(" at ", prefix.Length, StringComparison.Ordinal);
+                string targets = at < 0 ? hook.Substring(prefix.Length) : hook.Substring(prefix.Length, at - prefix.Length);
+                foreach (string target in targets.Split(',')) {
+                    if (Array.IndexOf(selectors, target.Trim()) >= 0) return true;
+                }
+            }
+            return false;
+        }
+
         private static bool DefinesDecryptedClass(byte[] code, ClassSymbols symbols, string owner, HashSet<int> joins) {
             int slot = -1, transform = -1;
             int p1 = -1, p2 = -1, p3 = -1, p4 = -1;
@@ -6241,6 +6288,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             if (length <= 0 || length > 65535 || length > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException("Invalid code length.");
             byte[] code = reader.ReadBytes(length);
             var method = new MethodActions { Key = owner + "." + name + descriptor, Name = owner + "." + name, Path = path, Owner = owner };
+            method.HudRenderMethod = descriptor == "(Lnet/minecraft/class_332;Lnet/minecraft/class_9779;)V" ||
+                descriptor == "(Lnet/minecraft/client/gui/DrawContext;Lnet/minecraft/client/render/RenderTickCounter;)V" ||
+                descriptor == "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V";
             if (symbols.TraceEmbeddedPayload) ReadPayloadMethod(code, symbols, owner, name, method);
                         if (descriptor == "([I)Ljava/lang/String;" || descriptor == "([B)Ljava/lang/String;")
                 method.LabelDecoderKey = ReadXorLabelDecoder(code, symbols, descriptor);
@@ -6260,6 +6310,16 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             bool loadedStringLiteral = false;
             bool previousBiteRead = false, previousCameraValue = false, previousFishingRod = false;
             int biteGuardEnd = -1, cameraLocal = -1;
+            int fallRead = -1, fallBranchEnd = -1;
+            int miningRead = -1, miningBranchEnd = -1, stopMiningAction = -1, beforePreviousOpcode = -1;
+            int blockRead = -1, blockFilter = -1;
+            int blockTypeRead = -1, filterEnd = -1, cacheLocal = -1, cacheAdd = -1, cacheReady = -1;
+            string cachedElement = null, loadedCache = null, iteratedCache = null, unboundIterator = null;
+            int cacheIterator = -1, cacheLoopStart = -1, cacheLoopEnd = -1, cacheNext = -1, drawElementLocal = -1;
+            bool cacheLoopBack = false;
+            int drawCoordinateReads = 0;
+            List<BlockCacheAccess> loopDraws = null;
+            bool previousBoxedOne = false, previousBoxedFalse = false, previousMiningPacket = false, previousGroundPacket = false;
             string cameraAllocation = null;
             HashSet<int> cameraJoins = null;
             int arrayReadOffset = -1, arrayWriteOffset = -1;
@@ -6269,6 +6329,66 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 int next = OpcodeEnd(code, i);
                 if (next > code.Length) throw new InvalidDataException("Truncated bytecode instruction.");
                 int op = code[i];
+                string nextLoadedCache = null, nextUnboundIterator = null;
+                if (i == cacheLoopEnd) {
+                    if (cacheLoopBack && loopDraws != null) {
+                        if (method.BlockCacheDraws == null) method.BlockCacheDraws = new List<BlockCacheAccess>();
+                        foreach (var draw in loopDraws) {
+                            if (method.BlockCacheDraws.Count >= 16) break;
+                            method.BlockCacheDraws.Add(draw);
+                        }
+                    }
+                    cacheLoopStart = -1;
+                    loopDraws = null;
+                }
+                if (op == 153 && previousOffset == blockFilter && blockRead >= 0) {
+                    int target = i + (short)((code[i + 1] << 8) | code[i + 2]);
+                    if (target > next && target < code.Length) {
+                        cacheLocal = ReferenceSlot(code, next, 25, 42);
+                        filterEnd = target;
+                        cacheAdd = -1;
+                        cacheReady = -1;
+                    }
+                }
+                int storedReference = ReferenceSlot(code, i, 58, 75);
+                if (storedReference >= 0) {
+                    if (storedReference == cacheLocal) { cacheLocal = -1; cacheReady = -1; }
+                    if (unboundIterator != null) {
+                        iteratedCache = unboundIterator;
+                        cacheIterator = storedReference;
+                        cacheLoopStart = -1;
+                        cacheLoopEnd = -1;
+                        cacheLoopBack = false;
+                        loopDraws = null;
+                    } else if (storedReference == cacheIterator) cacheIterator = -1;
+                }
+                bool nextBoxedOne = false;
+                bool nextBoxedFalse = false, nextMiningPacket = false, nextGroundPacket = false;
+                if (op == 174 && previousOpcode == 12) method.ReturnsUnscaledItemSpeed = true;
+                if (op == 172 && previousOpcode == 3 && descriptor.EndsWith(")Z", StringComparison.Ordinal)) method.ReturnsFalse = true;
+                if (blockFilter > blockRead && blockRead >= 0 &&
+                    ((op >= 153 && op <= 167) || op == 198 || op == 199)) {
+                    int back = i + (short)((code[i + 1] << 8) | code[i + 2]);
+                    if (back <= blockRead) {
+                        method.ScansBlockRegion = true;
+                        if (cacheAdd > blockFilter && cacheAdd < filterEnd) cacheReady = i;
+                    }
+                }
+                if (cacheLoopStart >= 0 && loopDraws != null && ((op >= 153 && op <= 167) || op == 198 || op == 199) &&
+                    i + (short)((code[i + 1] << 8) | code[i + 2]) == cacheLoopStart) cacheLoopBack = true;
+                if (op == 156 && previousOpcode == 150 && miningRead >= 0 && miningRead + 4 == previousOffset &&
+                    code[miningRead + 3] == 12) {
+                    int target = i + (short)((code[i + 1] << 8) | code[i + 2]);
+                    if (target > next && target < code.Length) miningBranchEnd = target;
+                }
+                if ((op == 155 || op == 158) && (previousOpcode == 149 || previousOpcode == 151) && fallRead >= 0 && i - fallRead <= 24) {
+                    int literal = fallRead + 3;
+                    if (((code[literal] >= 9 && code[literal] <= 15) || (code[literal] >= 18 && code[literal] <= 20)) &&
+                        OpcodeEnd(code, literal) == previousOffset) {
+                        int target = i + (short)((code[i + 1] << 8) | code[i + 2]);
+                        if (target > next && target < code.Length) fallBranchEnd = target;
+                    }
+                }
                 bool nextBiteRead = false, nextCameraValue = false, nextFishingRod = false;
                 if (previousBiteRead && op == 153) {
                     int target = i + (short)((code[i + 1] << 8) | code[i + 2]);
@@ -6373,6 +6493,142 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         }
                     }
                     GameAction action = IdentifyAction(targetOwner, target, op, previousOpcode, previousConstant);
+                    if (op >= 182 && Has(action, GameAction.BlockState)) blockRead = i;
+                    if (op >= 182 && (targetOwner == "net/minecraft/class_2680" || targetOwner == "net/minecraft/block/BlockState" ||
+                        targetOwner == "net/minecraft/class_4970$class_4971" || targetOwner == "net/minecraft/block/AbstractBlock$AbstractBlockState" ||
+                        targetOwner == "net/minecraft/world/level/block/state/BlockState" ||
+                        targetOwner == "net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase")) {
+                        bool blockArgument = (target == "isOf" || target == "method_27852" || target == "is") &&
+                            (type == "(Lnet/minecraft/block/Block;)Z" || type == "(Lnet/minecraft/class_2248;)Z" ||
+                             type == "(Lnet/minecraft/world/level/block/Block;)Z");
+                        bool registryArgument = (target == "isOf" || target == "method_53257") &&
+                            (type == "(Lnet/minecraft/registry/entry/RegistryEntry;)Z" || type == "(Lnet/minecraft/class_6880;)Z");
+                        bool tagArgument = (target == "isIn" || target == "method_26164" || target == "is") &&
+                            (type == "(Lnet/minecraft/registry/tag/TagKey;)Z" || type == "(Lnet/minecraft/class_6862;)Z" ||
+                             type == "(Lnet/minecraft/tags/TagKey;)Z");
+                        if (blockArgument || registryArgument || tagArgument) blockFilter = i;
+                        if ((target == "getBlock" || target == "method_26204") && previousOffset == blockRead) blockTypeRead = i;
+                    }
+                    if (op >= 182 && blockTypeRead >= 0 && previousOffset == blockTypeRead && target == "contains" && type == "(Ljava/lang/Object;)Z" &&
+                        (targetOwner == "java/util/Set" || targetOwner == "java/util/HashSet" || targetOwner == "java/util/Collection"))
+                        blockFilter = i;
+                    bool list = targetOwner == "java/util/List" || targetOwner == "java/util/ArrayList" || targetOwner == "java/util/Collection";
+                    if (list && target == "add" && type == "(Ljava/lang/Object;)Z" && cacheLocal >= 0 && i < filterEnd &&
+                        previousOpcode == 183 && previousOffset > blockFilter) {
+                        int constructor = (code[previousOffset + 1] << 8) | code[previousOffset + 2];
+                        string element = symbols.Name(symbols.A[constructor]);
+                        int receiver = OpcodeEnd(code, OpcodeEnd(code, blockFilter));
+                        int allocation = OpcodeEnd(code, receiver);
+                        if (allocation < previousOffset && code[allocation] == 187 &&
+                            symbols.Name((code[allocation + 1] << 8) | code[allocation + 2]) == element &&
+                            element != null && !element.StartsWith("java/", StringComparison.Ordinal)) {
+                            cacheAdd = i;
+                            cachedElement = element;
+                        }
+                    }
+                    if (type == "Ljava/util/List;" || type == "Ljava/util/ArrayList;" || type == "Ljava/util/Collection;") {
+                        if (op == 178 || op == 180) nextLoadedCache = targetOwner + "." + target + ":" + type;
+                        if ((op == 179 || op == 181) && cacheReady >= 0 && cacheLocal >= 0 &&
+                            ReferenceSlot(code, previousOffset, 25, 42) == cacheLocal) {
+                            if (method.BlockCacheWrites == null) method.BlockCacheWrites = new List<BlockCacheAccess>();
+                            if (method.BlockCacheWrites.Count < 8)
+                                method.BlockCacheWrites.Add(new BlockCacheAccess { Field = targetOwner + "." + target + ":" + type, Element = cachedElement });
+                        }
+                    }
+                    if (method.HudRenderMethod && list && target == "iterator" && type == "()Ljava/util/Iterator;" && loadedCache != null)
+                        nextUnboundIterator = loadedCache;
+                    if (cacheIterator >= 0 && targetOwner == "java/util/Iterator" &&
+                        ReferenceSlot(code, previousOffset, 25, 42) == cacheIterator) {
+                        if (target == "hasNext" && next + 2 < code.Length && code[next] == 153) {
+                            int exit = next + (short)((code[next + 1] << 8) | code[next + 2]);
+                            if (exit > next + 3 && exit < code.Length) {
+                                cacheLoopStart = previousOffset;
+                                cacheLoopEnd = exit;
+                            }
+                        }
+                        if (target == "next" && cacheLoopStart >= 0) cacheNext = i;
+                    }
+                    if (loopDraws != null && op == 180 && targetOwner == loopDraws[0].Element &&
+                        drawElementLocal >= 0 && ReferenceSlot(code, previousOffset, 25, 42) == drawElementLocal &&
+                        (type == "I" || type == "D" || type == "F")) drawCoordinateReads++;
+                    if (type == "F" && IsMiningProgress(target)) {
+                        if (op == 180 && IsMiningController(targetOwner)) miningRead = i;
+                        if (op == 181 && previousOpcode == 12 && name != "<init>") {
+                            method.ForcesMiningProgress |= IsMiningController(targetOwner);
+                            method.ForcesOwnMiningProgress |= targetOwner == owner;
+                        }
+                    }
+                    if (op == 178 && (target == "STOP_DESTROY_BLOCK" || target == "field_12973") &&
+                        (targetOwner == "net/minecraft/class_2846$class_2847" || targetOwner == "net/minecraft/network/packet/c2s/play/PlayerActionC2SPacket$Action" ||
+                         targetOwner == "net/minecraft/network/protocol/game/ServerboundPlayerActionPacket$Action")) stopMiningAction = i;
+                    if (op == 183 && target == "<init>" && stopMiningAction >= 0 && i - stopMiningAction <= 24 && i < miningBranchEnd &&
+                        (targetOwner == "net/minecraft/class_2846" || targetOwner == "net/minecraft/network/packet/c2s/play/PlayerActionC2SPacket" ||
+                         targetOwner == "net/minecraft/network/protocol/game/ServerboundPlayerActionPacket")) nextMiningPacket = true;
+                    if (op == 183 && target == "<init>" && i < fallBranchEnd &&
+                        ((type == "(Z)V" && previousOpcode == 4) ||
+                         (type == "(ZZ)V" && beforePreviousOpcode == 4 && (previousOpcode == 3 || previousOpcode == 4))) &&
+                        (targetOwner == "net/minecraft/class_2828$class_5911" ||
+                         targetOwner == "net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket$OnGroundOnly" ||
+                         targetOwner == "net/minecraft/network/protocol/game/ServerboundMovePlayerPacket$StatusOnly")) nextGroundPacket = true;
+                    if (Has(action, GameAction.Send)) {
+                        method.SendsMiningCompletion |= previousMiningPacket && i < miningBranchEnd;
+                        method.SendsGroundDuringFall |= previousGroundPacket && i < fallBranchEnd;
+                    }
+                    if (op >= 182) {
+                        if ((targetOwner == "net/minecraft/class_638" || targetOwner == "net/minecraft/client/world/ClientWorld" ||
+                             targetOwner == "net/minecraft/client/multiplayer/ClientLevel") &&
+                            (target == "getEntities" || target == "method_18112" || target == "entitiesForRendering") &&
+                            type == "()Ljava/lang/Iterable;") method.ReadsWorldEntities = true;
+                        if (targetOwner == "net/minecraft/class_1297" || targetOwner == "net/minecraft/entity/Entity" ||
+                            targetOwner == "net/minecraft/world/entity/Entity") {
+                            if (target == "getLerpedPos" || target == "method_30950" || target == "getPosition")
+                                method.ReadsInterpolatedPosition |= type == "(F)Lnet/minecraft/class_243;" ||
+                                    type == "(F)Lnet/minecraft/util/math/Vec3d;" || type == "(F)Lnet/minecraft/world/phys/Vec3;";
+                            if (type == "()F") {
+                                method.ReadsEntityWidth |= target == "getWidth" || target == "method_17681" || target == "getBbWidth";
+                                method.ReadsEntityHeight |= target == "getHeight" || target == "method_17682" || target == "getBbHeight";
+                            }
+                        }
+                        if (targetOwner == "net/minecraft/class_332" || targetOwner == "net/minecraft/client/gui/DrawContext" ||
+                            targetOwner == "net/minecraft/client/gui/GuiGraphics") {
+                            if (type == "(IIIII)V" && (target == "drawBorder" || target == "renderOutline")) method.HudOutlineCalls += 3;
+                            if (type == "(IIIII)V" && (target == "fill" || target == "method_25294")) method.HudOutlineCalls++;
+                            if (loopDraws != null && drawCoordinateReads >= 2 && type == "(IIIII)V") {
+                                if (target == "drawBorder" || target == "renderOutline") loopDraws[0].OutlineCalls += 3;
+                                if (target == "fill" || target == "method_25294") loopDraws[0].OutlineCalls++;
+                            }
+                        }
+                    }
+                    if (op == 181 && previousOpcode == 3 && type == "I" && name != "<init>" &&
+                        (target == "blockBreakingCooldown" || target == "field_3716" || target == "destroyDelay" || target == "f_105195_")) {
+                        if (IsMiningController(targetOwner)) method.ClearsMiningDelay = true;
+                        if (targetOwner == owner) method.ClearsOwnMiningDelay = true;
+                    }
+                    if (op == 180 && type == "Z" && IsMiningController(targetOwner) &&
+                        (target == "breakingBlock" || target == "field_3717" || target == "isDestroying" || target == "f_105196_"))
+                        method.ReadsMiningState = true;
+                    if (op == 180 && (type == "F" || type == "D") &&
+                        (target == "fallDistance" || target == "field_6017" || target == "f_19789_") &&
+                        (targetOwner == "net/minecraft/entity/Entity" || targetOwner == "net/minecraft/class_1297" ||
+                         targetOwner == "net/minecraft/client/network/ClientPlayerEntity" || targetOwner == "net/minecraft/class_746" ||
+                         targetOwner == "net/minecraft/world/entity/Entity" || targetOwner == "net/minecraft/client/player/LocalPlayer"))
+                        fallRead = i;
+                    if (op == 181 && previousOpcode == 4 && type == "Z" && name != "<init>" && i < fallBranchEnd &&
+                        (target == "onGround" || target == "field_29179" || target == "f_134123_") &&
+                        (targetOwner == "net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket" ||
+                         targetOwner == "net/minecraft/class_2828" || targetOwner == "net/minecraft/network/protocol/game/ServerboundMovePlayerPacket"))
+                        method.GroundDuringFall = true;
+                    nextBoxedOne = op == 184 && previousOpcode == 12 && targetOwner == "java/lang/Float" &&
+                        target == "valueOf" && type == "(F)Ljava/lang/Float;";
+                    nextBoxedFalse = (op == 184 && previousOpcode == 3 && targetOwner == "java/lang/Boolean" &&
+                        target == "valueOf" && type == "(Z)Ljava/lang/Boolean;") ||
+                        (op == 178 && targetOwner == "java/lang/Boolean" && target == "FALSE");
+                    if (op == 182 && previousBoxedOne && action == GameAction.CallbackReturn &&
+                        targetOwner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" &&
+                        type == "(Ljava/lang/Object;)V") method.SetsUnscaledItemSpeed = true;
+                    if (op == 182 && previousBoxedFalse && action == GameAction.CallbackReturn &&
+                        targetOwner == "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable" &&
+                        type == "(Ljava/lang/Object;)V") method.SetsFalse = true;
                     nextFishingRod = Has(action, GameAction.FishingRod);
                     if (previousFishingRod && (target == "isOf" || target == "is" || target == "method_31574") &&
                         Has(action, GameAction.StackItem)) method.Actions |= GameAction.FishingRodCheck;
@@ -6444,6 +6700,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         if (method.Calls.Count < 48) {
                             string key = i == knownReceiverCall ? knownReceiverTarget : targetOwner + "." + target + type;
                             method.Calls.Add(key);
+                            if (loopDraws != null && drawCoordinateReads >= 2 && loopDraws.Count < 8)
+                                loopDraws.Add(new BlockCacheAccess { Field = iteratedCache, Element = loopDraws[0].Element, Draw = key });
                         }
                     }
                 } else if (op == 186) {
@@ -6456,6 +6714,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     }
                 } else if (op == 192 || op == 193) {
                     string type = symbols.Name((code[i + 1] << 8) | code[i + 2]);
+                    if (op == 192 && cacheLoopStart >= 0 && cacheNext >= 0 && previousOffset == cacheNext) {
+                        loopDraws = new List<BlockCacheAccess> { new BlockCacheAccess { Field = iteratedCache, Element = type } };
+                        drawElementLocal = next < code.Length ? ReferenceSlot(code, next, 58, 75) : -1;
+                        drawCoordinateReads = 0;
+                    }
                     if (type == "net/minecraft/class_1511" || type == "net/minecraft/entity/decoration/EndCrystalEntity" ||
                         type == "net/minecraft/world/entity/boss/enderdragon/EndCrystal") method.Actions |= GameAction.CrystalEntity;
                     if (IsGameplayPacket(type)) method.Actions |= GameAction.PacketTypeCheck;
@@ -6463,10 +6726,17 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if (IsContainer(type)) method.Actions |= GameAction.Container;
                 }
                 entityValue = nextEntityValue;
+                loadedCache = nextLoadedCache;
+                unboundIterator = nextUnboundIterator;
                 previousBiteRead = nextBiteRead;
                 previousCameraValue = nextCameraValue;
                 previousFishingRod = nextFishingRod;
+                previousBoxedOne = nextBoxedOne;
+                previousBoxedFalse = nextBoxedFalse;
+                previousMiningPacket = nextMiningPacket;
+                previousGroundPacket = nextGroundPacket;
                 previousOffset = i;
+                beforePreviousOpcode = previousOpcode;
                 previousOpcode = op;
                 previousConstant = op == 17 ? (code[i + 1] << 8) | code[i + 2] : -1;
                 loadedArrayField = nextArrayField;
@@ -6751,6 +7021,30 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             if (tick && Has(direct, GameAction.CooldownReset | GameAction.Use)) signals.Add("FASTUSE");
             if (tick && Has(connected, GameAction.FishingReaction)) signals.Add("FISHINGREACTION");
             if (Has(direct, GameAction.DetachedCamera)) signals.Add("DETACHEDCAMERA");
+            bool miningHook = (method.ClearsMiningDelay || method.ClearsOwnMiningDelay || method.ForcesMiningProgress ||
+                method.ForcesOwnMiningProgress || method.SendsMiningCompletion) && HasMixinHook(method, IsMiningController, "Inject",
+                    "updateBlockBreakingProgress", "method_2902", "continueDestroyBlock",
+                    "updateBlockBreakingProgress(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/util/math/Direction;)Z",
+                    "method_2902(Lnet/minecraft/class_2338;Lnet/minecraft/class_2350;)Z",
+                    "continueDestroyBlock(Lnet/minecraft/core/BlockPos;Lnet/minecraft/core/Direction;)Z");
+            if ((tick && method.ClearsMiningDelay && method.ReadsMiningState) ||
+                (miningHook && (method.ClearsMiningDelay || method.ClearsOwnMiningDelay)))
+                signals.Add("MININGDELAY");
+            if ((tick && method.ReadsMiningState && method.ForcesMiningProgress) ||
+                (miningHook && (method.ForcesMiningProgress || method.ForcesOwnMiningProgress))) signals.Add("MININGPROGRESS");
+            if ((tick || miningHook) && method.SendsMiningCompletion) signals.Add("MININGPACKET");
+            if (method.GroundDuringFall) signals.Add("FALLGROUNDFLAG");
+            if (method.SendsGroundDuringFall) signals.Add("FALLGROUNDPACKET");
+            string slowHook = method.SetsUnscaledItemSpeed ? "Inject" : method.ReturnsUnscaledItemSpeed ? "ModifyReturnValue" : null;
+            if (slowHook != null && HasMixinHook(method, IsClientPlayer, slowHook,
+                "getActiveItemSpeedMultiplier", "method_75410", "itemUseSpeedMultiplier",
+                "getActiveItemSpeedMultiplier()F", "method_75410()F", "itemUseSpeedMultiplier()F"))
+                signals.Add("ITEMSLOWDOWN");
+            string sprintHook = method.SetsFalse ? "Inject" : method.ReturnsFalse ? "ModifyReturnValue" : null;
+            if (sprintHook != null && HasMixinHook(method, IsClientPlayer, sprintHook,
+                "isBlockedFromSprinting", "method_75409", "isSlowDueToUsingItem",
+                "isBlockedFromSprinting()Z", "method_75409()Z", "isSlowDueToUsingItem()Z"))
+                signals.Add("ITEMSPRINT");
             if (Has(direct, GameAction.ReadHitbox | GameAction.ExpandHitbox) &&
                 (Has(direct, GameAction.CallbackReturn) || (tick && Has(direct, GameAction.TargetedAttack)))) signals.Add("HITBOXCHANGE");
         }
@@ -6760,9 +7054,23 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 (method.Actions & (GameAction.Cancel | GameAction.CallbackReturn | GameAction.PacketWrite | GameAction.Send)) != 0;
         }
 
+        private static bool IsEntityHudCandidate(MethodActions method) {
+            return method.HudRenderMethod && (method.ReadsWorldEntities || Has(method.Actions, GameAction.EntityList)) &&
+                method.ReadsInterpolatedPosition && method.ReadsEntityWidth && method.ReadsEntityHeight;
+        }
+
+        private static bool IsBlockOutlineCandidate(MethodActions method) {
+            return method.ScansBlockRegion && (method.HudRenderMethod || Has(method.Actions, GameAction.DepthOutline));
+        }
+
         private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
             var queueDrains = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
+            var blockCacheWriters = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             foreach (var method in methods.Values) {
+                if (method.BlockCacheWrites != null) {
+                    foreach (var write in method.BlockCacheWrites)
+                        blockCacheWriters[write.Field + "|" + write.Element] = method;
+                }
                 if (method.QueueFields == null || !Has(method.Actions, GameAction.QueueTake | GameAction.Send)) continue;
                 foreach (string field in method.QueueFields) queueDrains[field] = method;
             }
@@ -6771,14 +7079,19 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             bool hasRelevantMixin = false;
             foreach (var method in methods.Values) {
                 actions[method.Key] = method.Actions;
-                if (HasRelevantMixin(method)) hasRelevantMixin = true;
+                if (HasRelevantMixin(method) || method.GroundDuringFall || method.SendsGroundDuringFall ||
+                    IsEntityHudCandidate(method) || IsBlockOutlineCandidate(method) ||
+                    (method.MixinTargets != null && (method.ClearsMiningDelay || method.ClearsOwnMiningDelay ||
+                        method.ForcesMiningProgress || method.ForcesOwnMiningProgress || method.SendsMiningCompletion ||
+                        method.ReturnsUnscaledItemSpeed || method.ReturnsFalse)))
+                    hasRelevantMixin = true;
                 observed |= method.Actions;
             }
             if (tickTargets.Count == 0 && !hasRelevantMixin && !Has(observed, GameAction.TickHandler) &&
                 !Has(observed, GameAction.Reach | GameAction.AttributeWrite) &&
                 !(Has(observed, GameAction.PacketTypeCheck) && (observed & (GameAction.Cancel | GameAction.CallbackReturn)) != 0) &&
                 !Has(observed, GameAction.PacketWrite) && !Has(observed, GameAction.DepthOutline | GameAction.EntityList) &&
-                !Has(observed, GameAction.DetachedCamera) &&
+                !Has(observed, GameAction.DetachedCamera) && blockCacheWriters.Count == 0 &&
                 !Has(observed, GameAction.VelocityPacket | GameAction.Movement) &&
                 !Has(observed, GameAction.ReadHitbox | GameAction.ExpandHitbox | GameAction.CallbackReturn)) return;
             // General leads keep their existing reach. Carry direct combat evidence through one extra helper.
@@ -6812,6 +7125,34 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 bool packetWrite = Has(method.Actions, GameAction.PacketWrite);
                 var signals = new List<string>();
                 AddSpecificActions(method, flags, signals, tick, packetFilter);
+                MethodActions hudOutlineHelper = null;
+                string cacheEvidence = null;
+                if (blockCacheWriters.Count != 0 && method.BlockCacheDraws != null) {
+                    foreach (var draw in method.BlockCacheDraws) {
+                        MethodActions writer, helperMethod;
+                        if (!blockCacheWriters.TryGetValue(draw.Field + "|" + draw.Element, out writer) || writer == method) continue;
+                        bool direct = draw.OutlineCalls >= 3;
+                        if (!direct && (draw.Draw == null || !methods.TryGetValue(draw.Draw, out helperMethod) || helperMethod.HudOutlineCalls < 3)) continue;
+                        cacheEvidence = " reads " + draw.Field + " written by " + writer.Name;
+                        signals.Add("CACHEDBLOCKOUTLINE");
+                        break;
+                    }
+                }
+                bool entityHud = IsEntityHudCandidate(method), blockOutline = IsBlockOutlineCandidate(method);
+                if (entityHud || blockOutline) {
+                    bool drawsOutline = method.HudOutlineCalls >= 3 || (blockOutline && Has(method.Actions, GameAction.DepthOutline));
+                    if (!drawsOutline && method.Calls != null) {
+                        foreach (string call in method.Calls) {
+                            MethodActions draw;
+                            if (!methods.TryGetValue(call, out draw) || draw.HudOutlineCalls < 3) continue;
+                            hudOutlineHelper = draw;
+                            drawsOutline = true;
+                            break;
+                        }
+                    }
+                    if (drawsOutline && entityHud) signals.Add("ENTITYHUD");
+                    if (drawsOutline && blockOutline) signals.Add("BLOCKOUTLINE");
+                }
                 if (HasRelevantMixin(method)) signals.Add("MIXINHOOK");
                 if (!tick && !packetFilter && !packetReturn && !packetWrite && signals.Count == 0 &&
                     !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
@@ -6854,7 +7195,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 foreach (var kind in signals) {
                     if (reported.Count == 120) { hits.Add("METHODLIMIT"); return; }
                     if (!reported.Add(kind + "|" + evidence)) continue;
-                    string helper = "";
+                    string helper = (kind == "ENTITYHUD" || kind == "BLOCKOUTLINE") && hudOutlineHelper != null ? " via " + hudOutlineHelper.Name : "";
+                    if (kind == "CACHEDBLOCKOUTLINE") helper = cacheEvidence;
                     GameAction called;
                     GameAction relevant = BehaviorActions(kind);
                     if (method.Calls != null) {
@@ -8153,9 +8495,19 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         CONTAINERTRANSFER = 'Bytecode behavior: container slot read and quick transfer from a tick'
         ARMOREEQUIP = 'Bytecode behavior: armor and item checks with an inventory action from a tick'
         ENTITYOVERLAY = 'Bytecode behavior: entity overlay drawn with depth testing disabled'
+        ENTITYHUD = 'Bytecode behavior: HUD code reads world entity positions and dimensions and draws outlines'
+        BLOCKOUTLINE = 'Bytecode behavior: render code scans and filters world blocks and draws outlines'
+        CACHEDBLOCKOUTLINE = 'Bytecode behavior: HUD draws outlines from a cache populated by a filtered block scan'
         FASTUSE = 'Bytecode behavior: item-use cooldown cleared alongside automatic use'
         FISHINGREACTION = 'Bytecode behavior: client tick reaches a fishing rod check and item use when the bobber signals a bite'
         DETACHEDCAMERA = 'Bytecode behavior: code sets the camera to a new client player entity'
+        MININGDELAY = 'Bytecode behavior: code clears the block-breaking cooldown during mining'
+        MININGPROGRESS = 'Bytecode behavior: mining code sets block-breaking progress to complete'
+        MININGPACKET = 'Bytecode behavior: mining code sends a completion packet before local progress reaches completion'
+        FALLGROUNDFLAG = 'Bytecode behavior: code sets the movement packet ground flag after a fall-distance check'
+        FALLGROUNDPACKET = 'Bytecode behavior: code sends a ground-only movement packet marked grounded after a fall-distance check'
+        ITEMSLOWDOWN = 'Bytecode behavior: code replaces the item-use speed multiplier with 1.0'
+        ITEMSPRINT = 'Bytecode behavior: code overrides the item-use sprint restriction'
         HITBOXCHANGE = 'Bytecode behavior: entity hitbox expansion with a callback replacement or targeted attack'
         MACE = 'Mace references with combat control and automated slot or input signals in the same class'
         SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
@@ -13266,7 +13618,17 @@ namespace RainCheck {
                 '^item-use cooldown cleared' { 'Fast use', 'Code clears the item-use cooldown on a path connected to automatic use.'; break }
                 '^client tick reaches a fishing rod check' { 'Possible fishing automation', 'The code checks for a fishing rod and calls the item-use method within a branch that checks for a bite.'; break }
                 '^code sets the camera to a new client player entity' { 'Possible detached camera', 'The mod creates a client player entity and makes it the camera target. Replay mods can use the same technique.'; break }
+                '^code clears the block-breaking cooldown' { 'Possible FastBreak', 'Mining code sets the client cooldown to zero. Server-side breaking speed needs separate evidence.'; break }
+                '^code sets the movement packet ground flag' { 'Possible NoFall', 'The method compares fall distance and sets the ground flag on a client-to-server movement packet inside that branch.'; break }
+                '^code replaces the item-use speed multiplier' { 'Possible NoSlow', 'A mixin targets the local player item-use multiplier and supplies 1.0, which leaves movement speed unchanged while using an item.'; break }
                 '^entity overlay drawn with depth testing disabled' { 'ESP-style entity overlay', 'The render path draws entity outlines with depth testing disabled.'; break }
+                '^HUD code reads world entity positions' { 'Possible HUD-based ESP', 'The HUD reads entity positions and sizes and draws screen outlines. Review which entities it shows and whether walls hide them.'; break }
+                '^render code scans and filters world blocks' { 'Possible block ESP', 'The renderer reads and filters block states in a loop and draws outlines. Review whether it shows blocks hidden by terrain.'; break }
+                '^HUD draws outlines from a cache populated' { 'Possible cached block ESP', 'The block scan stores filtered results in a collection. The HUD reads the same field and draws outlines from those records.'; break }
+                '^mining code sets block-breaking progress' { 'Possible FastBreak (progress)', 'The method writes the completed value to the client breaking-progress field.'; break }
+                '^mining code sends a completion packet' { 'Possible FastBreak (packet)', 'The method calls the packet send API with a mining completion action while local breaking progress is below completion.'; break }
+                '^code sends a ground-only movement packet' { 'Possible NoFall (ground-only packet)', 'The method passes a ground-only packet marked grounded to the send API inside the fall-distance branch.'; break }
+                '^code overrides the item-use sprint restriction' { 'Possible NoSlow (sprint restriction)', 'A mixin replaces the item-use sprint restriction with false.'; break }
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
                 '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }

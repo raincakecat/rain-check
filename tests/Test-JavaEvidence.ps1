@@ -15,9 +15,9 @@ foreach ($directory in @($mods,$logs,$downloads,$classes)) {
 }
 
 $java = [ordered]@{
-    'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity {}'
+    'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity { public double fallDistance; }'
     'net/minecraft/util/hit/EntityHitResult.java' = 'package net.minecraft.util.hit; public class EntityHitResult { public net.minecraft.entity.Entity getEntity() { return null; } }'
-    'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void interactItem(Object player, Object hand) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
+    'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public int blockBreakingCooldown; public boolean breakingBlock; public float currentBreakingProgress; public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void interactItem(Object player, Object hand) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
     'net/minecraft/entity/decoration/EndCrystalEntity.java' = 'package net.minecraft.entity.decoration; public class EndCrystalEntity extends net.minecraft.entity.Entity {}'
     'net/minecraft/entity/EquipmentSlot.java' = 'package net.minecraft.entity; public enum EquipmentSlot { CHEST }'
     'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity { public net.minecraft.item.ItemStack getOffHandStack() { return null; } }'
@@ -27,7 +27,16 @@ $java = [ordered]@{
     'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; public void setCameraEntity(net.minecraft.entity.Entity entity) {} }'
     'net/minecraft/entity/projectile/FishingBobberEntity.java' = 'package net.minecraft.entity.projectile; public class FishingBobberEntity { public boolean caughtFish; }'
     'net/minecraft/client/network/OtherClientPlayerEntity.java' = 'package net.minecraft.client.network; public class OtherClientPlayerEntity extends net.minecraft.entity.Entity {}'
-    'net/minecraft/class_1297.java' = 'package net.minecraft; public class class_1297 {}'
+    'net/minecraft/class_1297.java' = 'package net.minecraft; public class class_1297 { public float field_6017; public class_243 method_30950(float tick) { return null; } public float method_17681() { return 0; } public float method_17682() { return 0; } }'
+    'net/minecraft/class_746.java' = 'package net.minecraft; public class class_746 {}'
+    'net/minecraft/class_2828.java' = 'package net.minecraft; public class class_2828 { public boolean field_29179; }'
+    'net/minecraft/class_638.java' = 'package net.minecraft; public class class_638 { public java.lang.Iterable<class_1297> method_18112() { return java.util.Collections.emptyList(); } public class_2680 method_8320(int x) { return null; } }'
+    'net/minecraft/class_2248.java' = 'package net.minecraft; public class class_2248 {}'
+    'net/minecraft/class_2680.java' = 'package net.minecraft; public class class_2680 { public boolean method_27852(class_2248 block) { return false; } public boolean method_53257(class_6880 entry) { return false; } }'
+    'net/minecraft/class_6880.java' = 'package net.minecraft; public interface class_6880 {}'
+    'net/minecraft/class_243.java' = 'package net.minecraft; public class class_243 {}'
+    'net/minecraft/class_332.java' = 'package net.minecraft; public class class_332 { public void method_25294(int x, int y, int width, int height, int color) {} }'
+    'net/minecraft/class_9779.java' = 'package net.minecraft; public interface class_9779 {}'
     'net/minecraft/class_745.java' = 'package net.minecraft; public class class_745 extends class_1297 {}'
     'net/minecraft/class_310.java' = 'package net.minecraft; public class class_310 { public void method_1504(class_1297 entity) {} }'
     'net/minecraft/class_1536.java' = 'package net.minecraft; public class class_1536 { public boolean field_23232; }'
@@ -115,7 +124,202 @@ public class ReplayViewFixture {
     'org/spongepowered/asm/mixin/injection/At.java' = 'package org.spongepowered.asm.mixin.injection; public @interface At { String value(); String target() default ""; }'
     'org/spongepowered/asm/mixin/injection/Inject.java' = 'package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method(); At at(); boolean cancellable() default false; }'
     'org/spongepowered/asm/mixin/injection/callback/CallbackInfo.java' = 'package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfo { public void cancel() {} }'
-    'net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket.java' = 'package net.minecraft.network.packet.c2s.play; public class PlayerMoveC2SPacket { public static class LookAndOnGround extends PlayerMoveC2SPacket {} }'
+    'org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable.java' = 'package org.spongepowered.asm.mixin.injection.callback; public class CallbackInfoReturnable<T> extends CallbackInfo { public void setReturnValue(T value) {} }'
+    'com/llamalad7/mixinextras/injector/ModifyReturnValue.java' = 'package com.llamalad7.mixinextras.injector; import java.lang.annotation.*; import org.spongepowered.asm.mixin.injection.At; @Retention(RetentionPolicy.CLASS) public @interface ModifyReturnValue { String[] method(); At at(); }'
+    'net/minecraft/network/packet/c2s/play/PlayerMoveC2SPacket.java' = 'package net.minecraft.network.packet.c2s.play; public class PlayerMoveC2SPacket { public boolean onGround; public static class LookAndOnGround extends PlayerMoveC2SPacket {} public static class OnGroundOnly extends PlayerMoveC2SPacket { public OnGroundOnly(boolean ground, boolean collision) {} } }'
+    'net/minecraft/network/packet/c2s/play/PlayerActionC2SPacket.java' = 'package net.minecraft.network.packet.c2s.play; public class PlayerActionC2SPacket { public enum Action { START_DESTROY_BLOCK, STOP_DESTROY_BLOCK } public PlayerActionC2SPacket(Action action, Object pos, Object direction) {} }'
+    'MiningStateFixture.java' = @'
+import net.minecraft.class_636;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+@Mixin(class_636.class)
+public class MiningStateFixture {
+    ClientPlayerInteractionManager manager;
+    ClientConnection connection;
+    int field_3716;
+    void update(ClientTickEvent event) {
+        if (manager.breakingBlock) manager.blockBreakingCooldown = 0;
+    }
+    @Inject(method="method_2902", at=@At("HEAD"))
+    void mapped() { field_3716 = 0; }
+    void progress(ClientTickEvent event) {
+        if (manager.breakingBlock) manager.currentBreakingProgress = 1.0f;
+    }
+    void completion(ClientTickEvent event) {
+        if (manager.currentBreakingProgress < 1.0f)
+            connection.send(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, null, null));
+    }
+    void normalCompletion(ClientTickEvent event) {
+        if (manager.currentBreakingProgress >= 1.0f)
+            connection.send(new PlayerActionC2SPacket(PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, null, null));
+    }
+    void progressDisplay(ClientTickEvent event) {
+        if (manager.breakingBlock) System.out.println(manager.currentBreakingProgress);
+    }
+    void show(ClientTickEvent event) {
+        if (manager.breakingBlock) System.out.println(manager.blockBreakingCooldown);
+    }
+    @Inject(method="unrelatedTick", at=@At("HEAD"))
+    void reset() { field_3716 = 0; }
+}
+'@
+    'BlockGeometryFixture.java' = @'
+import net.minecraft.*;
+public class BlockGeometryFixture {
+    class_638 world;
+    class_2248 selected;
+    class_6880 entry;
+    void render(class_332 canvas, class_9779 tick) {
+        for (int x = 0; x < 5; x++) {
+            if (world.method_8320(x).method_27852(selected)) boxes(canvas, x);
+        }
+    }
+    void crosshair(class_332 canvas, class_9779 tick) {
+        if (world.method_8320(0).method_27852(selected)) boxes(canvas, 0);
+    }
+    void registry(class_332 canvas, class_9779 tick) {
+        for (int x = 0; x < 5; x++) {
+            if (world.method_8320(x).method_53257(entry)) boxes(canvas, x);
+        }
+    }
+    void count(class_332 canvas, class_9779 tick) {
+        for (int x = 0; x < 5; x++) {
+            if (world.method_8320(x).method_27852(selected)) System.out.println(x);
+        }
+    }
+    void boxes(class_332 canvas, int x) {
+        canvas.method_25294(x, 0, x + 1, 1, 0);
+        canvas.method_25294(x, 1, x + 1, 2, 0);
+        canvas.method_25294(x, 2, x + 1, 3, 0);
+    }
+}
+'@
+    'CachedGeometryFixture.java' = @'
+import java.util.*;
+import net.minecraft.*;
+public class CachedGeometryFixture {
+    static class BlockRecord {
+        final int x, y;
+        BlockRecord(int x, int y) { this.x = x; this.y = y; }
+    }
+    class_638 world;
+    class_2248 selected;
+    static List<BlockRecord> recorded, unrelated;
+    void collect() {
+        List<BlockRecord> results = new ArrayList<>();
+        for (int x = 0; x < 5; x++) {
+            if (world.method_8320(x).method_27852(selected)) results.add(new BlockRecord(x, x));
+        }
+        recorded = results;
+    }
+    void cachedView(class_332 canvas, class_9779 tick) {
+        for (BlockRecord record : recorded) boxes(canvas, record.x, record.y);
+    }
+    void differentCache(class_332 canvas, class_9779 tick) {
+        for (BlockRecord record : unrelated) boxes(canvas, record.x, record.y);
+    }
+    void readOnlyCache(class_332 canvas, class_9779 tick) {
+        for (BlockRecord record : recorded) System.out.println(record.x + record.y);
+        boxes(canvas, 0, 0);
+    }
+    void boxes(class_332 canvas, int x, int y) {
+        canvas.method_25294(x, y, x + 1, y + 1, 0);
+        canvas.method_25294(x, y, x + 1, y + 1, 0);
+        canvas.method_25294(x, y, x + 1, y + 1, 0);
+    }
+}
+'@
+    'HudGeometryFixture.java' = @'
+import net.minecraft.*;
+public class HudGeometryFixture {
+    class_638 world;
+    void render(class_332 canvas, class_9779 tick) {
+        for (class_1297 entity : world.method_18112()) {
+            if (entity.method_30950(0.0f) != null) boxes(canvas, (int)entity.method_17681(), (int)entity.method_17682());
+        }
+    }
+    void boxes(class_332 canvas, int w, int h) {
+        canvas.method_25294(0, 0, w, 1, 0);
+        canvas.method_25294(0, 0, 1, h, 0);
+        canvas.method_25294(0, h, w, h + 1, 0);
+    }
+    void minimap(class_332 canvas, class_9779 tick) {
+        for (class_1297 entity : world.method_18112()) {
+            if (entity.method_30950(0.0f) != null) boxes(canvas, 1, 1);
+        }
+    }
+    void readOnly(class_332 canvas, class_9779 tick) {
+        for (class_1297 entity : world.method_18112()) {
+            if (entity.method_30950(0.0f) != null) System.out.println(entity.method_17681() + entity.method_17682());
+        }
+    }
+}
+'@
+    'MovementStateFixture.java' = @'
+import net.minecraft.class_1297;
+import net.minecraft.class_2828;
+import net.minecraft.entity.Entity;
+import net.minecraft.network.ClientConnection;
+import net.minecraft.network.packet.c2s.play.PlayerMoveC2SPacket;
+public class MovementStateFixture {
+    void groundPacket(Entity player, ClientConnection connection) {
+        if (player.fallDistance > 2.0) connection.send(new PlayerMoveC2SPacket.OnGroundOnly(true, false));
+    }
+    void falseGround(Entity player, ClientConnection connection) {
+        if (player.fallDistance > 2.0) connection.send(new PlayerMoveC2SPacket.OnGroundOnly(false, true));
+    }
+    Object unsent(Entity player) {
+        if (player.fallDistance > 2.0) return new PlayerMoveC2SPacket.OnGroundOnly(true, false);
+        return null;
+    }
+    void compare(Entity player, PlayerMoveC2SPacket packet) {
+        if (player.fallDistance > 2.0) packet.onGround = true;
+    }
+    void mapped(class_1297 player, class_2828 packet) {
+        if (player.field_6017 > 2.0f) packet.field_29179 = true;
+    }
+    void readOnly(Entity player, PlayerMoveC2SPacket packet) {
+        if (player.fallDistance > 2.0) System.out.println(packet.onGround);
+    }
+    void unrelated(Entity player, PlayerMoveC2SPacket packet) {
+        if (player.fallDistance > 2.0) System.out.println("sample");
+        packet.onGround = true;
+    }
+    void resting(Entity player, PlayerMoveC2SPacket packet) {
+        if (player.fallDistance < 1.0) packet.onGround = true;
+    }
+}
+'@
+    'ItemSpeedFixture.java' = @'
+import net.minecraft.class_746;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+import com.llamalad7.mixinextras.injector.ModifyReturnValue;
+@Mixin(class_746.class)
+public class ItemSpeedFixture {
+    @ModifyReturnValue(method="method_75410()F", at=@At("RETURN"))
+    float replacement(float prior) { return 1.0f; }
+    @Inject(method="getActiveItemSpeedMultiplier()F", at=@At("HEAD"), cancellable=true)
+    void callback(CallbackInfoReturnable<Float> result) { result.setReturnValue(1.0f); }
+    @ModifyReturnValue(method="getActiveItemSpeedMultiplier()F", at=@At("RETURN"))
+    float passthrough(float prior) { return prior; }
+    @ModifyReturnValue(method="unrelatedViewSpeed()F", at=@At("RETURN"))
+    float camera(float prior) { return 1.0f; }
+    @ModifyReturnValue(method="method_75409()Z", at=@At("RETURN"))
+    boolean sprint(boolean prior) { return false; }
+    @Inject(method="isBlockedFromSprinting()Z", at=@At("HEAD"), cancellable=true)
+    void sprintCallback(CallbackInfoReturnable<Boolean> result) { result.setReturnValue(Boolean.FALSE); }
+    @ModifyReturnValue(method="method_75409()Z", at=@At("RETURN"))
+    boolean unchangedSprint(boolean prior) { return prior; }
+}
+'@
     'V1.java' = @'
 import net.minecraftforge.event.TickEvent.ClientTickEvent;
 public class V1 {
@@ -485,6 +689,12 @@ $loader = New-FixtureArchive 'random-loader-name.jar' 'CipherFixture' 'fixture-l
 
 $jvmOnly = New-FixtureArchive 'jvm-only.jar' 'RelatedFixture' 'custom-label-test' -DeclareEntry
 $cameraFixture = New-FixtureArchive 'neutral-view-tools.jar' 'CameraControlFixture' 'view-tools' -DeclareEntry
+$miningFixture = New-FixtureArchive 'neutral-block-tools.jar' 'MiningStateFixture' 'block-tools' -DeclareEntry
+[void](New-FixtureArchive 'neutral-motion-tools.jar' 'MovementStateFixture' 'motion-tools' -DeclareEntry)
+[void](New-FixtureArchive 'neutral-item-tools.jar' 'ItemSpeedFixture' 'item-tools' -DeclareEntry)
+[void](New-FixtureArchive 'neutral-hud-geometry.jar' 'HudGeometryFixture' 'hud-geometry' -DeclareEntry)
+[void](New-FixtureArchive 'neutral-block-geometry.jar' 'BlockGeometryFixture' 'block-geometry' -DeclareEntry)
+[void](New-FixtureArchive 'neutral-cached-geometry.jar' 'CachedGeometryFixture' 'cache-geometry' -DeclareEntry)
 [void](New-FixtureArchive 'neutral-world-tools.jar' 'WorldAutomationFixture' 'world-tools' -DeclareEntry)
 [void](New-FixtureArchive 'replay-viewer-control.jar' 'ReplayViewFixture' 'replay-control')
 [void](New-FixtureArchive 'fishing-hud-control.jar' 'FishingHudFixture' 'fishing-control')
@@ -543,6 +753,7 @@ $missingUri = ([uri]$missing).AbsoluteUri
     "[$($when.ToString('o'))][info][class,load] TracedAttack source: $actualUri"
     "[$($when.ToString('o'))][info][class,load] RelatedFixture source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] CameraControlFixture source: $(([uri]$cameraFixture).AbsoluteUri)"
+    "[$($when.ToString('o'))][info][class,load] MiningStateFixture source: $(([uri]$miningFixture).AbsoluteUri)"
     "[$($when.ToString('o'))][$($fixturePid+5)][info][class,load] UnrelatedProcess source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] UnknownFixture source: $missingUri"
 ))
@@ -609,6 +820,32 @@ if ($matchLoads -notmatch 'Class CameraControlFixture .*neutral-view-tools\.jar'
     $report -match '(?:client tick reaches a fishing rod check|code sets the camera to a new client player entity).*?(?:FishingHudFixture|ReplayViewFixture)') {
     throw 'Fishing or camera review evidence was confused with a benign control or JVM load.'
 }
+foreach ($pattern in 'clears the block-breaking cooldown.*MiningStateFixture\.update',
+    'clears the block-breaking cooldown.*MiningStateFixture\.mapped',
+    'sets the movement packet ground flag.*MovementStateFixture\.compare',
+    'sets the movement packet ground flag.*MovementStateFixture\.mapped',
+    'replaces the item-use speed multiplier.*ItemSpeedFixture\.replacement',
+    'replaces the item-use speed multiplier.*ItemSpeedFixture\.callback',
+    'HUD code reads world entity positions.*HudGeometryFixture\.render via HudGeometryFixture\.boxes',
+    'render code scans and filters world blocks.*BlockGeometryFixture\.render via BlockGeometryFixture\.boxes',
+    'render code scans and filters world blocks.*BlockGeometryFixture\.registry via BlockGeometryFixture\.boxes',
+    'HUD draws outlines from a cache.*CachedGeometryFixture\.cachedView.*CachedGeometryFixture\.recorded.*CachedGeometryFixture\.collect',
+    'sets block-breaking progress to complete.*MiningStateFixture\.progress',
+    'sends a completion packet.*MiningStateFixture\.completion',
+    'sends a ground-only movement packet.*MovementStateFixture\.groundPacket',
+    'overrides the item-use sprint restriction.*ItemSpeedFixture\.sprint',
+    'overrides the item-use sprint restriction.*ItemSpeedFixture\.sprintCallback') {
+    if ($report -notmatch $pattern) { throw "Missing mining or movement evidence: $pattern" }
+}
+if ($report -match 'scans and filters world blocks.*BlockGeometryFixture\.(?:crosshair|count)|sends a completion packet.*MiningStateFixture\.normalCompletion|sets block-breaking progress to complete.*MiningStateFixture\.progressDisplay|sends a ground-only movement packet.*MovementStateFixture\.(?:falseGround|unsent)|overrides the item-use sprint restriction.*ItemSpeedFixture\.unchangedSprint') {
+    throw 'A negative control matched a variant rule.'
+}
+if ($report -match 'HUD draws outlines from a cache.*CachedGeometryFixture\.(?:differentCache|readOnlyCache)') {
+    throw 'A different collection or a draw outside the cached results loop received a block ESP finding.'
+}
+if ($report -match 'clears the block-breaking cooldown.*MiningStateFixture\.(?:show|reset)|sets the movement packet ground flag.*MovementStateFixture\.(?:readOnly|unrelated|resting)|replaces the item-use speed multiplier.*ItemSpeedFixture\.(?:passthrough|camera)|HUD code reads world entity positions.*HudGeometryFixture\.(?:minimap|readOnly)') {
+    throw 'A mining or movement control received a behavior finding.'
+}
 if (-not $report.Contains("Path: $dependencyPath") -or
     -not $report.Contains("Manifest Class-Path reference | Declared by $actual | Load unverified by this reference") -or
     -not $report.Contains("Manifest Class-Path archive unavailable: $(Join-Path $dependencyDirectory 'missing.jar')") -or
@@ -624,6 +861,17 @@ if ($flagsHtml -notmatch 'Possible fishing automation' -or $flagsHtml -notmatch 
     $sessionHtml -match 'neutral-world-tools\.jar|Possible detached camera' -or
     $report -notmatch 'Suspected cheat: Possible fishing automation' -or $report -notmatch 'Suspected cheat: Possible detached camera') {
     throw 'The HTML and log must label both review findings and keep feature flags separate from JVM load evidence.'
+}
+foreach ($label in 'Possible FastBreak','Possible NoFall','Possible NoSlow','Possible HUD-based ESP','Possible block ESP',
+    'Possible FastBreak (progress)','Possible FastBreak (packet)','Possible NoFall (ground-only packet)','Possible NoSlow (sprint restriction)',
+    'Possible cached block ESP') {
+    if (-not $flagsHtml.Contains($label) -or -not $report.Contains("Why (${label}):") -or $sessionHtml.Contains($label)) {
+        throw "Expected only file review evidence for the capability $label."
+    }
+}
+if ($matchLoads -notmatch 'Class MiningStateFixture .*neutral-block-tools\.jar' -or
+    $sessionHtml -match 'neutral-(?:(?:motion|item)-tools|(?:hud|block|cached)-geometry)\.jar') {
+    throw 'The session must show the loaded mining archive and leave the other two archives as file flags.'
 }
 $scriptMatch = [regex]::Match($html,'(?s)<script>(?<source>.*?)</script>')
 $scriptHasher = [Security.Cryptography.SHA256]::Create()
@@ -653,7 +901,7 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 8 lines across 2 logs and linked 5 flagged archives',
+    'Read 9 lines across 2 logs and linked 6 flagged archives',
     'Archives referenced by logs: 2 added to inspection | 1 unavailable',
     "Archive unavailable | JVM class load | $missing",
     "JVM loaded class RelatedFixture from this archive | PID $fixturePid",
@@ -711,7 +959,7 @@ if ($loaderFinding -notmatch '(?m)^  Runtime context: The current log lists a mo
 }
 $archiveSection = [regex]::Match($report,'(?ms)^Archives with unexpected extensions\r?\n.*?(?=^Windows history|^Process overlap)').Value
 if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.disabled' -or
-    $report -notmatch 'disabled-mod\.jar\.disabled \(disabled on disk\)') {
+    $html -notmatch '<details data-filter-row data-category="(?:flagged|unflagged) disabled"><summary>disabled-mod\.jar\.disabled') {
     throw "Disabled archive was mislabeled. Report: $reportPath"
 }
 
