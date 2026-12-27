@@ -210,6 +210,8 @@ The checker lists extra NTFS streams for up to 100 flagged files and skips the n
 
 A mod entrypoint that reaches a method feeding decrypted bytes into Java class definition appears as a loader behavior finding. The report includes the class and call chain for review. A class-loader API reference on its own does not trigger this check.
 
+When the ciphertext and key are both in the same archive, the checker can recover class bytes in memory and run the existing bytecode rules on the result. Supported transforms are repeating-key XOR, single-byte XOR, AES with a constant key and IV, Base64, and gzip or zlib after a successful decode. Recovered classes, recovered module labels, and the loader path are separate findings. A `.class` entry that does not start with a Java class header is reported for review. If the key exists only at runtime, the resource is missing, or the transform is unsupported, the report records incomplete encrypted-class recovery instead of treating the archive as fully inspected.
+
 ### Source review
 
 With Java 17 or later, the checker uses a hash-verified [Vineflower](https://vineflower.org/usage/) release to reconstruct up to 24 selected classes in outer archives without running the mod. The scanner checks the JAR's SHA-256 again before copying classes to temporary storage. If the archive changed or became unreadable, it keeps the findings and skips source review.

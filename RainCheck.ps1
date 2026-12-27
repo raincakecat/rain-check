@@ -5529,7 +5529,8 @@ namespace RainCheck {
         internal sealed class MethodActions {
             public string Key, Name, Path, Owner, Archive, Fingerprint;
             public GameAction Actions;
-            public bool DecryptedClass, ForgeEntry;
+            public bool DecryptedClass, ForgeEntry, DefinesClass, ReadsResource, UsesXor, UsesCipher, UsesBase64, UsesCompression;
+            public string CipherTransform, RecoveryResource;
             public bool ClearsMiningDelay, ClearsOwnMiningDelay, ReadsMiningState, GroundDuringFall;
             public bool ReturnsUnscaledItemSpeed, SetsUnscaledItemSpeed;
             public bool ReturnsFalse, SetsFalse, ForcesMiningProgress, ForcesOwnMiningProgress, SendsMiningCompletion, SendsGroundDuringFall;
@@ -5547,6 +5548,8 @@ namespace RainCheck {
             public int? LabelDecoderKey;
             public string PayloadResource, PayloadReader, PayloadKeyField;
             public Dictionary<string, byte[]> LiteralByteFields;
+            public List<byte[]> LiteralByteArrays;
+            public List<string> StringConstants;
             public bool ConstructsOpaqueString, ReadsEncodedString;
             public List<string> InitializedArrayFields;
             public List<KeyValuePair<string, string>> ArrayStringCalls;
@@ -5653,7 +5656,7 @@ namespace RainCheck {
             public string[] Text;
             public byte[] Tag;
             public int[] A, B;
-            public bool TraceHitEntity, TraceClassDefinition, LoaderSuperclass, TraceEmbeddedPayload;
+            public bool TraceHitEntity, TraceClassDefinition, LoaderSuperclass, TraceEmbeddedPayload, TraceRecovery;
             public string Name(int index) { return Text[A[index]]; }
             public string MethodKey(int index) {
                 return Name(A[index]) + "." + Text[A[B[index]]] + Text[B[B[index]]];
@@ -6233,6 +6236,90 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             }
         }
 
+        private static void ReadRecoveryMethod(byte[] code, ClassSymbols symbols, string owner, string name, MethodActions method) {
+            if (code.Length > 65535) return;
+            int previous = -1;
+            for (int at = 0; at < code.Length; at = OpcodeEnd(code, at)) {
+                int op = code[at];
+                if (OpcodeEnd(code, at) > code.Length) return;
+                if (op == 130) method.UsesXor = true;
+                if ((op == 18 || op == 19 || op == 20) && at + 1 < code.Length) {
+                    int index = op == 18 ? code[at + 1] : PoolIndex(code, at);
+                    if (index > 0 && index < symbols.Tag.Length && symbols.Tag[index] == 8) {
+                        string value = symbols.Text[symbols.A[index]];
+                        if (!String.IsNullOrEmpty(value) && value.Length <= 255) {
+                            if (method.StringConstants == null) method.StringConstants = new List<string>();
+                            if (method.StringConstants.Count < 32 && !method.StringConstants.Contains(value))
+                                method.StringConstants.Add(value);
+                            if (value.StartsWith("AES", StringComparison.Ordinal) && method.CipherTransform == null)
+                                method.CipherTransform = value;
+                        }
+                    }
+                }
+                if (name == "<clinit>" && op == 188 && code[at + 1] == 8 && previous >= 0) {
+                    int start = previous, size;
+                    if (TryIntLiteral(code, ref start, out size) && start == at && size >= 1 && size <= 256) {
+                        int next = at + 2;
+                        var key = new byte[size];
+                        int i = 0;
+                        while (i < size && next < code.Length && code[next++] == 89) {
+                            int index, value;
+                            if (!TryIntLiteral(code, ref next, out index) || index != i ||
+                                !TryIntLiteral(code, ref next, out value) || value < -128 || value > 255 ||
+                                next >= code.Length || code[next++] != 84) break;
+                            key[i++] = (byte)value;
+                        }
+                        if (i == size) {
+                            if (method.LiteralByteArrays == null) method.LiteralByteArrays = new List<byte[]>();
+                            if (method.LiteralByteArrays.Count < 16) method.LiteralByteArrays.Add(key);
+                            if (next + 2 < code.Length && code[next] == 179) {
+                                string field = symbols.MethodKey(PoolIndex(code, next));
+                                if (field.StartsWith(owner + ".", StringComparison.Ordinal) && field.EndsWith("[B", StringComparison.Ordinal)) {
+                                    if (method.LiteralByteFields == null) method.LiteralByteFields = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+                                    method.LiteralByteFields[field] = key;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (op >= 182 && op <= 185) {
+                    string call = symbols.MethodKey(PoolIndex(code, at));
+                    if (call == "java/lang/Class.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;" ||
+                        call == "java/lang/ClassLoader.getResourceAsStream(Ljava/lang/String;)Ljava/io/InputStream;") {
+                        method.ReadsResource = true;
+                        if (previous >= 0) {
+                            int index = code[previous] == 18 ? code[previous + 1] :
+                                (code[previous] == 19 || code[previous] == 20 ? PoolIndex(code, previous) : 0);
+                            if (index > 0 && index < symbols.Tag.Length && symbols.Tag[index] == 8) {
+                                string value = symbols.Text[symbols.A[index]];
+                                if (value != null) {
+                                    string resource = value.StartsWith("/", StringComparison.Ordinal) ? value.Substring(1) : value;
+                                    if (Regex.IsMatch(resource, @"^[A-Za-z0-9_./-]{1,255}$") &&
+                                        !resource.Split('/').Any(part => part.Length == 0 || part == "." || part == ".."))
+                                        method.RecoveryResource = method.RecoveryResource == null || method.RecoveryResource == resource
+                                            ? resource : "";
+                                }
+                            }
+                        }
+                    }
+                    if (call == "javax/crypto/Cipher.doFinal([B)[B" || call == "javax/crypto/Cipher.getInstance(Ljava/lang/String;)Ljavax/crypto/Cipher;")
+                        method.UsesCipher = true;
+                    if (call.StartsWith("java/util/Base64", StringComparison.Ordinal) && call.IndexOf(".decode(", StringComparison.Ordinal) >= 0)
+                        method.UsesBase64 = true;
+                    if (call.StartsWith("java/util/zip/GZIPInputStream.", StringComparison.Ordinal) ||
+                        call.StartsWith("java/util/zip/Inflater.", StringComparison.Ordinal) ||
+                        call.StartsWith("java/util/zip/InflaterInputStream.", StringComparison.Ordinal))
+                        method.UsesCompression = true;
+                    if ((call.EndsWith(".defineClass([B)Ljava/lang/Class;", StringComparison.Ordinal) ||
+                         call.EndsWith(".defineClass([BII)Ljava/lang/Class;", StringComparison.Ordinal) ||
+                         call.EndsWith(".defineClass(Ljava/lang/String;[BII)Ljava/lang/Class;", StringComparison.Ordinal) ||
+                         call.EndsWith(".defineClass(Ljava/lang/String;[BIILjava/security/ProtectionDomain;)Ljava/lang/Class;", StringComparison.Ordinal)))
+                        method.DefinesClass = true;
+                }
+                previous = at;
+            }
+        }
+
         private static string NewInterfaceReceiver(byte[] code, int start, ClassSymbols symbols, BinaryReader reader,
             ref HashSet<int> joins, out int callOffset) {
             // Resolve a freshly constructed receiver, optionally stored and immediately reloaded.
@@ -6297,6 +6384,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 descriptor == "(Lnet/minecraft/client/gui/DrawContext;Lnet/minecraft/client/render/RenderTickCounter;)V" ||
                 descriptor == "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V";
             if (symbols.TraceEmbeddedPayload) ReadPayloadMethod(code, symbols, owner, name, method);
+            if (symbols.TraceRecovery) ReadRecoveryMethod(code, symbols, owner, name, method);
                         if (descriptor == "([I)Ljava/lang/String;" || descriptor == "([B)Ljava/lang/String;")
                 method.LabelDecoderKey = ReadXorLabelDecoder(code, symbols, descriptor);
             int previousOpcode = -1, previousConstant = -1, previousOffset = -1, offhandSwapCallOffset = -1;
@@ -7574,6 +7662,366 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 return result;
             }
 
+            public sealed class RecoveredEvidence {
+                public string Kind, Resource, Route, Transform, Failure;
+                public string[] Hits, Labels;
+                public int ClassCount;
+            }
+
+            public RecoveredEvidence[] InspectRecoveredPayloads(ZipArchive archive, string[] entrypoints) {
+                var results = new List<RecoveredEvidence>();
+                var reachable = ReachableRecoveryMethods(entrypoints);
+                bool loader = false, recoverTarget = false, xor = false, cipher = false, base64 = false, compressed = false, resourceRead = false;
+                string transform = null, route = null;
+                var resources = new HashSet<string>(StringComparer.Ordinal);
+                var keys = new List<byte[]>();
+                var strings = new List<string>();
+                foreach (var method in reachable) {
+                    if (method.DefinesClass) { loader = true; if (route == null) route = method.Name; }
+                    if (method.DecryptedClass || (method.DefinesClass && (method.ReadsResource || method.UsesXor || method.UsesBase64 || method.UsesCompression)))
+                        recoverTarget = true;
+                    xor |= method.UsesXor;
+                    cipher |= method.UsesCipher || method.DecryptedClass;
+                    base64 |= method.UsesBase64;
+                    compressed |= method.UsesCompression;
+                    resourceRead |= method.ReadsResource;
+                    if (!String.IsNullOrEmpty(method.CipherTransform) && transform == null) transform = method.CipherTransform;
+                    if (!String.IsNullOrEmpty(method.RecoveryResource)) resources.Add(method.RecoveryResource);
+                    if (!String.IsNullOrEmpty(method.PayloadResource)) resources.Add(method.PayloadResource);
+                    CollectLiteralKeys(method, keys);
+                    if (method.StringConstants != null) {
+                        strings.AddRange(method.StringConstants);
+                        foreach (string value in method.StringConstants) {
+                            string resource = value.StartsWith("/", StringComparison.Ordinal) ? value.Substring(1) : value;
+                            if (Regex.IsMatch(resource, @"^[A-Za-z0-9_./-]{1,255}$") &&
+                                !resource.Split('/').Any(part => part.Length == 0 || part == "." || part == "..") &&
+                                archive.GetEntry(resource) != null)
+                                resources.Add(resource);
+                        }
+                    }
+                }
+                foreach (var method in Methods.Values) CollectLiteralKeys(method, keys);
+                if (!loader && !HasUnreadClass(archive) && !xor && !cipher && !base64) return results.ToArray();
+                if (loader && route == null) route = "entrypoint";
+                var candidates = new List<KeyValuePair<string, byte[]>>();
+                foreach (string resource in resources) {
+                    byte[] bytes = ReadArchiveBytes(archive, resource, 8 * 1024 * 1024);
+                    if (bytes != null) candidates.Add(new KeyValuePair<string, byte[]>(resource, bytes));
+                }
+                foreach (var entry in archive.Entries) {
+                    if (!entry.FullName.EndsWith(".class", StringComparison.Ordinal) || entry.Length < 4 || entry.Length > 512 * 1024) continue;
+                    byte[] bytes = ReadArchiveBytes(archive, entry.FullName, 512 * 1024);
+                    if (bytes != null && !IsClassFile(bytes))
+                        candidates.Add(new KeyValuePair<string, byte[]>(entry.FullName, bytes));
+                }
+                int recovered = 0;
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var candidate in candidates) {
+                    if (recovered >= 8) break;
+                    if (!seen.Add(candidate.Key)) continue;
+                    string used;
+                    byte[][] classes = RecoverClassBytes(candidate.Value, keys, xor, cipher, base64, compressed, transform, strings, out used);
+                    if (classes == null || classes.Length == 0) continue;
+                    var evidence = AnalyzeRecoveredClasses(candidate.Key, route ?? candidate.Key, used, classes);
+                    results.Add(evidence);
+                    recovered++;
+                }
+                if (recoverTarget && recovered == 0) {
+                    results.Add(new RecoveredEvidence {
+                        Kind = "unresolved",
+                        Resource = resources.Count == 1 ? resources.First() : "class loader",
+                        Route = route ?? "entrypoint",
+                        Failure = cipher && keys.Count == 0 ? "Recovery needs a runtime key or an unsupported cipher setup." :
+                            "Encrypted class bytes could not be recovered from the archive."
+                    });
+                }
+                var labels = RecoverModuleLabels(reachable, keys, xor, cipher, base64, transform, strings, candidates);
+                if (labels.Length > 0) {
+                    results.Add(new RecoveredEvidence {
+                        Kind = "labels",
+                        Route = route ?? "entrypoint",
+                        Transform = labels[0].Contains("AES") ? "AES" : labels[0].Contains("Base64") ? "Base64" : "XOR",
+                        Labels = labels
+                    });
+                }
+                return results.ToArray();
+            }
+
+            private List<MethodActions> ReachableRecoveryMethods(string[] entrypoints) {
+                var entries = EntrypointMethods(entrypoints);
+                var pending = new Queue<KeyValuePair<MethodActions, int>>();
+                foreach (var method in Methods.Values) {
+                    if (method.ForgeEntry || entries.Contains(method.Name))
+                        pending.Enqueue(new KeyValuePair<MethodActions, int>(method, 0));
+                }
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                var reachable = new List<MethodActions>();
+                while (pending.Count > 0 && seen.Count < 512) {
+                    var next = pending.Dequeue();
+                    if (!seen.Add(next.Key.Key)) continue;
+                    reachable.Add(next.Key);
+                    if (next.Value >= 4 || next.Key.Calls == null) continue;
+                    foreach (string call in next.Key.Calls) {
+                        MethodActions child;
+                        if (Methods.TryGetValue(call, out child))
+                            pending.Enqueue(new KeyValuePair<MethodActions, int>(child, next.Value + 1));
+                    }
+                }
+                return reachable;
+            }
+
+            private static void CollectLiteralKeys(MethodActions method, List<byte[]> keys) {
+                if (method.LiteralByteFields != null) {
+                    foreach (var field in method.LiteralByteFields.Values) AddUniqueKey(keys, field);
+                }
+                if (method.LiteralByteArrays != null) {
+                    foreach (var key in method.LiteralByteArrays) AddUniqueKey(keys, key);
+                }
+            }
+
+            private static void AddUniqueKey(List<byte[]> keys, byte[] key) {
+                if (key == null || key.Length == 0 || keys.Count >= 16) return;
+                foreach (var existing in keys) {
+                    if (existing.Length == key.Length) {
+                        bool same = true;
+                        for (int i = 0; i < key.Length; i++) if (existing[i] != key[i]) { same = false; break; }
+                        if (same) return;
+                    }
+                }
+                keys.Add(key);
+            }
+
+            private static bool HasUnreadClass(ZipArchive archive) {
+                foreach (var entry in archive.Entries) {
+                    if (!entry.FullName.EndsWith(".class", StringComparison.Ordinal) || entry.Length < 4 || entry.Length > 512 * 1024) continue;
+                    try {
+                        using (var input = entry.Open()) {
+                            int b0 = input.ReadByte(), b1 = input.ReadByte(), b2 = input.ReadByte(), b3 = input.ReadByte();
+                            if (b0 != 0xCA || b1 != 0xFE || b2 != 0xBA || b3 != 0xBE) return true;
+                        }
+                    } catch (IOException) { return true; }
+                }
+                return false;
+            }
+
+            private static byte[] ReadArchiveBytes(ZipArchive archive, string name, int limit) {
+                var entries = archive.Entries.Where(candidate => candidate.FullName == name).Take(2).ToArray();
+                if (entries.Length != 1) return null;
+                var entry = entries[0];
+                if (entry.Length < 1 || entry.Length > limit) return null;
+                try {
+                    using (var input = new BinaryReader(entry.Open())) {
+                        byte[] bytes = input.ReadBytes((int)entry.Length + 1);
+                        return bytes.Length == entry.Length ? bytes : null;
+                    }
+                } catch (IOException) { return null; }
+            }
+
+            private static bool IsClassFile(byte[] bytes) {
+                return bytes != null && bytes.Length >= 8 && bytes[0] == 0xCA && bytes[1] == 0xFE && bytes[2] == 0xBA && bytes[3] == 0xBE;
+            }
+
+            private static byte[][] RecoverClassBytes(byte[] input, List<byte[]> keys, bool xor, bool cipher, bool base64,
+                bool compressed, string transform, List<string> strings, out string used) {
+                used = null;
+                byte[] current = input;
+                var decoded = TryDecodeBase64(current);
+                if (decoded != null) { current = decoded; used = "Base64"; }
+                var inflated = TryInflate(current);
+                if (inflated != null) { current = inflated; used = used == null ? "compressed" : used + ", compressed"; }
+                if (IsClassFile(current)) return new[] { current };
+                if (xor || keys.Count > 0) {
+                    foreach (var key in keys) {
+                        byte[] plain = XorBytes(current, key);
+                        var next = FinishClassBytes(plain, compressed);
+                        if (next != null) { used = key.Length == 1 ? "single-byte XOR" : "repeating-key XOR"; return next; }
+                    }
+                    if (xor && current.Length <= 512 * 1024) {
+                        for (int key = 1; key < 256; key++) {
+                            byte[] plain = XorBytes(current, new byte[] { (byte)key });
+                            if (!IsClassFile(plain)) continue;
+                            used = "single-byte XOR";
+                            return new[] { plain };
+                        }
+                    }
+                }
+                if (cipher) {
+                    foreach (var key in keys) {
+                        if (key.Length != 16 && key.Length != 24 && key.Length != 32) continue;
+                        foreach (var iv in keys) {
+                            if (iv.Length != 16) continue;
+                            byte[] plain = TryAes(current, key, iv, transform, true);
+                            var next = FinishClassBytes(plain, true);
+                            if (next != null) { used = "AES"; return next; }
+                        }
+                        byte[] ecb = TryAes(current, key, null, transform, false);
+                        var ecbClasses = FinishClassBytes(ecb, true);
+                        if (ecbClasses != null) { used = "AES"; return ecbClasses; }
+                    }
+                }
+                if (base64) {
+                    foreach (string text in strings) {
+                        byte[] decodedText = TryDecodeBase64(Encoding.ASCII.GetBytes(text));
+                        var next = FinishClassBytes(decodedText, true);
+                        if (next != null) { used = "Base64"; return next; }
+                    }
+                }
+                return null;
+            }
+
+            private static byte[][] FinishClassBytes(byte[] bytes, bool compressed) {
+                if (bytes == null) return null;
+                if (IsClassFile(bytes)) return new[] { bytes };
+                if (!compressed) return null;
+                byte[] inflated = TryInflate(bytes);
+                return IsClassFile(inflated) ? new[] { inflated } : null;
+            }
+
+            private static byte[] XorBytes(byte[] input, byte[] key) {
+                var output = new byte[input.Length];
+                for (int i = 0; i < input.Length; i++) output[i] = (byte)(input[i] ^ key[i % key.Length]);
+                return output;
+            }
+
+            private static byte[] TryDecodeBase64(byte[] input) {
+                if (input == null || input.Length < 8 || input.Length > 8 * 1024 * 1024) return null;
+                for (int i = 0; i < input.Length; i++) {
+                    byte b = input[i];
+                    if (!((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+                        b == '+' || b == '/' || b == '=' || b == '\r' || b == '\n')) return null;
+                }
+                try { return Convert.FromBase64String(Encoding.ASCII.GetString(input).Replace("\r", "").Replace("\n", "")); }
+                catch (FormatException) { return null; }
+            }
+
+            private static byte[] TryInflate(byte[] input) {
+                if (input == null || input.Length < 4) return null;
+                try {
+                    if (input[0] == 0x1F && input[1] == 0x8B) {
+                        using (var source = new MemoryStream(input, false))
+                        using (var gzip = new GZipStream(source, CompressionMode.Decompress))
+                            return ReadLimited(gzip, 8 * 1024 * 1024);
+                    }
+                    if ((input[0] & 0x0F) == 8) {
+                        using (var source = new MemoryStream(input, 2, input.Length - 2, false))
+                        using (var deflate = new DeflateStream(source, CompressionMode.Decompress))
+                            return ReadLimited(deflate, 8 * 1024 * 1024);
+                    }
+                } catch (InvalidDataException) { return null; }
+                catch (IOException) { return null; }
+                catch (Exception) { return null; }
+                return null;
+            }
+
+            private static byte[] ReadLimited(Stream input, int limit) {
+                using (var output = new MemoryStream()) {
+                    var buffer = new byte[8192];
+                    int read;
+                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0) {
+                        if (output.Length + read > limit) return null;
+                        output.Write(buffer, 0, read);
+                    }
+                    return output.ToArray();
+                }
+            }
+
+            private static byte[] TryAes(byte[] input, byte[] key, byte[] iv, string transform, bool cbc) {
+                if (input == null || input.Length < 16 || input.Length % 16 != 0) return null;
+                try {
+                    using (var aes = Aes.Create()) {
+                        aes.Key = key;
+                        aes.Mode = cbc ? CipherMode.CBC : CipherMode.ECB;
+                        aes.Padding = transform != null && transform.IndexOf("NoPadding", StringComparison.OrdinalIgnoreCase) >= 0
+                            ? PaddingMode.None : PaddingMode.PKCS7;
+                        if (cbc) aes.IV = iv;
+                        using (var decryptor = aes.CreateDecryptor())
+                            return decryptor.TransformFinalBlock(input, 0, input.Length);
+                    }
+                } catch (CryptographicException) { return null; }
+            }
+
+            private static RecoveredEvidence AnalyzeRecoveredClasses(string resource, string route, string transform, byte[][] classes) {
+                var result = new RecoveredEvidence {
+                    Kind = "classes", Resource = resource, Route = route, Transform = transform,
+                    ClassCount = classes.Length, Hits = new string[0]
+                };
+                try {
+                    using (var pack = new MemoryStream()) {
+                        using (var embedded = new ZipArchive(pack, ZipArchiveMode.Create, true)) {
+                            for (int i = 0; i < classes.Length; i++) {
+                                string path = "recovered/" + i.ToString() + ".class";
+                                using (var target = embedded.CreateEntry(path, CompressionLevel.NoCompression).Open())
+                                    target.Write(classes[i], 0, classes[i].Length);
+                            }
+                        }
+                        pack.Position = 0;
+                        using (var embedded = new ZipArchive(pack, ZipArchiveMode.Read, true))
+                            result.Hits = AnalyzeCombatCode(embedded).Hits;
+                    }
+                } catch (IOException) { result.Failure = "Recovered classes could not be inspected."; }
+                catch (InvalidDataException) { result.Failure = "Recovered classes could not be inspected."; }
+                return result;
+            }
+
+            private string[] RecoverModuleLabels(List<MethodActions> reachable, List<byte[]> keys, bool xor, bool cipher,
+                bool base64, string transform, List<string> strings, List<KeyValuePair<string, byte[]>> candidates) {
+                var labels = new List<string>();
+                MethodActions owner = reachable.Count > 0 ? reachable[0] : null;
+                foreach (var method in reachable) {
+                    if (method.LiteralByteArrays == null && method.LiteralByteFields == null) continue;
+                    var blobs = new List<byte[]>();
+                    if (method.LiteralByteArrays != null) blobs.AddRange(method.LiteralByteArrays);
+                    if (method.LiteralByteFields != null) blobs.AddRange(method.LiteralByteFields.Values);
+                    foreach (var blob in blobs) {
+                        if (blob.Length < 4 || blob.Length > 64) continue;
+                        TryAddRecoveredLabel(labels, blob, method, keys, xor, cipher, base64, transform);
+                    }
+                }
+                if (owner != null) {
+                    foreach (var candidate in candidates) {
+                        if (candidate.Value.Length < 4 || candidate.Value.Length > 256) continue;
+                        TryAddRecoveredLabel(labels, candidate.Value, owner, keys, xor, cipher, base64, transform);
+                    }
+                }
+                if (base64 || cipher) {
+                    foreach (string text in strings) {
+                        if (text.Length < 8 || text.Length > 128) continue;
+                        byte[] decoded = TryDecodeBase64(Encoding.ASCII.GetBytes(text));
+                        if (decoded == null) continue;
+                        if (owner != null) TryAddRecoveredLabel(labels, decoded, owner, keys, xor, cipher, false, transform);
+                    }
+                }
+                return labels.ToArray();
+            }
+
+            private static void TryAddRecoveredLabel(List<string> labels, byte[] blob, MethodActions method, List<byte[]> keys,
+                bool xor, bool cipher, bool base64, string transform) {
+                if (labels.Count >= 12) return;
+                Action<byte[], string> consider = (plain, kind) => {
+                    if (plain == null) return;
+                    string text;
+                    try { text = Encoding.UTF8.GetString(plain); } catch (ArgumentException) { return; }
+                    string key = NormalizeModuleLabel(text);
+                    if (key == null) return;
+                    string row = text + " [" + method.Name + ", " + kind + "]";
+                    if (!labels.Contains(row)) labels.Add(row);
+                };
+                consider(blob, "literal bytes");
+                if (xor || keys.Count > 0) {
+                    foreach (var key in keys) consider(XorBytes(blob, key), key.Length == 1 ? "single-byte XOR" : "repeating-key XOR");
+                }
+                if (cipher) {
+                    foreach (var key in keys) {
+                        if (key.Length != 16 && key.Length != 24 && key.Length != 32) continue;
+                        foreach (var iv in keys) {
+                            if (iv.Length != 16) continue;
+                            consider(TryAes(blob, key, iv, transform, true), "AES");
+                        }
+                    }
+                }
+                if (base64) consider(TryDecodeBase64(blob), "Base64");
+            }
+
             public string[] FindLoaderBehavior(string[] entrypoints) {
                 var hits = new List<string>();
                 if (!System.Linq.Enumerable.Any(Methods.Values, method => method.DecryptedClass)) return hits.ToArray();
@@ -7727,7 +8175,10 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     using (var input = new BinaryReader(entry.Open())) content = input.ReadBytes((int)entry.Length + 1);
                     if (content.Length != entry.Length) throw new InvalidDataException("Class length mismatch.");
                     using (var reader = new BinaryReader(new MemoryStream(content, false))) {
-                        if (Short(reader) != 0xCAFE || Short(reader) != 0xBABE) continue;
+                        if (Short(reader) != 0xCAFE || Short(reader) != 0xBABE) {
+                            hits.Add("UNREADCLASS|" + path + "|");
+                            continue;
+                        }
                         Skip(reader, 4);
                         int count = Short(reader);
                         var text = new string[count];
@@ -7869,6 +8320,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             symbols.TraceClassDefinition = Array.IndexOf(text, "javax/crypto/Cipher") >= 0 && Array.IndexOf(text, "defineClass") >= 0;
                             symbols.TraceEmbeddedPayload = Array.IndexOf(text, "java/lang/invoke/MethodHandles$Lookup") >= 0 &&
                                 Array.IndexOf(text, "defineClass") >= 0 && Array.IndexOf(text, "getResourceAsStream") >= 0;
+                            symbols.TraceRecovery = true;
                             ReadClassMethods(reader, symbols, path, methods, tickTargets, parsedOwners, stringFindings, stringContext);
                         }
                         else methodLimit = true;
@@ -8469,6 +8921,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
     $nestedInspected = 0
     $codeLabels = @{
         STRINGCONSTRUCTION = 'Possible opaque string construction (low confidence)'
+        UNREADCLASS = 'Class file is not readable Java bytecode'
         REBUILT = 'Rebuilt client behavior match (two methods, review evidence)'
         CRYSTALCOMBAT = 'Bytecode behavior: crystal targeting with automatic use and attack from a client tick'
         CRYSTALPLACE = 'Bytecode behavior: end crystal item check and targeted block interaction from a client tick'
@@ -10547,6 +11000,10 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $path"); continue }
                         if ($kind -eq 'METHODLIMIT') { $issues.Add("Method behavior inspection limit reached: $path"); continue }
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
+                        if ($kind -eq 'UNREADCLASS') {
+                            $review.Add("Class file is not readable Java bytecode | $class | $path")
+                            continue
+                        }
                         if ($kind -eq 'STRINGARRAYINFO') {
                             if ($InspectJar) {
                                 $note = "$class | $method" -replace '[\p{C}]', ' '
@@ -10570,7 +11027,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
                         $classEvidence = "$label | $class$routine"
                         $codeReview.Add("$classEvidence | $path")
-                        if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -notin 'REBUILT','STRINGCONSTRUCTION') {
+                        if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -notin 'REBUILT','STRINGCONSTRUCTION','UNREADCLASS') {
                             $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority; Evidence = $classEvidence })
                         }
@@ -10667,6 +11124,39 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         $class,$route = $hit -split '\|',2
                         $safeEvidence = "$class [$route]" -replace '[\p{C}|]', '_'
                         $codeReview.Add("Bytecode behavior: mod entrypoint reaches decrypted class definition | $safeEvidence | $path")
+                    }
+                    foreach ($recovered in $combatAnalysis.InspectRecoveredPayloads($archive,[string[]]$entrypoints)) {
+                        $resource = $recovered.Resource -replace '[\p{C}|]', '_'
+                        $route = $recovered.Route -replace '[\p{C}|]', '_'
+                        $transform = $recovered.Transform -replace '[\p{C}|]', '_'
+                        if ($recovered.Kind -eq 'unresolved') {
+                            $issues.Add("Encrypted class recovery incomplete: $path > $resource ($($recovered.Failure))")
+                            $codeReview.Add("Bytecode behavior: mod entrypoint reaches an encrypted class loader | $resource [$route] | $path")
+                            continue
+                        }
+                        if ($recovered.Kind -eq 'labels') {
+                            foreach ($label in $recovered.Labels) {
+                                $safeLabel = $label -replace '[\x00-\x1f|]', '_'
+                                $review.Add("Related module labels | $safeLabel | $path")
+                            }
+                            continue
+                        }
+                        $codeReview.Add("Bytecode behavior: recovered encrypted classes | $resource [$route, $transform] | $path")
+                        if ($recovered.Failure) {
+                            $issues.Add("Encrypted class recovery incomplete: $path > $resource ($($recovered.Failure))")
+                            continue
+                        }
+                        foreach ($hit in $recovered.Hits) {
+                            $kind,$class,$method = $hit.Split('|',3)
+                            if ($kind -in 'LIMIT','SKIP','METHODLIMIT','UNREADCLASS') {
+                                $issues.Add("Encrypted class recovery incomplete: $path > $resource ($kind)")
+                                continue
+                            }
+                            $label = $codeLabels[$kind]
+                            if ($label -notlike 'Bytecode behavior:*') { continue }
+                            $location = "$class [$method]" -replace '[\p{C}|]', '_'
+                            $codeReview.Add("$label | Recovered $resource > $location | $path")
+                        }
                     }
                     foreach ($payload in $combatAnalysis.InspectEmbeddedPayloads($archive,[string[]]$entrypoints)) {
                         $resource = $payload.Resource
@@ -11141,6 +11631,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Bytecode behavior: totem checks in code connected' { 'A tick method calls the offhand swap button and reaches helper code that checks totems and the offhand. The source item still needs review.'; break }
             '^Bytecode behavior: mod entrypoint reaches decrypted class definition' { 'A recognized mod entrypoint reaches a method that feeds a decrypted byte array to Java class definition. The report shows a static loader capability for review.'; break }
             '^Bytecode behavior: mod entrypoint loads classes from an embedded resource' { 'A mod entrypoint reaches code that reads a resource and defines classes. The report lists verified behavior from recovered classes separately.'; break }
+            '^Bytecode behavior: recovered encrypted classes' { 'The scanner recovered class bytes from an archive resource or unreadable class entry using a key or transform stored in the same archive. Behavior findings from those classes are listed separately.'; break }
+            '^Bytecode behavior: mod entrypoint reaches an encrypted class loader' { 'A mod entrypoint reaches a class loader whose payload could not be recovered from the archive. The key may exist only at runtime.'; break }
+            '^Class file is not readable Java bytecode$' { 'A .class entry does not start with a Java class header. The bytes may be encrypted or otherwise unreadable.'; break }
             ' \(embedded class fingerprint\)$' { 'The recovered class names and bytes match the inspected sample. The outer JAR or its resources can differ.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
@@ -13213,7 +13706,7 @@ namespace RainCheck {
     $folderChecks = @($configuredFolderChecks | Sort-Object -Unique)
     $bundleIssuesByFile = @{}
     foreach ($issue in $scanIssues) {
-        if ($issue -match '^(?<reason>(?:Loader-declared|Bundled) (?:archive [^:]+|bytecode inspection incomplete)|Duplicate metadata inspection limit reached|Archive inspection skipped above [^:]+|Bytecode inspection limit reached|Method behavior inspection limit reached|Class data could not be inspected|Embedded class inspection incomplete|File could not be inspected): (?<file>[^>]+?)(?: > (?<entry>.+))?$') {
+        if ($issue -match '^(?<reason>(?:Loader-declared|Bundled) (?:archive [^:]+|bytecode inspection incomplete)|Duplicate metadata inspection limit reached|Archive inspection skipped above [^:]+|Bytecode inspection limit reached|Method behavior inspection limit reached|Class data could not be inspected|Embedded class inspection incomplete|Encrypted class recovery incomplete|File could not be inspected): (?<file>[^>]+?)(?: > (?<entry>.+))?$') {
             $path = $Matches.file
             if ($Matches.reason -eq 'File could not be inspected' -and -not ($files[$path].Inspect -or $files[$path].ProbeClasses)) { continue }
             if (-not $bundleIssuesByFile.ContainsKey($path)) { $bundleIssuesByFile[$path] = [Collections.Generic.List[string]]::new() }
@@ -13639,6 +14132,8 @@ namespace RainCheck {
                 '^code overrides the item-use sprint restriction' { 'Possible NoSlow (sprint restriction)', 'A mixin replaces the item-use sprint restriction with false.'; break }
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
+                '^recovered encrypted classes' { 'Recovered encrypted classes (review)', 'Class bytes were recovered from the archive with a stored key or transform. Behavior findings below identify specific actions when available.'; break }
+                '^mod entrypoint reaches an encrypted class loader' { 'Encrypted class loader (review)', 'The mod entrypoint reaches a class loader whose payload could not be recovered from the archive.'; break }
                 '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }
             }
             if (-not $result -or $classified.Contains($result[0])) { continue }

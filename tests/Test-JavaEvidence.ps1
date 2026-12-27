@@ -590,6 +590,74 @@ public class OrdinaryLoader extends ClassLoader {
     }
 }
 '@
+    'XorLoaderFixture.java' = @'
+public class XorLoaderFixture extends ClassLoader {
+    static final byte[] KEY = new byte[] { 90, 60, 17 };
+    public void onInitializeClient() throws Exception {
+        byte[] data = getClass().getResourceAsStream("/payload.bin").readAllBytes();
+        for (int i = 0; i < data.length; i++) data[i] ^= KEY[i % KEY.length];
+        defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'AesLoaderFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class AesLoaderFixture extends ClassLoader {
+    static final byte[] KEY = new byte[] { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY, "AES"), new IvParameterSpec(IV));
+        byte[] data = cipher.doFinal(getClass().getResourceAsStream("/payload.bin").readAllBytes());
+        defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'RuntimeKeyLoaderFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class RuntimeKeyLoaderFixture extends ClassLoader {
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        inspect(System.getenv("RAIN_CHECK_FIXTURE_KEY").getBytes("UTF-8"));
+    }
+    private Class<?> inspect(byte[] key) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(IV));
+        byte[] data = cipher.doFinal(getClass().getResourceAsStream("/payload.bin").readAllBytes());
+        return defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'AesLabelFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class AesLabelFixture {
+    static final byte[] KEY = new byte[] { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        register(decode("/killaura.bin"));
+        register(decode("/autocrystal.bin"));
+    }
+    static String decode(String resource) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY, "AES"), new IvParameterSpec(IV));
+        return new String(cipher.doFinal(AesLabelFixture.class.getResourceAsStream(resource).readAllBytes()), "UTF-8");
+    }
+    static void register(String label) {}
+}
+'@
+    'ImageFixture.java' = @'
+public class ImageFixture {
+    public void onInitializeClient() throws Exception {
+        getClass().getResourceAsStream("/icon.png").readAllBytes();
+    }
+}
+'@
 }
 
 $sources = foreach ($entry in $java.GetEnumerator()) {
@@ -1386,6 +1454,98 @@ if (-not $discoveryReport.Contains($disabledPath) -or
     $discoveryReport -notmatch 'FDPClient' -or
     $discoveryReport -notmatch 'KAMI Blue') {
     throw "Renamed, disabled, or class-identified archives were missed. $discoveryReport"
+}
+
+function Add-ArchiveBytes($Archive, [string]$Name, [byte[]]$Bytes) {
+    $entry = $Archive.CreateEntry($Name)
+    $stream = $entry.Open()
+    try { $stream.Write($Bytes, 0, $Bytes.Length) } finally { $stream.Dispose() }
+}
+function Protect-Xor([byte[]]$Bytes, [byte[]]$Key) {
+    $copy = [byte[]]$Bytes.Clone()
+    for ($i = 0; $i -lt $copy.Length; $i++) { $copy[$i] = $copy[$i] -bxor $Key[$i % $Key.Length] }
+    $copy
+}
+function Protect-Aes([byte[]]$Bytes, [byte[]]$Key, [byte[]]$IV) {
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = $Key
+        $aes.IV = $IV
+        $aes.Mode = [Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [Security.Cryptography.PaddingMode]::PKCS7
+        $encryptor = $aes.CreateEncryptor()
+        try { $encryptor.TransformFinalBlock($Bytes, 0, $Bytes.Length) } finally { $encryptor.Dispose() }
+    } finally { $aes.Dispose() }
+}
+function New-RecoveryArchive([string]$Name, [string]$Class, [hashtable]$Resources) {
+    $path = Join-Path $workspace $Name
+    $archive = [IO.Compression.ZipFile]::Open($path, 'Create')
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $classes "$Class.class"), "$Class.class")
+        $metadata = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
+        try { $metadata.Write((@{ id = ($Class.ToLowerInvariant()); entrypoints = @{ client = @($Class) } } | ConvertTo-Json -Depth 4 -Compress)) }
+        finally { $metadata.Dispose() }
+        foreach ($resource in $Resources.GetEnumerator()) { Add-ArchiveBytes $archive $resource.Key $resource.Value }
+    } finally { $archive.Dispose() }
+    $path
+}
+function Get-RecoveryReport([string]$Jar) {
+    $output = Join-Path $workspace ([IO.Path]::GetFileNameWithoutExtension($Jar) + '-recovery')
+    & $scanner -Combined -Offline -InspectJar $Jar -DownloadsDirectory $output | Out-Null
+    Get-Content -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection') -Raw
+}
+
+$plainClass = [IO.File]::ReadAllBytes((Join-Path $classes 'TracedAttack.class'))
+$xorKey = [byte[]](90, 60, 17)
+$aesKey = [byte[]](1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)
+$aesIv = [byte[]](16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1)
+$unreadJar = Join-Path $workspace 'unread-class.jar'
+$unreadArchive = [IO.Compression.ZipFile]::Open($unreadJar, 'Create')
+try { Add-ArchiveBytes $unreadArchive 'Hidden.class' (Protect-Xor $plainClass $xorKey) }
+finally { $unreadArchive.Dispose() }
+$unreadReport = Get-RecoveryReport $unreadJar
+if ($unreadReport -notmatch 'Class file is not readable Java bytecode \| Hidden\.class') {
+    throw "An unreadable class entry was skipped. $unreadReport"
+}
+
+$xorJar = New-RecoveryArchive 'xor-loader.jar' 'XorLoaderFixture' @{ 'payload.bin' = (Protect-Xor $plainClass $xorKey) }
+$xorReport = Get-RecoveryReport $xorJar
+if ($xorReport -notmatch 'recovered encrypted classes \| payload\.bin' -or
+    $xorReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin') {
+    throw "XOR class recovery missed the embedded combat class. $xorReport"
+}
+
+$aesJar = New-RecoveryArchive 'aes-loader.jar' 'AesLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
+$aesReport = Get-RecoveryReport $aesJar
+if ($aesReport -notmatch 'recovered encrypted classes \| payload\.bin \[.*AES' -or
+    $aesReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin') {
+    throw "AES class recovery missed the embedded combat class. $aesReport"
+}
+
+$runtimeJar = New-RecoveryArchive 'runtime-loader.jar' 'RuntimeKeyLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
+$runtimeReport = Get-RecoveryReport $runtimeJar
+if ($runtimeReport -notmatch 'encrypted class loader' -or
+    $runtimeReport -notmatch 'Encrypted class recovery incomplete' -or
+    $runtimeReport -match 'entity from a hit result flows into an attack') {
+    throw "A runtime-key loader was treated as recovered or left unreported. $runtimeReport"
+}
+
+$labelJar = New-RecoveryArchive 'aes-labels.jar' 'AesLabelFixture' @{
+    'killaura.bin' = (Protect-Aes ([Text.Encoding]::UTF8.GetBytes('KillAura')) $aesKey $aesIv)
+    'autocrystal.bin' = (Protect-Aes ([Text.Encoding]::UTF8.GetBytes('AutoCrystal')) $aesKey $aesIv)
+}
+$labelReport = Get-RecoveryReport $labelJar
+if ($labelReport -notmatch 'Related module labels \| KillAura \[' -or
+    $labelReport -notmatch 'Related module labels \| AutoCrystal \[') {
+    throw "AES module labels were not recovered. $labelReport"
+}
+
+$imageJar = New-RecoveryArchive 'image-only.jar' 'ImageFixture' @{
+    'icon.png' = [byte[]](137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82)
+}
+$imageReport = Get-RecoveryReport $imageJar
+if ($imageReport -match 'recovered encrypted classes|encrypted class loader|Class file is not readable Java bytecode|Related module labels') {
+    throw "An ordinary image resource was treated as an encrypted payload. $imageReport"
 }
 
 'PASS: copied ban logs, interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
