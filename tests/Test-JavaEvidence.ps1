@@ -590,6 +590,74 @@ public class OrdinaryLoader extends ClassLoader {
     }
 }
 '@
+    'XorLoaderFixture.java' = @'
+public class XorLoaderFixture extends ClassLoader {
+    static final byte[] KEY = new byte[] { 90, 60, 17 };
+    public void onInitializeClient() throws Exception {
+        byte[] data = getClass().getResourceAsStream("/payload.bin").readAllBytes();
+        for (int i = 0; i < data.length; i++) data[i] ^= KEY[i % KEY.length];
+        defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'AesLoaderFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class AesLoaderFixture extends ClassLoader {
+    static final byte[] KEY = new byte[] { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY, "AES"), new IvParameterSpec(IV));
+        byte[] data = cipher.doFinal(getClass().getResourceAsStream("/payload.bin").readAllBytes());
+        defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'RuntimeKeyLoaderFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class RuntimeKeyLoaderFixture extends ClassLoader {
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        inspect(System.getenv("RAIN_CHECK_FIXTURE_KEY").getBytes("UTF-8"));
+    }
+    private Class<?> inspect(byte[] key) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(key, "AES"), new IvParameterSpec(IV));
+        byte[] data = cipher.doFinal(getClass().getResourceAsStream("/payload.bin").readAllBytes());
+        return defineClass("TracedAttack", data, 0, data.length);
+    }
+}
+'@
+    'AesLabelFixture.java' = @'
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+public class AesLabelFixture {
+    static final byte[] KEY = new byte[] { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    static final byte[] IV = new byte[] { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    public void onInitializeClient() throws Exception {
+        register(decode("/killaura.bin"));
+        register(decode("/autocrystal.bin"));
+    }
+    static String decode(String resource) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/CBC/PKCS5Padding");
+        cipher.init(Cipher.DECRYPT_MODE, new SecretKeySpec(KEY, "AES"), new IvParameterSpec(IV));
+        return new String(cipher.doFinal(AesLabelFixture.class.getResourceAsStream(resource).readAllBytes()), "UTF-8");
+    }
+    static void register(String label) {}
+}
+'@
+    'ImageFixture.java' = @'
+public class ImageFixture {
+    public void onInitializeClient() throws Exception {
+        getClass().getResourceAsStream("/icon.png").readAllBytes();
+    }
+}
+'@
 }
 
 $sources = foreach ($entry in $java.GetEnumerator()) {
@@ -890,7 +958,8 @@ if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains('Loaded in current instance') -or
     -not $html.Contains('JVM loaded class TracedAttack') -or
     -not $html.Contains('aria-label="Filter findings"') -or
-    -not $html.Contains('Why it matched') -or
+    -not $html.Contains('<h3>Cheat evidence</h3>') -or
+    -not $html.Contains('<h3>Launch and execution</h3>') -or
     -not $html.Contains('<h3>Evidence summary</h3>') -or
     -not $html.Contains('Match use: Unverified by this file finding.') -or
     -not $html.Contains('Copy finding') -or
@@ -926,7 +995,7 @@ if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|Ci
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
-$currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt)').Value
+$currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt|^Launch evidence|^Live process evidence|^Minecraft session evidence|^Native file review)').Value
 $linkedSection,$folderSection = $currentSection -split '(?m)^In the running instance mod folder \(load unverified\)\r?\n',2
 if ($currentSection -notmatch 'jvm-only\.jar' -or $currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
     $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
@@ -1355,6 +1424,159 @@ if ($banLog -notmatch '3 ban messages across 3 logs checked' -or
     throw "Ban copies were not merged correctly across roots, or separate account and retry records were lost. $banLog"
 }
 $banFixtureRoots = $null
+
+$discoveryGame = Join-Path $workspace 'Discovery instance'
+$discoveryMods = Join-Path $discoveryGame 'mods'
+$discoveryDownloads = Join-Path $workspace 'Discovery downloads'
+foreach ($directory in @((Join-Path $discoveryGame 'logs'), $discoveryMods, $discoveryDownloads)) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+$disabledSource = New-FixtureArchive 'discovery-source.jar' 'TracedAttack' 'discovery-fixture'
+$disabledPath = Join-Path $discoveryMods 'notes.jar.disabled'
+Move-Item -LiteralPath $disabledSource -Destination $disabledPath
+$loosePath = Join-Path $discoveryDownloads 'quarterly-notes.jar'
+Copy-Item -LiteralPath $disabledPath -Destination $loosePath
+$identityJar = Join-Path $discoveryMods 'identity-notes.jar'
+$identityArchive = [IO.Compression.ZipFile]::Open($identityJar, 'Create')
+try {
+    foreach ($entryName in 'net/ccbluex/liquidbounce/FDPClient.class','org/kamiblue/client/KamiMod.class') {
+        $entry = $identityArchive.CreateEntry($entryName)
+        $bytes = [Text.Encoding]::ASCII.GetBytes('fixture')
+        $stream = $entry.Open()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+} finally { $identityArchive.Dispose() }
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $discoveryDownloads | Out-Null
+$discoveryReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $discoveryDownloads)
+if (-not $discoveryReport.Contains($disabledPath) -or
+    -not $discoveryReport.Contains($loosePath) -or
+    -not $discoveryReport.Contains($identityJar) -or
+    $discoveryReport -notmatch 'entity from a hit result flows into an attack' -or
+    $discoveryReport -notmatch 'FDPClient' -or
+    $discoveryReport -notmatch 'KAMI Blue') {
+    throw "Renamed, disabled, or class-identified archives were missed. $discoveryReport"
+}
+
+function Add-ArchiveBytes($Archive, [string]$Name, [byte[]]$Bytes) {
+    $entry = $Archive.CreateEntry($Name)
+    $stream = $entry.Open()
+    try { $stream.Write($Bytes, 0, $Bytes.Length) } finally { $stream.Dispose() }
+}
+function Protect-Xor([byte[]]$Bytes, [byte[]]$Key) {
+    $copy = [byte[]]$Bytes.Clone()
+    for ($i = 0; $i -lt $copy.Length; $i++) { $copy[$i] = $copy[$i] -bxor $Key[$i % $Key.Length] }
+    $copy
+}
+function Protect-Aes([byte[]]$Bytes, [byte[]]$Key, [byte[]]$IV) {
+    $aes = [Security.Cryptography.Aes]::Create()
+    try {
+        $aes.Key = $Key
+        $aes.IV = $IV
+        $aes.Mode = [Security.Cryptography.CipherMode]::CBC
+        $aes.Padding = [Security.Cryptography.PaddingMode]::PKCS7
+        $encryptor = $aes.CreateEncryptor()
+        try { $encryptor.TransformFinalBlock($Bytes, 0, $Bytes.Length) } finally { $encryptor.Dispose() }
+    } finally { $aes.Dispose() }
+}
+function New-RecoveryArchive([string]$Name, [string]$Class, [hashtable]$Resources) {
+    $path = Join-Path $workspace $Name
+    $archive = [IO.Compression.ZipFile]::Open($path, 'Create')
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $classes "$Class.class"), "$Class.class")
+        $metadata = [IO.StreamWriter]::new($archive.CreateEntry('fabric.mod.json').Open())
+        try { $metadata.Write((@{ id = ($Class.ToLowerInvariant()); entrypoints = @{ client = @($Class) } } | ConvertTo-Json -Depth 4 -Compress)) }
+        finally { $metadata.Dispose() }
+        foreach ($resource in $Resources.GetEnumerator()) { Add-ArchiveBytes $archive $resource.Key $resource.Value }
+    } finally { $archive.Dispose() }
+    $path
+}
+function Get-RecoveryReport([string]$Jar) {
+    $output = Join-Path $workspace ([IO.Path]::GetFileNameWithoutExtension($Jar) + '-recovery')
+    & $scanner -Combined -Offline -InspectJar $Jar -DownloadsDirectory $output | Out-Null
+    Get-Content -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection') -Raw
+}
+
+$plainClass = [IO.File]::ReadAllBytes((Join-Path $classes 'TracedAttack.class'))
+$xorKey = [byte[]](90, 60, 17)
+$aesKey = [byte[]](1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16)
+$aesIv = [byte[]](16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1)
+$unreadJar = Join-Path $workspace 'unread-class.jar'
+$unreadArchive = [IO.Compression.ZipFile]::Open($unreadJar, 'Create')
+try { Add-ArchiveBytes $unreadArchive 'Hidden.class' (Protect-Xor $plainClass $xorKey) }
+finally { $unreadArchive.Dispose() }
+$unreadReport = Get-RecoveryReport $unreadJar
+if ($unreadReport -notmatch 'Class file is not readable Java bytecode \| Hidden\.class') {
+    throw "An unreadable class entry was skipped. $unreadReport"
+}
+$unreadGame = Join-Path $workspace 'Unread Instance'
+$unreadMods = Join-Path $unreadGame 'mods'
+$unreadDownloads = Join-Path $workspace 'Unread Downloads'
+foreach ($directory in @($unreadMods,$unreadDownloads,(Join-Path $unreadGame 'logs'))) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+Copy-Item -LiteralPath $unreadJar -Destination (Join-Path $unreadMods 'unread-class.jar')
+& $scanner -Combined -Offline -MinecraftDirectory $unreadGame -DownloadsDirectory $unreadDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+$unreadFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $unreadDownloads) -Raw
+if ($unreadFindingReport -notmatch 'A \.class entry does not start with a Java class header' -or
+    $unreadFindingReport -match 'Class file is not readable Java bytecode \(code indicator\)' -or
+    $unreadFindingReport -match 'A class path, package, or entrypoint matches a catalog rule') {
+    throw "An unreadable class used the catalog explanation. $unreadFindingReport"
+}
+
+$xorJar = New-RecoveryArchive 'xor-loader.jar' 'XorLoaderFixture' @{ 'payload.bin' = (Protect-Xor $plainClass $xorKey) }
+$xorReport = Get-RecoveryReport $xorJar
+if ($xorReport -notmatch 'recovered encrypted classes \| payload\.bin' -or
+    $xorReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin > TracedAttack\.class') {
+    throw "XOR class recovery missed the embedded combat class. $xorReport"
+}
+
+$aesJar = New-RecoveryArchive 'aes-loader.jar' 'AesLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
+$aesReport = Get-RecoveryReport $aesJar
+if ($aesReport -notmatch 'recovered encrypted classes \| payload\.bin \[.*AES' -or
+    $aesReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin > TracedAttack\.class') {
+    throw "AES class recovery missed the embedded combat class. $aesReport"
+}
+$xorGame = Join-Path $workspace 'Xor Instance'
+$xorMods = Join-Path $xorGame 'mods'
+$xorDownloads = Join-Path $workspace 'Xor Downloads'
+foreach ($directory in @($xorMods,$xorDownloads,(Join-Path $xorGame 'logs'))) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+Copy-Item -LiteralPath $xorJar -Destination (Join-Path $xorMods 'xor-loader.jar')
+& $scanner -Combined -Offline -MinecraftDirectory $xorGame -DownloadsDirectory $xorDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+$xorFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $xorDownloads) -Raw
+$xorFinding = [regex]::Match($xorFindingReport,'(?ms)^F\d+ \| xor-loader\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+if ($xorFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+    $xorFinding -match '(?m)^  Suspected cheat:.*Recovered encrypted classes' -or
+    $xorFinding -notmatch 'TracedAttack\.class') {
+    throw "Recovered XOR classes were labeled as the cheat type or lost the class name. $xorFinding"
+}
+
+$runtimeJar = New-RecoveryArchive 'runtime-loader.jar' 'RuntimeKeyLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
+$runtimeReport = Get-RecoveryReport $runtimeJar
+if ($runtimeReport -notmatch 'encrypted class loader' -or
+    $runtimeReport -notmatch 'Encrypted class recovery incomplete' -or
+    $runtimeReport -match 'entity from a hit result flows into an attack') {
+    throw "A runtime-key loader was treated as recovered or left unreported. $runtimeReport"
+}
+
+$labelJar = New-RecoveryArchive 'aes-labels.jar' 'AesLabelFixture' @{
+    'killaura.bin' = (Protect-Aes ([Text.Encoding]::UTF8.GetBytes('KillAura')) $aesKey $aesIv)
+    'autocrystal.bin' = (Protect-Aes ([Text.Encoding]::UTF8.GetBytes('AutoCrystal')) $aesKey $aesIv)
+}
+$labelReport = Get-RecoveryReport $labelJar
+if ($labelReport -notmatch 'Related module labels \| KillAura \[' -or
+    $labelReport -notmatch 'Related module labels \| AutoCrystal \[') {
+    throw "AES module labels were not recovered. $labelReport"
+}
+
+$imageJar = New-RecoveryArchive 'image-only.jar' 'ImageFixture' @{
+    'icon.png' = [byte[]](137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82)
+}
+$imageReport = Get-RecoveryReport $imageJar
+if ($imageReport -match 'recovered encrypted classes|encrypted class loader|Class file is not readable Java bytecode|Related module labels') {
+    throw "An ordinary image resource was treated as an encrypted payload. $imageReport"
+}
 
 'PASS: copied ban logs, interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
 } finally {
