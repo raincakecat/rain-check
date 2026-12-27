@@ -457,7 +457,7 @@ try {
     if ($timelineCsv.Event -notcontains 'Scheduled task created' -or $timelineCsv.Event -notcontains 'BAM registry value deleted' -or
         $timelineCsv[0].TimestampUtc -notmatch 'Z$') { throw 'The optional timeline CSV lost source events or UTC timestamps.' }
     $excerpt = [regex]::Match($report,'(?s)Ticket excerpt.*?(?=\r?\nMinecraft accounts)').Value
-    $overlap = [regex]::Match($report,'(?s)Process overlap in the test window.*?(?=\r?\nWindows history)').Value
+    $overlap = [regex]::Match($report,'(?ms)^Process overlap in the test window\r?\n.*?(?=^Windows history|^Ticket excerpt|^Minecraft accounts|^Launch evidence|^Live process evidence|^Minecraft session evidence)').Value
     foreach ($value in 'F001','Overlapped Minecraft','Session overlap unknown') {
     if (-not $excerpt.Contains($value)) { throw "Missing ticket evidence $value. Fixture: $workspace" }
         }
@@ -485,7 +485,7 @@ try {
     if ($matchHtml -notmatch 'id="match" tabindex="-1"><h2>Minecraft session</h2>' -or $matchHtml -match 'data-match-start|data-match-end') {
         throw 'The report must show Minecraft session evidence without asking for times.'
     }
-    $matchLog = [regex]::Match($report,'(?ms)^Minecraft session evidence\r?\n.*?(?=^Scan timings)').Value
+    $matchLog = [regex]::Match($report,'(?ms)^Minecraft session evidence\r?\n.*?(?=^Scan timings|^Ticket excerpt|^Minecraft accounts|^Windows history|^Live process evidence|^Launch evidence|^Native file review)').Value
     $execution = [regex]::Match($matchLog,'(?ms)^Execution \(\d+\)\r?\n.*?(?=^Mod load)').Value
     if ($matchLog -notmatch 'Minecraft PID 170 \| Sysmon ProcessGuid' -or $execution -notmatch 'PID 186.*record 19501' -or
         $execution -notmatch 'PID 189.*real-keyboard\.ahk.*Script activation unverified.*record 19508' -or

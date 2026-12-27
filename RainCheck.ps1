@@ -1719,6 +1719,46 @@ function Get-ReportSection([string[]]$Lines, [string]$Heading) {
         break
     }
 }
+function Split-ReportBlocks([string[]]$Lines, [string[]]$HeadingPatterns) {
+    $keep = [Collections.Generic.List[string]]::new()
+    $taken = [Collections.Generic.List[string]]::new()
+    $index = 0
+    while ($index -lt $Lines.Count) {
+        $matched = $false
+        if ($index + 1 -lt $Lines.Count -and $Lines[$index + 1] -match '^(?:-{3,}|={3,})$') {
+            foreach ($pattern in $HeadingPatterns) {
+                if ($Lines[$index] -match $pattern) { $matched = $true; break }
+            }
+        }
+        if ($matched) {
+            $end = $Lines.Count
+            for ($next = $index + 2; $next -lt $Lines.Count; $next++) {
+                if ($next + 1 -lt $Lines.Count -and $Lines[$next] -match '^[A-Za-z]' -and
+                    $Lines[$next + 1] -match '^(?:-{3,}|={3,})$') { $end = $next; break }
+            }
+            for ($copy = $index; $copy -lt $end; $copy++) { $taken.Add($Lines[$copy]) }
+            $index = $end
+            continue
+        }
+        $keep.Add($Lines[$index])
+        $index++
+    }
+    @{ Keep = $keep.ToArray(); Taken = $taken.ToArray() }
+}
+function Insert-ReportSection([string[]]$Report, [string]$Heading, [string[]]$Insert) {
+    if (-not $Insert.Count) { return $Report }
+    for ($start = 0; $start + 1 -lt $Report.Count; $start++) {
+        if ($Report[$start] -ne $Heading -or $Report[$start + 1] -notmatch '^(?:-{3,}|={3,})$') { continue }
+        $end = $Report.Count
+        for ($index = $start + 2; $index -lt $Report.Count; $index++) {
+            if ($index + 1 -lt $Report.Count -and $Report[$index] -match '^[A-Za-z]' -and
+                $Report[$index + 1] -match '^(?:-{3,}|={3,})$') { $end = $index; break }
+        }
+        $tail = if ($end -lt $Report.Count) { @($Report[$end..($Report.Count - 1)]) } else { @() }
+        return @($Report[0..($end - 1)]) + $Insert + $tail
+    }
+    $Report
+}
 
 function Get-BanServerLabel([string]$Endpoint) {
     if (-not $Endpoint) { return 'Server unknown' }
@@ -2286,8 +2326,9 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
         $Value -replace '^.*[\\/](?=[^\\/]+$)', ''
     }
     $sections = [ordered]@{}
-    if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
     if ($Evidence.ContainsKey('Findings')) { $sections.findings = 'Flagged files' }
+    if ($Evidence.ContainsKey('Current')) { $sections.current = 'Current instance' }
+    if ($Evidence.ContainsKey('MinecraftSessions')) { $sections.match = 'Minecraft session' }
     if ($Evidence.ContainsKey('Mods')) { $sections.mods = 'Mods' }
     if ($Evidence.Accounts) { $sections.accounts = 'Minecraft accounts' }
     if ($Evidence.ContainsKey('Bans')) { $sections.bans = 'Bans' }
@@ -2307,7 +2348,6 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     $inputPaths = @($inputTraceLines -match '^  (?:Sender|Minecraft) executable path: ' | Sort-Object -Unique)
     $watch = $Evidence.Watch
     if ($watch) { $sections.watch = 'Windows live watch' }
-    if ($Evidence.ContainsKey('MinecraftSessions')) { $sections.match = 'Minecraft session' }
     if ($nativeLines.Count) { $sections.native = 'Native file review' }
     if ($runtimeLines.Count) { $sections.runtime = 'Native runtime evidence' }
     if ($inputTraceLines.Count) { $sections.input = 'Input evidence' }
@@ -2325,6 +2365,11 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     if ($coverageSummary.Count) { $coverage = $coverageSummary + @('') + $coverage }
     if ($coverage.Count -or $timingLines.Count) { $sections.coverage = 'Coverage' }
     if (-not ($Evidence.ContainsKey('Findings') -or $Evidence.Accounts -or $sections.Contains('bans') -or $sections.Contains('native'))) { $sections.diagnostic = 'Inspection details' }
+    $orderedSections = [ordered]@{}
+    foreach ($id in 'findings','current','match','native','runtime','input','mods','accounts','bans','watch','history','coverage','diagnostic') {
+        if ($sections.Contains($id)) { $orderedSections[$id] = $sections[$id] }
+    }
+    $sections = $orderedSections
     $style = @'
 :root {
   color-scheme: dark;
@@ -2686,11 +2731,11 @@ button:hover { background: var(--hover); }
         '</nav><main id="main" tabindex="-1">'
         '<section id="overview" class="overview" data-copy-scope><h2>Overview</h2><dl>'
         '<dt>Scan date</dt><dd class="mono">{0}</dd>' -f (& $encode $scanDate)
-        if ($sections.Contains('current')) {
-            '<dt><a href="#current">Current instance</a></dt><dd>{0}<br>{1} flagged file groups linked to this session</dd>' -f (& $encode $currentText),$currentCount
-        }
         if ($sections.Contains('findings')) {
             '<dt><a href="#findings">Flagged files</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
+        }
+        if ($sections.Contains('current')) {
+            '<dt><a href="#current">Current instance</a></dt><dd>{0}<br>{1} flagged file groups linked to this session</dd>' -f (& $encode $currentText),$currentCount
         }
         if ($watch) {
             $watchSummary = if ($watch.Processes.Count) {
@@ -2786,26 +2831,11 @@ button:hover { background: var(--hover); }
         '<pre data-short-copy hidden>{0}</pre>' -f (& $encode $summaryExcerpt)
         '<div class="copy-actions" data-enhanced hidden><button type="button" data-copy>Copy summary</button><span class="copy-status" role="status"></span></div>'
         '</section>'
-        if ($sections.Contains('current')) {
-            '<section id="current" tabindex="-1"><h2>Current instance</h2>'
-            foreach ($line in ($Evidence.Current | Select-Object -Skip 2)) {
-                if (-not $line.Trim()) { continue }
-                if ($line -match '^(F\d+) \| ' -and $byId.ContainsKey($Matches[1])) {
-                    $id = $Matches[1]
-                    $parts = $line -split ' \| ', 3
-                    '<div class="current-row"><span><span class="id">{0}</span> <a href="#{0}">{1}</a></span><span class="status">{2}</span></div>' -f
-                        $id,(& $encode $parts[1]),(& $encode $parts[2])
-                } else {
-                    '<p class="note">{0}</p>' -f (& $encode $line.Trim())
-                }
-            }
-            '</section>'
-        }
         if ($sections.Contains('findings')) {
             '<section id="findings" tabindex="-1"><div class="section-heading"><h2>Flagged files</h2>'
             if ($findings.Count) { '<p>{0} file groups</p>' -f $findings.Count }
             '</div>'
-            '<p class="note">File flags explain what matched on disk. Check the session column or runtime evidence for what was observed running or loaded.</p>'
+            '<p class="note">Each finding lists the cheat evidence first, then the launch, injection, or load record for that file.</p>'
             if ($findings.Count) {
                 '<div class="filter-bar" role="group" aria-label="Filter findings" data-enhanced hidden>'
                 '<label class="search">Search findings<input type="search" placeholder="File, mod ID, path, behavior"></label>'
@@ -2842,13 +2872,30 @@ button:hover { background: var(--hover); }
                         }
                         '</div>'
                     }
+                    $cheatLines = @($detailLines | Where-Object {
+                        $_ -match '^(?:Suspected cheat:|Why(?: \([^)]+\))?:|Code:|Flagged for:|- |Scan SHA-256:)'
+                    })
+                    $launchLines = @($detailLines | Where-Object {
+                        $_ -match '^(?:Result:|Evidence basis:|Runtime context:|Match use:|Current instance:|Last launch seen:|Last listing for this mod ID:|Latest log:|Live Java reference:|Running executable:|History:|Process history coverage:)'
+                    })
+                    '<div class="why"><h3>Cheat evidence</h3>'
                     if ($why.Count) {
-                        '<div class="why"><h3>Why it matched</h3>'
                         foreach ($line in $why) {
                             '<p data-copy-heading>{0}</p>' -f (& $encode ($line -replace '^Why \(([^)]+)\):','$1:' -replace '^Why:\s*',''))
                         }
-                        '</div>'
                     }
+                    foreach ($line in $cheatLines) {
+                        if ($line -match '^(?:Suspected cheat:|Why(?: \([^)]+\))?:)') { continue }
+                        '<p data-copy-heading>{0}</p>' -f (& $encode $line)
+                    }
+                    '</div>'
+                    '<div class="why"><h3>Launch and execution</h3>'
+                    if ($launchLines.Count) {
+                        foreach ($line in $launchLines) { '<p data-copy-heading>{0}</p>' -f (& $encode $line) }
+                    } else {
+                        '<p class="note">No launch, injection, or load record was linked to this file.</p>'
+                    }
+                    '</div>'
                     $excerpt = @(
                         "$($finding.Id) | $($finding.Name)"
                         $finding.TicketModuleEvidence
@@ -2873,6 +2920,70 @@ button:hover { background: var(--hover); }
                 '</div>'
             } else {
                 '<p class="note">No file findings in the inspected sources.</p>'
+            }
+            '</section>'
+        }
+        if ($sections.Contains('current')) {
+            '<section id="current" tabindex="-1"><h2>Current instance</h2>'
+            foreach ($line in ($Evidence.Current | Select-Object -Skip 2)) {
+                if (-not $line.Trim()) { continue }
+                if ($line -match '^(F\d+) \| ' -and $byId.ContainsKey($Matches[1])) {
+                    $id = $Matches[1]
+                    $parts = $line -split ' \| ', 3
+                    '<div class="current-row"><span><span class="id">{0}</span> <a href="#{0}">{1}</a></span><span class="status">{2}</span></div>' -f
+                        $id,(& $encode $parts[1]),(& $encode $parts[2])
+                } else {
+                    '<p class="note">{0}</p>' -f (& $encode $line.Trim())
+                }
+            }
+            '</section>'
+        }
+        if ($sections.Contains('match')) {
+            '<section id="match" tabindex="-1"><h2>Minecraft session</h2>'
+            '<p>Rain Check uses the Minecraft process lifetime automatically. Time overlap alone cannot establish cheat activation or tie an external process to Minecraft.</p>'
+            '<p class="note">Runtime lookback starts {0}. Other observations start {1}. Class logs record the JAR path at load time. The JAR bytes at that time are unverified.</p>' -f
+                (& $encode (Format-LocalTimestamp $sessionEvidenceStart)),(& $encode (Format-LocalTimestamp $testWindow))
+            if ($matchJvmLimited) { '<p class="note">JVM class-load attribution reached its retention limit.</p>' }
+            if (-not $Evidence.MinecraftSessions.Count) { '<p>No Minecraft process lifetime could be established for these records.</p>' }
+            foreach ($session in $Evidence.MinecraftSessions) {
+                '<h3>{0}</h3><p>{1}</p>' -f (& $encode $session.Heading),(& $encode $session.Range)
+                foreach ($group in $session.Groups) {
+                    '<h4>{0} ({1})</h4>' -f (& $encode $group.Label),$group.Count
+                    if (-not $group.Count) { '<p class="note">No retained records in this session.</p>'; continue }
+                    if ($group.Count -gt $group.Rows.Count) {
+                        '<p class="note">Showing {0} of {1} retained records.</p>' -f $group.Rows.Count,$group.Count
+                    }
+                    '<ul class="match-events">'
+                    foreach ($entry in $group.Rows) {
+                        $source = if ($entry.End) { "$($entry.Source) | Ended $(Format-LocalTimestamp $entry.End)" } else { $entry.Source }
+                        $timing = if ($entry.At.ToUniversalTime() -lt $session.From) { ' | Started earlier; recorded lifetime overlaps' } else { '' }
+                        '<li><time datetime="{0}">{1}{2}</time><strong>{3}</strong><div>{4}</div><small>{5}</small></li>' -f
+                            $entry.At.ToUniversalTime().ToString('o'),(& $encode (Format-LocalTimestamp $entry.At)),(& $encode $timing),(& $encode $entry.Kind),(& $encode $entry.Subject),(& $encode $source)
+                    }
+                    '</ul>'
+                }
+            }
+            '<h3>File flags</h3><p>These findings describe files on disk. The session records above show observed runtime activity.</p>'
+            if ($Evidence.Findings.Count) { '<p><a href="#findings">Open flagged files ({0})</a></p>' -f $Evidence.Findings.Count }
+            if ($Evidence.MacroFiles.Count) {
+                '<details><summary>Macro file flags ({0})</summary><ul class="match-events">' -f $Evidence.MacroFiles.Count
+                foreach ($file in $Evidence.MacroFiles) { '<li>{0}</li>' -f (& $encode $file) }
+                '</ul></details>'
+            }
+            '</section>'
+        }
+        if ($sections.Contains('native')) {
+            '<section id="native" tabindex="-1"><h2>Native file review</h2><pre>{0}</pre></section>' -f (& $encode ($nativeLines -join "`n").Trim())
+        }
+        if ($sections.Contains('runtime')) {
+            '<section id="runtime" tabindex="-1"><h2>Native runtime evidence</h2><pre>{0}</pre></section>' -f (& $encode ($runtimeLines -join "`n").Trim())
+        }
+        if ($sections.Contains('input')) {
+            '<section id="input" tabindex="-1"><h2>Input evidence</h2>'
+            foreach ($line in $inputTraceLines) {
+                if ($line -match '^(Verified delivery|Sender unverified) \| (.+)$') {
+                    '<h3>{0}</h3><p>{1}</p>' -f (& $encode $Matches[1]),(& $encode $Matches[2])
+                } elseif ($line.Trim()) { '<p class="note">{0}</p>' -f (& $encode $line.Trim()) }
             }
             '</section>'
         }
@@ -2996,9 +3107,6 @@ button:hover { background: var(--hover); }
             if ($bans.Count) { '<p class="note">Current ban status is unknown.</p>' }
             '</section>'
         }
-        if ($sections.Contains('native')) {
-            '<section id="native" tabindex="-1"><h2>Native file review</h2><pre>{0}</pre></section>' -f (& $encode ($nativeLines -join "`n").Trim())
-        }
         if ($sections.Contains('watch')) {
             '<section id="watch" tabindex="-1"><h2>Windows live watch</h2>'
             $download = if ($Evidence.TimelineCsv) {
@@ -3042,52 +3150,6 @@ button:hover { background: var(--hover); }
             }
             '</section>'
         }
-        if ($sections.Contains('match')) {
-            '<section id="match" tabindex="-1"><h2>Minecraft session</h2>'
-            '<p>Rain Check uses the Minecraft process lifetime automatically. Time overlap alone cannot establish cheat activation or tie an external process to Minecraft.</p>'
-            '<p class="note">Runtime lookback starts {0}. Other observations start {1}. Class logs record the JAR path at load time. The JAR bytes at that time are unverified.</p>' -f
-                (& $encode (Format-LocalTimestamp $sessionEvidenceStart)),(& $encode (Format-LocalTimestamp $testWindow))
-            if ($matchJvmLimited) { '<p class="note">JVM class-load attribution reached its retention limit.</p>' }
-            if (-not $Evidence.MinecraftSessions.Count) { '<p>No Minecraft process lifetime could be established for these records.</p>' }
-            foreach ($session in $Evidence.MinecraftSessions) {
-                '<h3>{0}</h3><p>{1}</p>' -f (& $encode $session.Heading),(& $encode $session.Range)
-                foreach ($group in $session.Groups) {
-                    '<h4>{0} ({1})</h4>' -f (& $encode $group.Label),$group.Count
-                    if (-not $group.Count) { '<p class="note">No retained records in this session.</p>'; continue }
-                    if ($group.Count -gt $group.Rows.Count) {
-                        '<p class="note">Showing {0} of {1} retained records.</p>' -f $group.Rows.Count,$group.Count
-                    }
-                    '<ul class="match-events">'
-                    foreach ($entry in $group.Rows) {
-                        $source = if ($entry.End) { "$($entry.Source) | Ended $(Format-LocalTimestamp $entry.End)" } else { $entry.Source }
-                        $timing = if ($entry.At.ToUniversalTime() -lt $session.From) { ' | Started earlier; recorded lifetime overlaps' } else { '' }
-                        '<li><time datetime="{0}">{1}{2}</time><strong>{3}</strong><div>{4}</div><small>{5}</small></li>' -f
-                            $entry.At.ToUniversalTime().ToString('o'),(& $encode (Format-LocalTimestamp $entry.At)),(& $encode $timing),(& $encode $entry.Kind),(& $encode $entry.Subject),(& $encode $source)
-                    }
-                    '</ul>'
-                }
-            }
-            '<h3>File flags</h3><p>These findings describe files on disk. The session records above show observed runtime activity.</p>'
-            if ($Evidence.Findings.Count) { '<p><a href="#findings">Open flagged files ({0})</a></p>' -f $Evidence.Findings.Count }
-            if ($Evidence.MacroFiles.Count) {
-                '<details><summary>Macro file flags ({0})</summary><ul class="match-events">' -f $Evidence.MacroFiles.Count
-                foreach ($file in $Evidence.MacroFiles) { '<li>{0}</li>' -f (& $encode $file) }
-                '</ul></details>'
-            }
-            '</section>'
-        }
-        if ($sections.Contains('runtime')) {
-            '<section id="runtime" tabindex="-1"><h2>Native runtime evidence</h2><pre>{0}</pre></section>' -f (& $encode ($runtimeLines -join "`n").Trim())
-        }
-        if ($sections.Contains('input')) {
-            '<section id="input" tabindex="-1"><h2>Input evidence</h2>'
-            foreach ($line in $inputTraceLines) {
-                if ($line -match '^(Verified delivery|Sender unverified) \| (.+)$') {
-                    '<h3>{0}</h3><p>{1}</p>' -f (& $encode $Matches[1]),(& $encode $Matches[2])
-                } elseif ($line.Trim()) { '<p class="note">{0}</p>' -f (& $encode $line.Trim()) }
-            }
-            '</section>'
-        }
         if ($sections.Contains('history')) {
             '<section id="history" tabindex="-1"><h2>{0}</h2><pre>{1}</pre></section>' -f (& $encode $sections.history),(& $encode ($historyLines -join "`n").Trim())
         }
@@ -3123,7 +3185,16 @@ function Save-ScanReport([string]$ReportName, [string[]]$Report, [string[]]$Cons
     }
     if ($HtmlEvidence.ContainsKey('RecordedGameIntervals')) {
         $HtmlEvidence.MinecraftSessions = @(Get-MinecraftSessionEvidence $LiveInstances $HtmlEvidence.RecordedGameIntervals $HtmlEvidence.Watch)
-        $Report += @(Get-MinecraftSessionReport $HtmlEvidence.MinecraftSessions)
+        $sessionReport = @(Get-MinecraftSessionReport $HtmlEvidence.MinecraftSessions)
+        $placedSession = $false
+        foreach ($heading in 'Live process evidence','Launch evidence','Suspicious mods in current instance') {
+            if ($Report -contains $heading) {
+                $Report = @(Insert-ReportSection $Report $heading $sessionReport)
+                $placedSession = $true
+                break
+            }
+        }
+        if (-not $placedSession) { $Report += $sessionReport }
     }
     Start-ScanPhase
     $Report += @(
@@ -7940,6 +8011,43 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 } catch (CryptographicException) { return null; }
             }
 
+            private static string ReadClassFileName(byte[] content) {
+                if (!IsClassFile(content)) return null;
+                try {
+                    using (var reader = new BinaryReader(new MemoryStream(content, false))) {
+                        Short(reader); Short(reader); Skip(reader, 4);
+                        int count = Short(reader);
+                        var text = new string[count];
+                        var tag = new byte[count];
+                        var names = new int[count];
+                        for (int i = 1; i < count; i++) {
+                            tag[i] = reader.ReadByte();
+                            switch (tag[i]) {
+                                case 1:
+                                    int len = Short(reader);
+                                    text[i] = Encoding.UTF8.GetString(reader.ReadBytes(len));
+                                    break;
+                                case 7: case 8: case 16: case 19: case 20: names[i] = Short(reader); break;
+                                case 9: case 10: case 11: case 12: case 17: case 18:
+                                    Short(reader); Short(reader); break;
+                                case 3: case 4: Skip(reader, 4); break;
+                                case 5: case 6: Skip(reader, 8); i++; break;
+                                case 15: Byte(reader); names[i] = Short(reader); break;
+                                default: return null;
+                            }
+                        }
+                        Skip(reader, 2);
+                        int thisClass = Short(reader);
+                        if (thisClass <= 0 || thisClass >= count || tag[thisClass] != 7) return null;
+                        string name = text[names[thisClass]];
+                        if (String.IsNullOrEmpty(name) || name.IndexOfAny(new[] { '|', '\\' }) >= 0) return null;
+                        return name + ".class";
+                    }
+                } catch (IOException) { return null; }
+                catch (InvalidDataException) { return null; }
+                catch (ArgumentException) { return null; }
+            }
+
             private static RecoveredEvidence AnalyzeRecoveredClasses(string resource, string route, string transform, byte[][] classes) {
                 var result = new RecoveredEvidence {
                     Kind = "classes", Resource = resource, Route = route, Transform = transform,
@@ -7948,8 +8056,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 try {
                     using (var pack = new MemoryStream()) {
                         using (var embedded = new ZipArchive(pack, ZipArchiveMode.Create, true)) {
+                            var usedNames = new HashSet<string>(StringComparer.Ordinal);
                             for (int i = 0; i < classes.Length; i++) {
-                                string path = "recovered/" + i.ToString() + ".class";
+                                string path = ReadClassFileName(classes[i]);
+                                if (String.IsNullOrEmpty(path) || !usedNames.Add(path))
+                                    path = "recovered/" + i.ToString() + ".class";
                                 using (var target = embedded.CreateEntry(path, CompressionLevel.NoCompression).Open())
                                     target.Write(classes[i], 0, classes[i].Length);
                             }
@@ -11616,6 +11727,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
     }
     function Get-FlagExplanation([string]$Reason) {
+        $Reason = $Reason -replace ' \(code indicator\)$', ''
         switch -Regex ($Reason) {
             '^Targeting and attack-like flow \(review\)$' { 'The local call paths reach targeting- and attack-like methods. A gameplay attack call remains unverified.'; break }
             '^Totem offhand flow \(review\)$' { 'The local call paths reach an offhand totem check and a swap-named method. An inventory action remains unverified.'; break }
@@ -11631,9 +11743,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Bytecode behavior: totem checks in code connected' { 'A tick method calls the offhand swap button and reaches helper code that checks totems and the offhand. The source item still needs review.'; break }
             '^Bytecode behavior: mod entrypoint reaches decrypted class definition' { 'A recognized mod entrypoint reaches a method that feeds a decrypted byte array to Java class definition. The report shows a static loader capability for review.'; break }
             '^Bytecode behavior: mod entrypoint loads classes from an embedded resource' { 'A mod entrypoint reaches code that reads a resource and defines classes. The report lists verified behavior from recovered classes separately.'; break }
-            '^Bytecode behavior: recovered encrypted classes' { 'The scanner recovered class bytes from an archive resource or unreadable class entry using a key or transform stored in the same archive. Behavior findings from those classes are listed separately.'; break }
-            '^Bytecode behavior: mod entrypoint reaches an encrypted class loader' { 'A mod entrypoint reaches a class loader whose payload could not be recovered from the archive. The key may exist only at runtime.'; break }
-            '^Class file is not readable Java bytecode$' { 'A .class entry does not start with a Java class header. The bytes may be encrypted or otherwise unreadable.'; break }
+            '^Bytecode behavior: recovered encrypted classes$' { 'The scanner recovered class bytes from an archive resource or unreadable class entry using a key or transform stored in the same archive. Behavior findings from those classes are listed separately.'; break }
+            '^Bytecode behavior: mod entrypoint reaches an encrypted class loader$' { 'A mod entrypoint reaches a class loader whose payload could not be recovered from the archive. The key may exist only at runtime.'; break }
+            '^Class file is not readable Java bytecode' { 'A .class entry does not start with a Java class header. The bytes may be encrypted or otherwise unreadable.'; break }
             ' \(embedded class fingerprint\)$' { 'The recovered class names and bytes match the inspected sample. The outer JAR or its resources can differ.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
@@ -11877,7 +11989,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Related module labels$' { $parts[0]; break }
             '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$' { $parts[0]; break }
             '^Possible opaque string construction \(low confidence\)$' { $parts[0]; break }
-            '^(?:Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code)$' { $parts[0]; break }
+            '^(?:Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code|Class file is not readable Java bytecode)$' { $parts[0]; break }
             '^Module class names$' { "Module names ($($parts[1]))"; break }
             default {
                 if ($parts[1] -like 'SHA-256 *') { "$($parts[0]) (exact hash)" }
@@ -14132,8 +14244,6 @@ namespace RainCheck {
                 '^code overrides the item-use sprint restriction' { 'Possible NoSlow (sprint restriction)', 'A mixin replaces the item-use sprint restriction with false.'; break }
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
-                '^recovered encrypted classes' { 'Recovered encrypted classes (review)', 'Class bytes were recovered from the archive with a stored key or transform. Behavior findings below identify specific actions when available.'; break }
-                '^mod entrypoint reaches an encrypted class loader' { 'Encrypted class loader (review)', 'The mod entrypoint reaches a class loader whose payload could not be recovered from the archive.'; break }
                 '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }
             }
             if (-not $result -or $classified.Contains($result[0])) { continue }
@@ -14144,11 +14254,11 @@ namespace RainCheck {
             $classified[$result[0]] = @{ Why=$result[1]; Code=($code -replace '^.+? \| ', '') }
         }
         if (-not $classified.Count) {
-            $identity = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|mod ID|code indicator)\)$' } | Select-Object -First 1
+            $identity = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|mod ID)\)$' } | Select-Object -First 1
             'Suspected cheat: Type undetermined'
             if ($identity) { "Why: $identity. $(Get-FlagExplanation $identity)" }
             else {
-                $lead = $Reasons | Where-Object { $_ -match '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$' } | Select-Object -First 1
+                $lead = $Reasons | Where-Object { $_ -match '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$|Class file is not readable Java bytecode|encrypted class loader|recovered encrypted classes|decrypted class definition|embedded resource' } | Select-Object -First 1
                 if ($lead) { "Why: $(Get-FlagExplanation $lead)" }
                 else { 'Why: The available indicators leave the cheat type unresolved. See the flagged evidence.' }
             }
@@ -14429,6 +14539,7 @@ namespace RainCheck {
             $file = $block.Paths[0]
             "$($block.Id) | $($htmlFindingsById[$block.Id].Name)"
             $findingLines = @(
+            '  Review: Cheat evidence first, then launch, injection, or load records.'
             foreach ($line in $suspectedCheatByPath[$file]) { "  $line" }
             "  Result: $($findingEvidenceLabels[$block.Id])"
             foreach ($line in $htmlFindingsById[$block.Id].EvidenceSummary) { "  $line" }
@@ -15014,8 +15125,16 @@ namespace RainCheck {
             ''
         }
     )
+    $findingSplit = Split-ReportBlocks @($modReport) @('^Findings that need review','^Generic review signals')
+    $launchSplit = Split-ReportBlocks @($findingSplit.Keep) @(
+        '^Launch evidence$','^Native file review$','^Minecraft native runtime evidence$',
+        '^Live process evidence$','^Process overlap in the test window$'
+    )
+    $modReportLeadFindings = @($findingSplit.Taken)
+    $modReportLeadLaunch = @($launchSplit.Taken)
+    $modReport = @($launchSplit.Keep)
     if (-not $Combined) {
-        $completeReport = @($modReport[0..3]) + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
+        $completeReport = @($modReport[0..3]) + $modReportLeadFindings + $currentModSummary + $watchReportLines + $modReportLeadLaunch + $ticketExcerpt + @('') + $banReport + $traceReport + @($modReport | Select-Object -Skip 4) + @(Get-TestTimeline)
         Save-ScanReport $title $completeReport $consoleDetails $liveInstances -HtmlEvidence @{
             Current = $currentModSummary; Findings = $htmlFindings
             Mods = $inventory
@@ -15440,7 +15559,7 @@ $resultSummary = if ($Offline) { "$($candidateNames.Count) names found" } else {
 $reviewCount = $unverified.Count + $conflicts.Count
 if (-not $Offline -and $reviewCount) { $resultSummary += "  |  $reviewCount to review" }
 if ($Combined) {
-    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $currentModSummary + $watchReportLines + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
+    $report = @($title, ('=' * $title.Length), "Scan date: $scanDate", $buildDescription, '') + $modReportLeadFindings + $currentModSummary + $watchReportLines + $modReportLeadLaunch + $ticketExcerpt + @('') + $accountReport + @('') + $banReport + $traceReport + $modReport + @(Get-TestTimeline)
     $consoleDetails = @("Accounts   $resultSummary") + $consoleDetails
 } else {
     $report = $accountReport

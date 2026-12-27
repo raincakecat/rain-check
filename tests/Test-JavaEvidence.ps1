@@ -958,7 +958,8 @@ if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains('Loaded in current instance') -or
     -not $html.Contains('JVM loaded class TracedAttack') -or
     -not $html.Contains('aria-label="Filter findings"') -or
-    -not $html.Contains('Why it matched') -or
+    -not $html.Contains('<h3>Cheat evidence</h3>') -or
+    -not $html.Contains('<h3>Launch and execution</h3>') -or
     -not $html.Contains('<h3>Evidence summary</h3>') -or
     -not $html.Contains('Match use: Unverified by this file finding.') -or
     -not $html.Contains('Copy finding') -or
@@ -994,7 +995,7 @@ if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|Ci
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
-$currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt)').Value
+$currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt|^Launch evidence|^Live process evidence|^Minecraft session evidence|^Native file review)').Value
 $linkedSection,$folderSection = $currentSection -split '(?m)^In the running instance mod folder \(load unverified\)\r?\n',2
 if ($currentSection -notmatch 'jvm-only\.jar' -or $currentSection -notmatch 'renamed-first\.jar' -or $currentSection -notmatch 'JVM loaded class TracedAttack' -or
     $currentSection -notmatch 'loader-listed\.jar' -or $currentSection -notmatch 'listed mod ID meteor-client' -or
@@ -1507,19 +1508,48 @@ $unreadReport = Get-RecoveryReport $unreadJar
 if ($unreadReport -notmatch 'Class file is not readable Java bytecode \| Hidden\.class') {
     throw "An unreadable class entry was skipped. $unreadReport"
 }
+$unreadGame = Join-Path $workspace 'Unread Instance'
+$unreadMods = Join-Path $unreadGame 'mods'
+$unreadDownloads = Join-Path $workspace 'Unread Downloads'
+foreach ($directory in @($unreadMods,$unreadDownloads,(Join-Path $unreadGame 'logs'))) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+Copy-Item -LiteralPath $unreadJar -Destination (Join-Path $unreadMods 'unread-class.jar')
+& $scanner -Combined -Offline -MinecraftDirectory $unreadGame -DownloadsDirectory $unreadDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+$unreadFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $unreadDownloads) -Raw
+if ($unreadFindingReport -notmatch 'A \.class entry does not start with a Java class header' -or
+    $unreadFindingReport -match 'Class file is not readable Java bytecode \(code indicator\)' -or
+    $unreadFindingReport -match 'A class path, package, or entrypoint matches a catalog rule') {
+    throw "An unreadable class used the catalog explanation. $unreadFindingReport"
+}
 
 $xorJar = New-RecoveryArchive 'xor-loader.jar' 'XorLoaderFixture' @{ 'payload.bin' = (Protect-Xor $plainClass $xorKey) }
 $xorReport = Get-RecoveryReport $xorJar
 if ($xorReport -notmatch 'recovered encrypted classes \| payload\.bin' -or
-    $xorReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin') {
+    $xorReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin > TracedAttack\.class') {
     throw "XOR class recovery missed the embedded combat class. $xorReport"
 }
 
 $aesJar = New-RecoveryArchive 'aes-loader.jar' 'AesLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
 $aesReport = Get-RecoveryReport $aesJar
 if ($aesReport -notmatch 'recovered encrypted classes \| payload\.bin \[.*AES' -or
-    $aesReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin') {
+    $aesReport -notmatch 'entity from a hit result flows into an attack.*Recovered payload\.bin > TracedAttack\.class') {
     throw "AES class recovery missed the embedded combat class. $aesReport"
+}
+$xorGame = Join-Path $workspace 'Xor Instance'
+$xorMods = Join-Path $xorGame 'mods'
+$xorDownloads = Join-Path $workspace 'Xor Downloads'
+foreach ($directory in @($xorMods,$xorDownloads,(Join-Path $xorGame 'logs'))) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+Copy-Item -LiteralPath $xorJar -Destination (Join-Path $xorMods 'xor-loader.jar')
+& $scanner -Combined -Offline -MinecraftDirectory $xorGame -DownloadsDirectory $xorDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+$xorFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $xorDownloads) -Raw
+$xorFinding = [regex]::Match($xorFindingReport,'(?ms)^F\d+ \| xor-loader\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+if ($xorFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+    $xorFinding -match '(?m)^  Suspected cheat:.*Recovered encrypted classes' -or
+    $xorFinding -notmatch 'TracedAttack\.class') {
+    throw "Recovered XOR classes were labeled as the cheat type or lost the class name. $xorFinding"
 }
 
 $runtimeJar = New-RecoveryArchive 'runtime-loader.jar' 'RuntimeKeyLoaderFixture' @{ 'payload.bin' = (Protect-Aes $plainClass $aesKey $aesIv) }
