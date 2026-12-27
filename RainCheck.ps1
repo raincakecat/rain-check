@@ -344,8 +344,24 @@ function Get-TestTimeline {
     "Starting $(Format-LocalTimestamp $testWindow)"
     $count = @($timeline.Values | Where-Object { $_.At -ge $testWindow -or $_.End -gt $testWindow }).Count
     if (-not $count) { 'No matching timestamped evidence was found in this window.' }
-    foreach ($entry in (Get-ReportTimelineEntries)) {
-        "$(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source)"
+    $timelineEntries = @(Get-ReportTimelineEntries)
+    $collapsedTimeline = @($timelineEntries | Group-Object { "$($_.Kind)|$($_.Subject)|$($_.Source)" } | ForEach-Object {
+        $ordered = @($_.Group | Sort-Object At)
+        [pscustomobject]@{
+            At = $ordered[-1].At
+            First = $ordered[0].At
+            Kind = $ordered[0].Kind
+            Subject = $ordered[0].Subject
+            Source = $ordered[0].Source
+            Count = $ordered.Count
+        }
+    } | Sort-Object @{Expression='At';Descending=$true},Kind,Subject,Source | Select-Object -First 60)
+    foreach ($entry in $collapsedTimeline) {
+        if ($entry.Count -gt 1) {
+            "$(Format-LocalTimestamp $entry.First) to $(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source) | $($entry.Count) records"
+        } else {
+            "$(Format-LocalTimestamp $entry.At) | $($entry.Kind) | $($entry.Subject) | $($entry.Source)"
+        }
     }
     if ($count -gt 60) { "Showing 60 of $count entries." }
 }
@@ -1511,6 +1527,16 @@ $scanMode = if ($FullScan -and $windowsHost) { 'Full PC scan' }
     elseif ($InspectJar -or $InspectNativeFile) { 'Single-file review' } else { 'Focused scan' }
 Write-Host "  $title" -ForegroundColor White
 Write-Host "  $scanMode | Estimated overall progress" -ForegroundColor DarkGray
+if ($Combined -or $CheatScan) {
+    Write-Host '  Keep Minecraft open if you want load and injection checks for this session.' -ForegroundColor DarkGray
+    Write-Host '  Administrator access is optional. Choose No to finish with standard history access.' -ForegroundColor DarkGray
+    if ($LiveWatchSeconds) {
+        $watchLabel = if ($WatchSyntheticInput) { 'Live input watch' } else { 'Live watch' }
+        Write-Host "  Mode: $watchLabel for at least $LiveWatchSeconds seconds." -ForegroundColor DarkGray
+    } elseif ($Offline) {
+        Write-Host '  Mode: Offline scan. Internet lookups and downloaded analyzers are skipped.' -ForegroundColor DarkGray
+    }
+}
 Write-Host ''
 Show-ScanStatus 0 'Checking launchers' -Stage
 if (-not $DownloadsDirectory -and -not $windowsHost) { $DownloadsDirectory = Join-Path $HOME 'Downloads' }
@@ -2314,8 +2340,7 @@ function New-HtmlScanReport([string]$Name, [string[]]$Lines, [string]$LogName, [
     $byId = @{}
     foreach ($finding in $findings) { $byId[$finding.Id] = $finding }
     $currentCount = @($findings | Where-Object { $_.Current }).Count
-    $exactCount = @($findings | Where-Object { $_.ExactMatch }).Count
-    $reviewCount = @($findings | Where-Object { -not $_.ExactMatch }).Count
+    $flaggedCount = $findings.Count
     $timingLines = @(Get-ReportSection $Lines 'Scan timings')
     $bans = @($Evidence.Bans | Where-Object { $_ })
     $banAccounts = @(@(foreach ($ban in $bans) { $ban.AccountSources.Keys }) | Sort-Object -Unique)
@@ -2709,7 +2734,7 @@ button:hover { background: var(--hover); }
     $priorityCoverage = @($historyLines | Where-Object {
         $_ -match '^(?:Windows (?:BAM|Prefetch):|NTFS USN Journal:|Sysmon history|Amcache:|Storage removal history:)'
     })
-    $limits = @((@($priorityCoverage) + @($coverage | Where-Object { $_ -notlike 'Coverage: *' })) | Where-Object {
+    $limits = @((@($priorityCoverage) + @($coverage | Where-Object { $_ -notlike 'Coverage: *' -and $_ -notlike 'Incomplete archive |*' })) | Where-Object {
         $_ -match '(?i)unavailable|declined|denied|could not|missing|incomplete|[1-9]\d* skipped|not checked: (?!none\b)\S'
     } | Select-Object -Unique -First 6)
     $markup = @(
@@ -2732,7 +2757,8 @@ button:hover { background: var(--hover); }
         '<section id="overview" class="overview" data-copy-scope><h2>Overview</h2><dl>'
         '<dt>Scan date</dt><dd class="mono">{0}</dd>' -f (& $encode $scanDate)
         if ($sections.Contains('findings')) {
-            '<dt><a href="#findings">Flagged files</a></dt><dd><a href="#findings" data-filter="exact">{0} exact file matches</a> | <a href="#findings" data-filter="review">{1} to review</a></dd>' -f $exactCount,$reviewCount
+            $flaggedLabel = if ($flaggedCount -eq 1) { '1 flagged file' } else { "$flaggedCount flagged files" }
+            '<dt><a href="#findings">Flagged files</a></dt><dd><a href="#findings">{0}</a></dd>' -f (& $encode $flaggedLabel)
         }
         if ($sections.Contains('current')) {
             '<dt><a href="#current">Current instance</a></dt><dd>{0}<br>{1} flagged file groups linked to this session</dd>' -f (& $encode $currentText),$currentCount
@@ -2818,7 +2844,9 @@ button:hover { background: var(--hover); }
             $Name
             "Scan date: $scanDate"
             if ($sections.Contains('current')) { "$currentCount flagged file groups linked to the current session" }
-            if ($sections.Contains('findings')) { "$exactCount exact file matches | $reviewCount to review" }
+            if ($sections.Contains('findings')) {
+                if ($flaggedCount -eq 1) { '1 flagged file' } else { "$flaggedCount flagged files" }
+            }
             if ($executionSummary) {
                 "Execution: $executionSummary"
                 "Mod load: $modLoadSummary"
@@ -2861,7 +2889,8 @@ button:hover { background: var(--hover); }
                     $session = if ($finding.Current) { $finding.Current }
                         elseif ($ambiguous) { 'Session listing ambiguous' }
                         elseif ($timestamp.Count) { 'Earlier listing recorded' }
-                        else { 'Session evidence unavailable' }
+                        elseif ($Evidence.LiveGameCount -eq 0) { 'No Minecraft process running' }
+                        else { 'Found on disk, no load record' }
                     '<details class="finding-record" data-filter-row data-category="{0}" data-copy-scope><summary class="row"><span class="id">{1}</span><span class="finding-file">{2}<small data-copy-heading>{3}</small>{4}</span><span class="basis">{5}</span><span class="status">{6}</span><span class="caret" aria-hidden="true"></span></summary>' -f
                         $categories,$finding.Id,(& $encode $finding.Name),(& $encode ($suspected -join '')),$disk,(& $encode $finding.Headline),(& $encode $session)
                     '<div class="evidence" id="{0}" tabindex="-1">' -f $finding.Id
@@ -7227,7 +7256,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             return method.ScansBlockRegion && (method.HudRenderMethod || Has(method.Actions, GameAction.DepthOutline));
         }
 
-        private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits) {
+        private static void ReportMethodBehaviors(Dictionary<string, MethodActions> methods, HashSet<string> tickTargets, List<string> hits, int signalLimit = 120) {
             var queueDrains = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             var blockCacheWriters = new Dictionary<string, MethodActions>(StringComparer.Ordinal);
             foreach (var method in methods.Values) {
@@ -7357,7 +7386,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 if (packetReturn) signals.Add("PACKETRETURN");
                 if (packetWrite) signals.Add("PACKETWRITE");
                 foreach (var kind in signals) {
-                    if (reported.Count == 120) { hits.Add("METHODLIMIT"); return; }
+                    if (reported.Count == signalLimit) { hits.Add("METHODLIMIT"); return; }
                     if (!reported.Add(kind + "|" + evidence)) continue;
                     string helper = (kind == "ENTITYHUD" || kind == "BLOCKOUTLINE") && hudOutlineHelper != null ? " via " + hudOutlineHelper.Name : "";
                     if (kind == "CACHEDBLOCKOUTLINE") helper = cacheEvidence;
@@ -8171,6 +8200,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
 
         public static CombatAnalysis AnalyzeCombatCode(ZipArchive archive) { return InspectCombatCode(archive, null, null, false); }
+        public static CombatAnalysis AnalyzeCombatCodeExtended(ZipArchive archive) {
+            return InspectCombatCode(archive, null, null, false, null, 20000, 128L * 1024 * 1024, 240, 1024 * 1024, 80000);
+        }
 
         public sealed class MultiReleaseView {
             public int Java;
@@ -8260,7 +8292,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             return rows;
         }
 
-        private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints, IEnumerable<ZipArchiveEntry> entries = null) {
+        private static CombatAnalysis InspectCombatCode(ZipArchive archive, CombatGraph graph, string archiveName, bool collectFingerprints, IEnumerable<ZipArchiveEntry> entries = null, int classLimit = 8000, long byteLimit = 67108864, int signalLimit = 120, int maxClassBytes = 524288, int methodParseLimit = 40000) {
             var hits = new List<string>();
             var stringFindings = graph == null && !collectFingerprints ? new List<string>() : null;
             var stringContext = stringFindings != null ? new List<string>() : null;
@@ -8276,11 +8308,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 if (graph != null && !graph.Reserve(entry.Length)) break;
                 classes++;
                 bytes += entry.Length;
-                if (classes > 8000 || bytes > 64 * 1024 * 1024) {
+                if (classes > classLimit || bytes > byteLimit) {
                     hits.Add("LIMIT");
                     break;
                 }
-                if (entry.Length > 512 * 1024) { hits.Add("SKIP|" + path); continue; }
+                if (entry.Length > maxClassBytes) { hits.Add("SKIP|" + path); continue; }
                 try {
                     byte[] content;
                     using (var input = new BinaryReader(entry.Open())) content = input.ReadBytes((int)entry.Length + 1);
@@ -8424,7 +8456,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
                         if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
                         if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
-                        if (methods.Count < 40000) {
+                        if (methods.Count < methodParseLimit) {
                             var symbols = new ClassSymbols { Text = text, Tag = tag, A = a, B = b, FingerprintMethods = graph == null && (collectFingerprints || BehaviorReferenceRules.Length != 0) };
                             symbols.TraceHitEntity = Array.Exists(text, value => value != null &&
                                 (value == "net/minecraft/class_3966" || value.EndsWith("/EntityHitResult", StringComparison.Ordinal)));
@@ -8451,7 +8483,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if (method.Fingerprint != null) hits.Add(method.Fingerprint + "|" + method.Path + "|" + method.Name);
                 }
             } else {
-                ReportMethodBehaviors(methods, tickTargets, hits);
+                ReportMethodBehaviors(methods, tickTargets, hits, signalLimit);
                 foreach (var reference in BehaviorReferenceRules) {
                     MethodActions first = null, second = null;
                     foreach (var method in methods.Values) {
@@ -9913,9 +9945,13 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 $pendingBytes -= $pendingDeclared[$entry.FullName]
                 [void]$pendingDeclared.Remove($entry.FullName)
             }
-            $entryLimit = if ($isDeclared -and $DeclaredChain) { 24 } else { 16 }
-            if ($Depth -gt 2 -or ($Budget.Count + $ReservedCount) -ge $entryLimit -or $entry.Length -gt 16MB -or
-                ($Budget.Bytes + $entry.Length + $ReservedBytes) -gt 64MB) {
+            $outerHash = $archiveFingerprints[$OuterPath]
+            $flaggedOuter = ([IO.Path]::GetFileName($OuterPath) -match $knownArchiveNames) -or ($outerHash -and $signatures.ContainsKey($outerHash))
+            $entryLimit = if ($flaggedOuter) { 40 } elseif ($isDeclared -and $DeclaredChain) { 24 } else { 16 }
+            $bundleByteLimit = if ($flaggedOuter) { 32MB } else { 16MB }
+            $bundleTotalLimit = if ($flaggedOuter) { 128MB } else { 64MB }
+            if ($Depth -gt 2 -or ($Budget.Count + $ReservedCount) -ge $entryLimit -or $entry.Length -gt $bundleByteLimit -or
+                ($Budget.Bytes + $entry.Length + $ReservedBytes) -gt $bundleTotalLimit) {
                 $issues.Add("Bundled archive skipped by inspection limits: $OuterPath > $location")
                 if ($isDeclared) {
                     [void]$incompleteDeclaredBundles.Add($OuterPath)
@@ -9932,7 +9968,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 $nestedHash = [BitConverter]::ToString($sha256.ComputeHash($memory)).Replace('-', '')
                 $memory.Position = 0
                 $nested = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
-                if ($nested.Entries.Count -gt 8000) { throw 'Nested entry limit.' }
+                $nestedEntryLimit = if ($flaggedOuter) { 20000 } else { 8000 }
+                if ($nested.Entries.Count -gt $nestedEntryLimit) { throw 'Nested entry limit.' }
                 $Budget.Inspected++
                 $content = Get-ArchiveContent $nested $nestedHash ($signatures.ContainsKey($nestedHash))
                 $duplicate = $content.Duplicate
@@ -10002,6 +10039,13 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     $verifiedPublisherFiles.Add("$($publisherRelease.Name) | https://modrinth.com/version/$($publisherRelease.Version) | $OuterPath > $location")
                 }
                 $nestedAnalysis = Get-CombatAnalysis $nested $nestedHash
+                $nestedNeedsExtended = @($nestedAnalysis.Hits | Where-Object { $_ -match '^(?:LIMIT|METHODLIMIT)(?:\||$)' -or $_ -like 'SKIP|*' }).Count -gt 0
+                if ($nestedNeedsExtended -and ($flaggedOuter -or $signatures.ContainsKey($nestedHash) -or @($nestedAnalysis.Hits | Where-Object { $_ -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO|UNREADCLASS)' }).Count)) {
+                    try {
+                        $nestedExtended = [RainCheck.ArchiveIndicators]::AnalyzeCombatCodeExtended($nested)
+                        if ($nestedExtended -and $nestedExtended.Hits) { $nestedAnalysis = $nestedExtended }
+                    } catch { $issues.Add("Extended bundled inspection could not complete: $OuterPath > $location") }
+                }
                 $nestedHits = $nestedAnalysis.Hits
                 $hasNestedCodeHits = [bool]($nestedHits -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO)')
                 $inspectGraphMember = $Budget.Graph -and $DeclaredChain -and $isDeclared
@@ -10878,6 +10922,46 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
         return $analysis
     }
+    $unreadRecoveries = @{}
+    function Recover-UnreadClassEntry($Archive, [string]$ClassPath, [string]$ArchivePath) {
+        if ($ClassPath -notmatch '^[A-Za-z0-9_$/]+\.class$') { return $null }
+        if (-not $unreadRecoveries.ContainsKey($ArchivePath)) { $unreadRecoveries[$ArchivePath] = 0 }
+        if ($unreadRecoveries[$ArchivePath] -ge 16) { return $null }
+        $entry = $Archive.GetEntry($ClassPath)
+        if (-not $entry -or $entry.Length -lt 8 -or $entry.Length -gt 512KB) { return $null }
+        $bytes = New-Object byte[] $entry.Length
+        $stream = $entry.Open()
+        try {
+            $read = 0
+            while ($read -lt $bytes.Length) {
+                $count = $stream.Read($bytes, $read, $bytes.Length - $read)
+                if ($count -le 0) { break }
+                $read += $count
+            }
+            if ($read -ne $bytes.Length) { return $null }
+        } finally { $stream.Dispose() }
+        if ($bytes[0] -eq 0xCA -and $bytes[1] -eq 0xFE -and $bytes[2] -eq 0xBA -and $bytes[3] -eq 0xBE) { return $null }
+        $plain = $null
+        for ($key = 1; $key -lt 256; $key++) {
+            if (($bytes[0] -bxor $key) -ne 0xCA -or ($bytes[1] -bxor $key) -ne 0xFE -or
+                ($bytes[2] -bxor $key) -ne 0xBA -or ($bytes[3] -bxor $key) -ne 0xBE) { continue }
+            $plain = New-Object byte[] $bytes.Length
+            for ($i = 0; $i -lt $bytes.Length; $i++) { $plain[$i] = $bytes[$i] -bxor $key }
+            break
+        }
+        if (-not $plain) { return $null }
+        $unreadRecoveries[$ArchivePath]++
+        $memory = [IO.MemoryStream]::new()
+        $packed = [IO.Compression.ZipArchive]::new($memory, 'Create', $true)
+        try {
+            $output = $packed.CreateEntry($ClassPath).Open()
+            try { $output.Write($plain, 0, $plain.Length) } finally { $output.Dispose() }
+        } finally { $packed.Dispose() }
+        $memory.Position = 0
+        $recovered = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
+        try { return @([RainCheck.ArchiveIndicators]::AnalyzeCombatCode($recovered).Hits) }
+        finally { $recovered.Dispose(); $memory.Dispose() }
+    }
 
     $archiveLengths = @{}
     foreach ($candidate in $files.Values) {
@@ -11082,6 +11166,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 $bytecodeHits = @()
                 if (-not $knownLibrary) {
                     $combatAnalysis = Get-CombatAnalysis $archive $combatHash $prepared.Analysis
+                    $needsExtended = @($combatAnalysis.Hits | Where-Object { $_ -match '^(?:LIMIT|METHODLIMIT)(?:\||$)' -or $_ -like 'SKIP|*' }).Count -gt 0
+                    $catalogOrKnown = [bool]($exactMatch -or ($combatHash -and $signatures.ContainsKey($combatHash)) -or $candidate.File.Name -match $knownArchiveNames)
+                    if ($needsExtended -and ($catalogOrKnown -or @($combatAnalysis.Hits | Where-Object { $_ -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO|UNREADCLASS)' }).Count)) {
+                        try {
+                            $extended = [RainCheck.ArchiveIndicators]::AnalyzeCombatCodeExtended($archive)
+                            if ($extended -and $extended.Hits) { $combatAnalysis = $extended }
+                        } catch { $issues.Add("Extended archive inspection could not complete: $path") }
+                    }
                     $bytecodeHits = $combatAnalysis.Hits
                     if ($bytecodeHits -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO)' -and
                         (Test-FabricReference $archive $content)) { $knownLibrary = $true }
@@ -11113,6 +11205,18 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $path"); continue }
                         if ($kind -eq 'UNREADCLASS') {
                             $review.Add("Class file is not readable Java bytecode | $class | $path")
+                            $recoveredUnread = Recover-UnreadClassEntry $archive $class $path
+                            if ($recoveredUnread) {
+                                $codeReview.Add("Bytecode behavior: recovered encrypted classes | $class [single-byte XOR] | $path")
+                                foreach ($hit in $recoveredUnread) {
+                                    $recoveredKind, $recoveredClass, $recoveredMethod = $hit.Split('|', 3)
+                                    if ($recoveredKind -in 'LIMIT','SKIP','METHODLIMIT','UNREADCLASS') { continue }
+                                    $recoveredLabel = $codeLabels[$recoveredKind]
+                                    if ($recoveredLabel -notlike 'Bytecode behavior:*') { continue }
+                                    $location = "$recoveredClass [$recoveredMethod]" -replace '[\p{C}|]', '_'
+                                    $codeReview.Add("$recoveredLabel | Recovered $class > $location | $path")
+                                }
+                            }
                             continue
                         }
                         if ($kind -eq 'STRINGARRAYINFO') {
@@ -11564,14 +11668,19 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 finally { $toolBytes.Dispose(); $hasher.Dispose() }
                 if ($toolHash -ine '1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d') { throw 'Vineflower digest mismatch.' }
 
-                $targets = @($decompileTargets | Sort-Object Priority, File, Class | Group-Object File, Class | ForEach-Object {
+                $groupedTargets = @($decompileTargets | Sort-Object Priority, File, Class | Group-Object File, Class | ForEach-Object {
                     [pscustomobject]@{
                         File = $_.Group[0].File
                         Class = $_.Group[0].Class
                         Priority = $_.Group[0].Priority
                         HasSpecificEvidence = @($_.Group.Evidence -notmatch $genericEvidencePattern).Count -gt 0
                     }
-                } | Sort-Object Priority, File, Class | Select-Object -First 24)
+                })
+                $targets = @(
+                    @($groupedTargets | Where-Object HasSpecificEvidence | Sort-Object Priority, File, Class) +
+                    @($groupedTargets | Where-Object { -not $_.HasSpecificEvidence } | Sort-Object Priority, File, Class) |
+                    Select-Object -First 24
+                )
                 $targetStream = [IO.File]::Create($inputZip)
                 $classZip = [IO.Compression.ZipArchive]::new($targetStream, 'Create')
                 $classNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
@@ -11746,6 +11855,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Bytecode behavior: recovered encrypted classes$' { 'The scanner recovered class bytes from an archive resource or unreadable class entry using a key or transform stored in the same archive. Behavior findings from those classes are listed separately.'; break }
             '^Bytecode behavior: mod entrypoint reaches an encrypted class loader$' { 'A mod entrypoint reaches a class loader whose payload could not be recovered from the archive. The key may exist only at runtime.'; break }
             '^Class file is not readable Java bytecode' { 'A .class entry does not start with a Java class header. The bytes may be encrypted or otherwise unreadable.'; break }
+            '^Deleted known client name$' { 'The NTFS journal recorded a deleted filename that matches a known client. The file is gone, so this is a filename lead rather than a hash or code match.'; break }
             ' \(embedded class fingerprint\)$' { 'The recovered class names and bytes match the inspected sample. The outer JAR or its resources can differ.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
             '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
@@ -11875,9 +11985,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         $active = @(Get-CurrentInstanceEvidence $Path $Mod)
         if ($active) { return ($active -join ' / ') }
         if (-not ($windowsHost -or $IsLinux)) { return 'Live process inspection is unavailable on this platform.' }
-        if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No live Minecraft process identified at scan time.' }
+        if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No Minecraft process running.' }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
-        'No matching evidence for a live Minecraft instance.'
+        'Found on disk, no load record.'
     }
     function Get-ModifiedAfterRecord([string]$Path, $At) {
         if (-not $At -or -not $files.ContainsKey($Path)) { return }
@@ -12823,6 +12933,26 @@ namespace RainCheck {
         } catch { $usnStatus.Add('Reader unavailable') }
     }
 
+    foreach ($record in $deletionHistory) {
+        $journalName = $record.Path
+        if ($journalName -match '^(?<file>.+?) \[volume ') { $journalName = $Matches.file }
+        $deletedName = [IO.Path]::GetFileName($journalName)
+        if (-not $deletedName) { continue }
+        $deletedStem = [IO.Path]::GetFileNameWithoutExtension($deletedName)
+        $knownDeleted = $deletedName -match $knownArchiveNames -or $deletedStem -match $standaloneNames -or $deletedName -match $standaloneNames
+        if (-not $knownDeleted) { continue }
+        $deletedPath = if ($record.Path -match '^[A-Z]:\\') { $record.Path } else { "Journal lead: $($record.Path)" }
+        if ($files.ContainsKey($deletedPath) -or ($record.Path -match '^[A-Z]:\\' -and (Test-Path -LiteralPath $record.Path -PathType Leaf))) { continue }
+        if (-not $suspects.ContainsKey($deletedPath)) { $suspects[$deletedPath] = [System.Collections.Generic.HashSet[string]]::new() }
+        [void]$suspects[$deletedPath].Add('Deleted known client name')
+        if (-not $evidenceByFile.ContainsKey($deletedPath)) { $evidenceByFile[$deletedPath] = [System.Collections.Generic.HashSet[string]]::new() }
+        [void]$evidenceByFile[$deletedPath].Add("Deleted name in NTFS journal | $deletedName | $(Format-LocalTimestamp $record.At) | $($record.Source)")
+    }
+    $findingPaths = @($suspects.Keys | Where-Object { $behaviorByFile.ContainsKey($_) -or @($suspects[$_] -notmatch $genericReasonPattern).Count })
+    $findingPathSet = [Collections.Generic.HashSet[string]]::new([string[]]$findingPaths,[StringComparer]::OrdinalIgnoreCase)
+    $reviewPaths = @($suspects.Keys | Where-Object { -not $findingPathSet.Contains($_) })
+    $reviewGroups = @($reviewPaths | Group-Object { if ($archiveFingerprints.ContainsKey($_)) { $archiveFingerprints[$_] } else { $_ } } |
+        Sort-Object { [IO.Path]::GetFileName((($_.Group | Sort-Object)[0])) },Name)
 
     $prefetchJarLeads = [Collections.Generic.List[string]]::new()
     $prefetchJavaStats = @{ Rows = 0 }
@@ -14108,6 +14238,48 @@ namespace RainCheck {
         $window = if ($Record.At -ge $testWindow) { ' [test window]' } else { '' }
         "$(Format-LocalTimestamp $Record.At)$window | $($Record.Action) | $($Record.Source)"
     }
+    function Format-CollapsedHistory($Records) {
+        $groups = @($Records | Group-Object { "$($_.Action)|$($_.Source)" })
+        foreach ($group in $groups) {
+            $ordered = @($group.Group | Sort-Object At)
+            $first = $ordered[0]
+            $last = $ordered[-1]
+            if ($ordered.Count -eq 1) { Format-History $first; continue }
+            $window = if ($last.At -ge $testWindow -or $first.At -ge $testWindow) { ' [test window]' } else { '' }
+            "$(Format-LocalTimestamp $first.At) to $(Format-LocalTimestamp $last.At)$window | $($first.Action) | $($first.Source) | $($ordered.Count) records"
+        }
+    }
+    function Get-FindingDisplayName([string]$Path) {
+        if (-not $Path) { return '' }
+        $journalName = $Path
+        if ($journalName -like 'Journal lead:*') { $journalName = $journalName.Substring(13).Trim() }
+        if ($journalName -match '^(?<file>.+?) \[volume [A-Za-z]:\\\]$') { return ($Matches.file -replace '[\x00-\x1f|]', ' ') }
+        $name = [IO.Path]::GetFileName($Path) -replace '[\x00-\x1f|]', ' '
+        if ($name -and $name -ne ']') { return $name }
+        return ($Path -replace '[\x00-\x1f|]', ' ')
+    }
+    function Format-DeletedJournalEvidence([string[]]$Evidence) {
+        $deleted = @($Evidence | Where-Object { $_ -like 'Deleted name in NTFS journal | *' })
+        $other = @($Evidence | Where-Object { $_ -notlike 'Deleted name in NTFS journal | *' })
+        $collapsed = @(foreach ($group in ($deleted | Group-Object { ($_ -split ' \| ')[1] })) {
+            $times = @($group.Group | ForEach-Object { ($_ -split ' \| ')[2] } | Sort-Object)
+            if ($group.Count -eq 1) { $group.Group[0] }
+            else { "Deleted name in NTFS journal | $($group.Name) | $($times[0]) to $($times[-1]) | $($group.Count) records | NTFS USN Journal" }
+        })
+        @($other + $collapsed)
+    }
+    function Get-FindingLocation([string]$Path) {
+        if ($Path -like 'Journal lead:*' -or $Path -match '\[volume ') { return 'journal-only' }
+        if ($DownloadsDirectory -and $Path.StartsWith($DownloadsDirectory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'Downloads' }
+        $tempRoot = [IO.Path]::GetTempPath().TrimEnd('\')
+        if ($Path.StartsWith($tempRoot + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'Temp' }
+        $desktop = [Environment]::GetFolderPath('Desktop')
+        if ($desktop -and $Path.StartsWith($desktop.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'Desktop' }
+        foreach ($root in $roots) {
+            if ($root -and $Path.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { return 'instance' }
+        }
+        'other'
+    }
     function Format-FindingPathHistory([string]$Path) {
         $change = $postLaunchChanges[$Path]
         if ($change) {
@@ -14118,7 +14290,7 @@ namespace RainCheck {
     }
     $findingGroups = @($findingPaths | Group-Object {
         if ($archiveFingerprints.ContainsKey($_)) { 'sha256:' + $archiveFingerprints[$_] } else { 'path:' + $_ }
-    } | Sort-Object { [IO.Path]::GetFileName((($_.Group | Sort-Object)[0])) }, Name)
+    } | Sort-Object { Get-FindingDisplayName ((($_.Group | Sort-Object)[0])) }, Name)
     $findingBlocks = @(for ($index = 0; $index -lt $findingGroups.Count; $index++) {
         $paths = @($findingGroups[$index].Group | Sort-Object)
         [pscustomobject]@{ Id=('F{0:D3}' -f ($index + 1)); Paths=$paths }
@@ -14245,6 +14417,7 @@ namespace RainCheck {
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
                 '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }
+                '^Deleted known client name$' { 'Known client filename (deleted)', 'The NTFS journal recorded this known client filename as deleted. The file is gone, so the bytes could not be inspected.'; break }
             }
             if (-not $result -or $classified.Contains($result[0])) { continue }
             $evidenceName = if ($reason -eq 'AutoTotem indicator') { 'Automatic totem equip' }
@@ -14253,18 +14426,28 @@ namespace RainCheck {
             $code = $Evidence | Where-Object { $_ -like "$evidenceName* | *" -and $_ -match '\.class(?:\s|$)' } | Select-Object -First 1
             $classified[$result[0]] = @{ Why=$result[1]; Code=($code -replace '^.+? \| ', '') }
         }
+        $catalogMatch = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|embedded class fingerprint)\)$' } | Select-Object -First 1
+        $catalogName = if ($catalogMatch) { $catalogMatch -replace '\s*\((?:exact hash|class fingerprint|selected class match|embedded class fingerprint)\)$', '' } else { $null }
         if (-not $classified.Count) {
-            $identity = $Reasons | Where-Object { $_ -match '\((?:exact hash|class fingerprint|selected class match|mod ID)\)$' } | Select-Object -First 1
+            if ($catalogName) {
+                "Suspected cheat: $catalogName"
+                "Why: $catalogMatch. $(Get-FlagExplanation $catalogMatch)"
+                return
+            }
+            $identity = $Reasons | Where-Object { $_ -match '\(mod ID\)$' } | Select-Object -First 1
             'Suspected cheat: Type undetermined'
             if ($identity) { "Why: $identity. $(Get-FlagExplanation $identity)" }
             else {
-                $lead = $Reasons | Where-Object { $_ -match '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$|Class file is not readable Java bytecode|encrypted class loader|recovered encrypted classes|decrypted class definition|embedded resource' } | Select-Object -First 1
+                $lead = $Reasons | Where-Object { $_ -match '^(?:Targeting and attack-like flow|Totem offhand flow|Reach setter flow|Cleartext combat module labels) \(review\)$|Class file is not readable Java bytecode|encrypted class loader|recovered encrypted classes|decrypted class definition|embedded resource|Deleted known client name' } | Select-Object -First 1
                 if ($lead) { "Why: $(Get-FlagExplanation $lead)" }
                 else { 'Why: The available indicators leave the cheat type unresolved. See the flagged evidence.' }
             }
             return
         }
-        "Suspected cheat: $($classified.Keys -join ', ')"
+        $typeNames = @($classified.Keys)
+        if ($catalogName -and $catalogName -notin $typeNames) { $typeNames = @($catalogName) + $typeNames }
+        "Suspected cheat: $($typeNames -join ', ')"
+        if ($catalogName) { "Why ($catalogName): $catalogMatch. $(Get-FlagExplanation $catalogMatch)" }
         foreach ($type in $classified.Keys) {
             "Why ($type): $($classified[$type].Why)"
             if ($classified[$type].Code) { "  Code: $($classified[$type].Code)" }
@@ -14294,7 +14477,7 @@ namespace RainCheck {
     })
     $suspectedCheatByPath = @{}
     foreach ($path in $findingPaths) {
-        if ($path -match '\.(?:jar|zip)(?:\.disabled)?$' -or $inventoryByFile.ContainsKey($path) -or $files[$path].UnexpectedExtension) {
+        if ($path -match '\.(?:jar|zip|exe)(?:\.disabled)?$' -or $inventoryByFile.ContainsKey($path) -or ($files[$path] -and $files[$path].UnexpectedExtension) -or 'Deleted known client name' -in $suspects[$path]) {
             $suspectedCheatByPath[$path] = @(Format-SuspectedCheat @($suspects[$path]) @($evidenceByFile[$path] | Sort-Object))
         }
     }
@@ -14312,7 +14495,7 @@ namespace RainCheck {
             $file = $block.Paths[0]
             $recycled = $recycledFindings[$file]
             $displayPath = if ($recycled) { $recycled.Path } else { $file }
-            $name = [IO.Path]::GetFileName($displayPath) -replace '[\x00-\x1f|]', ' '
+            $name = Get-FindingDisplayName $displayPath
             $loadedCandidates = @(foreach ($path in $block.Paths) {
                 if ($path -like '*.disabled') { continue }
                 $modInfo = $inventoryByFile[$path]
@@ -14401,6 +14584,7 @@ namespace RainCheck {
             $htmlFindingsById[$block.Id] = $htmlFinding
             if ($findingEvidenceLabels.Count -le 12) {
                 "$($block.Id) | $name$disabled | $($findingEvidenceLabels[$block.Id])"
+                "  Location: $(Get-FindingLocation $file)"
                 if ($ticketModuleEvidence) { "  $ticketModuleEvidence" }
                 "  $($evidenceSummary[0]) $($evidenceSummary[1])"
                 if ($bundleIssuesByFile[$file]) { "  Inspection limit: $($bundleIssuesByFile[$file][0])" }
@@ -14559,8 +14743,8 @@ namespace RainCheck {
                 foreach ($reason in ($suspects[$copy] | Where-Object { -not $suspects[$file].Contains($_) } | Sort-Object)) { "    Additional finding: $reason" }
                 foreach ($origin in (Get-ArchiveOriginSummary $copy $inventoryByFile[$copy])) { "    $origin" }
                 if ($downloadProvenance[$copy]) { "    $($downloadProvenance[$copy])" }
-                foreach ($record in $historyByPath[$copy]) {
-                    "    History: $(Format-History $record)"
+                foreach ($line in (Format-CollapsedHistory @($historyByPath[$copy]))) {
+                    "    History: $line"
                 }
             }
             "  Path: $file"
@@ -14592,8 +14776,8 @@ namespace RainCheck {
             if ($file -like '*.exe' -and $sysmonStatus -ne 'Checked') { "  Process history coverage: $sysmonStatus" }
             foreach ($origin in (Get-ArchiveOriginSummary $file $mod)) { "  $origin" }
             if ($downloadProvenance[$file]) { "  $($downloadProvenance[$file])" }
-            foreach ($record in $historyByPath[$file]) {
-                "  History: $(Format-History $record)"
+            foreach ($line in (Format-CollapsedHistory @($historyByPath[$file]))) {
+                "  History: $line"
             }
             $reasons = @($suspects[$file] | Sort-Object)
             $allEvidence = @($evidenceByFile[$file] | Sort-Object)
@@ -14604,6 +14788,7 @@ namespace RainCheck {
                 $visibleEvidence = @($allEvidence -notmatch $genericEvidencePattern)
                 if (-not $visibleEvidence.Count) { $visibleEvidence = @($allEvidence | Select-Object -First 1) }
             }
+            if ('Deleted known client name' -in $reasons) { $visibleEvidence = @(Format-DeletedJournalEvidence $visibleEvidence) }
             if ('AutoTotem indicator' -in $reasons) { $reasons = @($reasons | Where-Object { $_ -ne 'Inventory interaction' }) }
             '  Flagged for:'
             foreach ($reason in $reasons) {
@@ -14696,8 +14881,8 @@ namespace RainCheck {
                         "      Latest log: $(Get-LatestModLogStatus $mod)"
                     }
                     foreach ($origin in (Get-ArchiveOriginSummary $path $mod)) { "      $origin" }
-                    foreach ($record in $historyByPath[$path]) {
-                        "      History: $(Format-History $record)"
+                    foreach ($line in (Format-CollapsedHistory @($historyByPath[$path]))) {
+                        "      History: $line"
                     }
                 }
             }
@@ -15114,6 +15299,16 @@ namespace RainCheck {
         $consoleLive
         if ($consoleLoads.Count) { "Observed   $($consoleLoads -join ' | ')" }
         if ($windowsHost) { "History    $($consoleHistory -join ' | ')" }
+        if ($findingBlocks.Count) {
+            'Findings'
+            foreach ($block in $findingBlocks) {
+                $file = $block.Paths[0]
+                $typeLine = @($suspectedCheatByPath[$file] | Where-Object { $_ -like 'Suspected cheat:*' } | Select-Object -First 1)
+                $type = if ($typeLine) { $typeLine -replace '^Suspected cheat: ', '' } else { $findingHeadlines[$block.Id] }
+                "  $($block.Id) | $(Get-FindingDisplayName $file) | $type"
+            }
+        } else { 'Findings   None in the inspected files' }
+        if ($bundleIssuesByFile.Count) { "Coverage   Archive inspection incomplete for $($bundleIssuesByFile.Count) files" }
     )
     $watchReportLines = @(
         if ($liveWatch) { Format-LiveWatchReport $liveWatch; '' }
@@ -15144,6 +15339,7 @@ namespace RainCheck {
             Watch = $liveWatch
             RecordedGameIntervals = @($gameIntervals | Where-Object EndKind -eq 'exit'); MacroFiles = $macroFilePaths
             CurrentStatus = $consoleLive -replace '^Live\s+', ''
+            LiveGameCount = $liveGameCount
             ScanPrivileges = $scanPrivileges
         }
         return
@@ -15576,6 +15772,7 @@ if ($Combined) {
         Watch = $liveWatch
         RecordedGameIntervals = @($gameIntervals | Where-Object EndKind -eq 'exit'); MacroFiles = $macroFilePaths
         CurrentStatus = $consoleLive -replace '^Live\s+', ''
+        LiveGameCount = $liveGameCount
         AccountSummary = $resultSummary
         ScanPrivileges = $scanPrivileges
     }

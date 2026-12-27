@@ -6,11 +6,14 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! scanner_commit=$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github.sha' -H 'Cache-Control: no-cache' \
-    'https://api.github.com/repos/raincakecat/rain-check/commits/main') ||
-    [[ ! $scanner_commit =~ ^[0-9a-f]{40}$ ]]; then
-    printf '%s\n' 'Could not resolve the latest Rain Check commit on GitHub. Try again shortly.' >&2
-    exit 1
+fallback_commit='78c6fd1b45a0d1dbbcb2fc5f42acfdfadb9e64a8'
+if scanner_commit=$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github.sha' -H 'Cache-Control: no-cache' \
+    'https://api.github.com/repos/raincakecat/rain-check/commits/main') &&
+    [[ $scanner_commit =~ ^[0-9a-f]{40}$ ]]; then
+    :
+else
+    scanner_commit=$fallback_commit
+    printf '%s\n' "GitHub commit lookup failed. Using pinned commit $fallback_commit." >&2
 fi
 scratch=$(mktemp -d)
 trap 'rm -f -- "$scratch/RainCheck.ps1"; rmdir -- "$scratch"' EXIT

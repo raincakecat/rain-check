@@ -84,7 +84,7 @@ The scan saves read-only log and HTML reports and prints the SHA-256 of each. Bo
 
 ## How it works
 
-The launcher looks up the latest commit on GitHub's `main` branch each time you run it. It downloads the scanner from that commit and records the commit in the report. Rain Check reads Minecraft files and saved records, including the Java code inside mod archives, without running the mods. On Windows it can also inspect the running game and read available execution history.
+The launcher looks up the latest commit on GitHub's `main` branch each time you run it. If that lookup fails, it uses a pinned fallback commit and still checks the downloaded scanner hash. It records the commit in the report. A local repo copy of `run.cmd` can start a full scan, live watch, JAR inspection, or offline scan from a numbered menu. Rain Check reads Minecraft files and saved records, including the Java code inside mod archives, without running the mods. On Windows it can also inspect the running game and read available execution history.
 
 When launch history is sparse, an Administrator scan can use Windows' SRUM energy export in the same run. The report keeps only activity tied to relevant executable paths. An imported SRUM CSV works in offline mode. [Microsoft Powercfg documentation](https://learn.microsoft.com/en-us/windows-hardware/design/device-experiences/powercfg-command-line-options#option_srumutil)
 
