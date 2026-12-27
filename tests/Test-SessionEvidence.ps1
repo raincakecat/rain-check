@@ -921,6 +921,7 @@ class Fixture {
     $dateCulture = [Globalization.CultureInfo]::InvariantCulture
     $prefetchJavaStats = @{ Rows=0 }
     $prefetchJarLeads = [Collections.Generic.List[string]]::new()
+    $prefetchJarRefs = [Collections.Generic.List[object]]::new()
     $windowsHost = $true
     $localJavaDrives = @{ 'C:\' = $true }
     $prefetchModFolders = @('C:\Games\Fixture\mods\')

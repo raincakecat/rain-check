@@ -1487,6 +1487,40 @@ if (-not $discoveryReport.Contains($disabledPath) -or
     throw "Renamed, disabled, or class-identified archives were missed. $discoveryReport"
 }
 
+$renamedDownloads = Join-Path $workspace 'Renamed downloads'
+[void][IO.Directory]::CreateDirectory($renamedDownloads)
+$renamedClientJar = Join-Path $renamedDownloads 'quarterly-archive.jar'
+$renamedClientArchive = [IO.Compression.ZipFile]::Open($renamedClientJar, 'Create')
+try {
+    foreach ($entryName in @(
+        'net/futureclient/client/Future.class',
+        'myau/Myau.class',
+        'dev/dov/hack/echo/client/EchoClient.class',
+        'ru/avdeeeeeva/Client.class',
+        'dev/purxiy/mixin/Example.class',
+        'net/anubis/client/AnubisClientMod.class',
+        'dev/ferroe/FerroeClient.class',
+        'com/corz/client/CorzClient.class',
+        'dev/zprestige/prestige/client/Prestige.class',
+        'assets/augustus/pictures/cpremium-icon-128.png'
+    )) {
+        $entry = $renamedClientArchive.CreateEntry($entryName)
+        $bytes = [Text.Encoding]::ASCII.GetBytes('renamed-client-fixture')
+        $stream = $entry.Open()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+} finally { $renamedClientArchive.Dispose() }
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $renamedDownloads | Out-Null
+$renamedReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $renamedDownloads)
+foreach ($clientName in 'Future Client','Myau','Echo Client','Gooba Client','Purxiy Client','Anubis Client','Ferroe Client','C Client','Prestige','CPremium Client') {
+    if ($renamedReport -notmatch [regex]::Escape($clientName)) {
+        throw "A renamed archive lost the hash-independent $clientName rule. $renamedReport"
+    }
+}
+if ($renamedReport -match 'SHA-256 15a72d8c5236ad68cf82246e5ecc98f8df302a33e758be1b3086a7aaafc77a5c') {
+    throw 'The renamed fixture was treated as the original C Client download hash.'
+}
+
 function Add-ArchiveBytes($Archive, [string]$Name, [byte[]]$Bytes) {
     $entry = $Archive.CreateEntry($Name)
     $stream = $entry.Open()
