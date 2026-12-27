@@ -442,6 +442,24 @@ public class TracedAttack {
     }
 }
 '@
+    'net/minecraft/world/entity/Entity.java' = 'package net.minecraft.world.entity; public class Entity {}'
+    'net/minecraft/world/phys/EntityHitResult.java' = 'package net.minecraft.world.phys; public class EntityHitResult { public net.minecraft.world.entity.Entity getEntity() { return null; } }'
+    'net/minecraft/client/multiplayer/MultiPlayerGameMode.java' = 'package net.minecraft.client.multiplayer; public class MultiPlayerGameMode { public void attack(net.minecraft.world.entity.Entity player, net.minecraft.world.entity.Entity target) {} }'
+    'OfficialAttack.java' = @'
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class OfficialAttack {
+    Entity player;
+    EntityHitResult hit;
+    MultiPlayerGameMode controller;
+    void tick(ClientTickEvent event) {
+        Entity clicked = hit.getEntity();
+        controller.attack(player, clicked);
+    }
+}
+'@
     'DifferentEntity.java' = @'
 import net.minecraft.entity.Entity;
 import net.minecraft.util.hit.EntityHitResult;
@@ -716,6 +734,7 @@ $configDirectory = Join-Path $game 'config'
     Set-Content -LiteralPath (Join-Path $configDirectory 'wurst.json')
 '{"triggerBot":true}' | Set-Content -LiteralPath (Join-Path $configDirectory 'liquidbounce.json')
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
+$official = New-FixtureArchive 'official-attack.jar' 'OfficialAttack' ''
 $dependency = New-FixtureArchive 'dependency-fixture.jar' 'DifferentEntity' 'inertia'
 $dependencyDirectory = [IO.Directory]::CreateDirectory((Join-Path $mods 'extra')).FullName
 $dependencyPath = Join-Path $dependencyDirectory 'dependency fixture.jar'
@@ -1020,6 +1039,17 @@ if ($currentSection -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-att
 $sharedFinding = [regex]::Match($report,'(?ms)^F\d+ \| duplicate-id\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
 if ($sharedFinding -notmatch '(?m)^  Suspected cheat: Type undetermined\r?$' -or $sharedFinding -match 'Triggerbot-style auto-attack') {
     throw "A catalog ID or unrelated entity reference was presented as triggerbot behavior. Report: $reportPath"
+}
+$officialFinding = [regex]::Match($report,'(?ms)^F\d+ \| official-attack\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
+if ($officialFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+    $officialFinding -notmatch 'OfficialAttack\.class') {
+    throw "Official 26.1 attack names were not detected. $officialFinding"
+}
+if ($report -notmatch '(?m)^  Location: ') {
+    throw "The ticket excerpt did not include a finding location. Report: $reportPath"
+}
+if ($html -match 'Session evidence unavailable') {
+    throw 'The HTML session column still used the unavailable label.'
 }
 $loaderFinding = [regex]::Match($report,'(?ms)^F\d+ \| (?:loader-listed\.jar|disabled-mod\.jar\.disabled)\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
 if ($loaderFinding -notmatch '(?m)^  Runtime context: The current log lists a mod ID\. The exact archive load remains unverified\.' -or
@@ -1508,6 +1538,15 @@ $unreadReport = Get-RecoveryReport $unreadJar
 if ($unreadReport -notmatch 'Class file is not readable Java bytecode \| Hidden\.class') {
     throw "An unreadable class entry was skipped. $unreadReport"
 }
+$singleXorJar = Join-Path $workspace 'single-xor-class.jar'
+$singleXorArchive = [IO.Compression.ZipFile]::Open($singleXorJar, 'Create')
+try { Add-ArchiveBytes $singleXorArchive 'Hidden.class' (Protect-Xor $plainClass ([byte[]](90))) }
+finally { $singleXorArchive.Dispose() }
+$singleXorReport = Get-RecoveryReport $singleXorJar
+if ($singleXorReport -notmatch 'recovered encrypted classes \| Hidden\.class' -or
+    $singleXorReport -notmatch 'entity from a hit result flows into an attack.*Recovered Hidden\.class > Hidden\.class') {
+    throw "Single-byte XOR recovery missed an unreadable class entry. $singleXorReport"
+}
 $unreadGame = Join-Path $workspace 'Unread Instance'
 $unreadMods = Join-Path $unreadGame 'mods'
 $unreadDownloads = Join-Path $workspace 'Unread Downloads'
@@ -1576,6 +1615,26 @@ $imageJar = New-RecoveryArchive 'image-only.jar' 'ImageFixture' @{
 $imageReport = Get-RecoveryReport $imageJar
 if ($imageReport -match 'recovered encrypted classes|encrypted class loader|Class file is not readable Java bytecode|Related module labels') {
     throw "An ordinary image resource was treated as an encrypted payload. $imageReport"
+}
+
+$catalogGame = Join-Path $workspace 'Catalog Instance'
+$catalogMods = Join-Path $catalogGame 'mods'
+$catalogDownloads = Join-Path $workspace 'Catalog Downloads'
+foreach ($directory in @($catalogMods,$catalogDownloads,(Join-Path $catalogGame 'logs'))) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+$catalogJar = Join-Path $catalogMods 'catalog-hash.jar'
+Copy-Item -LiteralPath $actual -Destination $catalogJar
+$catalogHash = (Get-FileHash -LiteralPath $catalogJar -Algorithm SHA256).Hash.ToLowerInvariant()
+$catalogCsv = Join-Path $workspace 'fixture-hashes.csv'
+"Name,SHA256,Kind,Bytes,Source`nFixture Catalog Client,$catalogHash,Jar,$((Get-Item -LiteralPath $catalogJar).Length),Local fixture" |
+    Set-Content -LiteralPath $catalogCsv -Encoding ASCII
+& $scanner -Combined -Offline -MinecraftDirectory $catalogGame -DownloadsDirectory $catalogDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -CheatCatalog $catalogCsv | Out-Null
+$catalogReport = Get-Content -LiteralPath (Get-FixtureReportLog $catalogDownloads) -Raw
+$catalogFinding = [regex]::Match($catalogReport,'(?ms)^F\d+ \| catalog-hash\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+if ($catalogFinding -notmatch '(?m)^  Suspected cheat: Fixture Catalog Client' -or
+    $catalogFinding -match '(?m)^  Suspected cheat: Type undetermined\r?$') {
+    throw "A catalog hash match did not use the client name. $catalogFinding"
 }
 
 'PASS: copied ban logs, interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
