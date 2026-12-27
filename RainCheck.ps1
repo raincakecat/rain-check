@@ -1290,7 +1290,7 @@ function Get-SystemIncidentHistory([datetime]$Since) {
 
 function Get-StorageRemovalHistory([datetime]$Since, [hashtable]$Devices) {
     if (-not $Devices.Count) {
-        'Storage removal history: No mounted USB disk could be linked to a finding.'
+        'Storage removal history: No mounted USB disk was available for removal matching.'
         return
     }
     $channel = 'Microsoft-Windows-Partition/Diagnostic'
@@ -1305,7 +1305,8 @@ function Get-StorageRemovalHistory([datetime]$Since, [hashtable]$Devices) {
                 $identity = $fields['ParentId']
                 if ($fields['Capacity'] -ne '0' -or -not $identity -or -not $Devices.ContainsKey($identity)) { continue }
                 $names = $Devices[$identity]
-                "$(Format-LocalTimestamp $event.TimeCreated) | USB storage removal record | Related finding on mounted device: $names | $source"
+                $findingLabel = if ($names -eq 'No finding on the mounted volume') { 'No current finding on the mounted device' } else { "Related finding on mounted device: $names" }
+                "$(Format-LocalTimestamp $event.TimeCreated) | USB storage removal record | $findingLabel | $source"
                 Add-Timeline $event.TimeCreated 'USB storage removal record' $names $source
             } catch { continue }
         })
@@ -1317,6 +1318,411 @@ function Get-StorageRemovalHistory([datetime]$Since, [hashtable]$Devices) {
         else { 'Storage removal history: Partition/Diagnostic unavailable.' }
     }
 }
+
+function Test-SessionInventoryPath([string]$Path) {
+    if ($Path -notmatch '(?i)^[A-Z]:\\[^\r\n|]+\.exe$') { return $false }
+    $windowsRoot = if ($env:WINDIR) { $env:WINDIR.TrimEnd('\') + '\' } else { 'C:\Windows\' }
+    if ($Path.StartsWith($windowsRoot, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    if ($Path -match '(?i)\\Program Files(?: \(x86\))?\\') { return $false }
+    $leaf = [IO.Path]::GetFileName($Path)
+    if ($leaf -match '(?i)^(explorer|svchost|RuntimeBroker|SearchHost|ShellExperienceHost|dllhost|conhost|cmd|powershell|pwsh|chrome|msedge|firefox|Discord|Steam|javaw?|minecraft)\.exe$') { return $false }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $true }
+    if ($Path -match '(?i)\\(?:Temp|Downloads|Desktop|AppData\\Local\\Temp)\\') { return $true }
+    return $true
+}
+
+function Get-SessionInventoryReason([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'file currently missing' }
+    if ($Path -match '(?i)\\(?:Temp|Downloads|Desktop|AppData\\Local\\Temp)\\') { return 'user folder path' }
+    try {
+        $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+        if ($signature.Status -ne 'Valid') { return 'unsigned or untrusted signature' }
+    } catch { return 'signature unavailable' }
+    return 'unknown executable path'
+}
+
+function ConvertFrom-Rot13([string]$Value) {
+    -join @(foreach ($character in $Value.ToCharArray()) {
+        $code = [int]$character
+        if ($code -ge 65 -and $code -le 90) { [char](65 + ($code - 65 + 13) % 26) }
+        elseif ($code -ge 97 -and $code -le 122) { [char](97 + ($code - 97 + 13) % 26) }
+        else { $character }
+    })
+}
+
+function Get-RegistryValueText([Microsoft.Win32.RegistryKey]$Key, [string]$Name) {
+    try { [string]$Key.GetValue($Name) } catch { $null }
+}
+
+function Read-ShimCacheEvidence([int]$Limit = 40) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\AppCompatCache')
+        if (-not $key) { $result.Status = 'AppCompatCache key missing'; return $result }
+        $bytes = $key.GetValue('AppCompatCache')
+        if ($bytes -isnot [byte[]] -or $bytes.Length -lt 16) { $result.Status = 'AppCompatCache value missing or unreadable'; return $result }
+        $unicode = [Text.Encoding]::Unicode.GetString($bytes)
+        $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+        $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($blob in @($unicode, $ascii)) {
+            foreach ($match in [regex]::Matches($blob, '(?i)(?:\\\?\?\\)?([A-Z]:\\[^\x00\r\n|]{3,240}\.exe)')) {
+                [void]$paths.Add($match.Groups[1].Value)
+            }
+        }
+        $result.Status = "Read AppCompatCache | $($paths.Count) executable paths"
+        foreach ($path in ($paths | Sort-Object | Select-Object -First $Limit)) {
+            $presence = if (Test-Path -LiteralPath $path -PathType Leaf) { 'present' } else { 'missing or inaccessible' }
+            $result.Rows.Add("ShimCache path | $path | $presence | Execution time unverified")
+        }
+        if ($paths.Count -gt $Limit) { $result.Status += ' | Display limit reached' }
+    } catch {
+        $result.Status = if ($_.Exception -is [UnauthorizedAccessException] -or $_.Exception.GetBaseException() -is [Security.SecurityException]) { 'Access denied' } else { 'Could not be read' }
+    } finally { if ($key) { $key.Dispose() } }
+    $result
+}
+
+function Read-MuiCacheEvidence([int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache')
+        if (-not $key) { $result.Status = 'MuiCache key missing'; return $result }
+        $names = @($key.GetValueNames())
+        $result.Status = "Read MuiCache | $($names.Count) values"
+        foreach ($name in ($names | Select-Object -First 4000)) {
+            if ($name -notmatch '(?i)^[A-Z]:\\[^\r\n|]+\.exe(?:\.FriendlyAppName)?$') { continue }
+            $path = $name -replace '\.FriendlyAppName$',''
+            $label = Get-RegistryValueText $key $name
+            $result.Rows.Add("MuiCache program name | $path | $label | Folder or program presence, not launch proof")
+            if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No executable display names' }
+    } catch { $result.Status = 'Could not be read' }
+    finally { if ($key) { $key.Dispose() } }
+    $result
+}
+
+function Read-RunMruEvidence([int]$Limit = 20) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU')
+        if (-not $key) { $result.Status = 'RunMRU key missing'; return $result }
+        $order = [string]$key.GetValue('MRUList')
+        $result.Status = 'Read RunMRU'
+        foreach ($letter in $order.ToCharArray()) {
+            $command = [string]$key.GetValue([string]$letter)
+            if (-not $command) { continue }
+            $result.Rows.Add("RunMRU command | $($command.TrimEnd('\1')) | Typed command, launch unverified")
+            if ($result.Rows.Count -ge $Limit) { break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No retained commands' }
+    } catch { $result.Status = 'Could not be read' }
+    finally { if ($key) { $key.Dispose() } }
+    $result
+}
+
+function Read-RecentDocsEvidence([int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $key = $null
+    try {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Explorer\RecentDocs')
+        if (-not $key) { $result.Status = 'RecentDocs key missing'; return $result }
+        $result.Status = 'Read RecentDocs'
+        foreach ($name in @($key.GetValueNames() | Select-Object -First 200)) {
+            $value = $key.GetValue($name)
+            if ($value -isnot [byte[]] -or $value.Length -lt 4) { continue }
+            $text = [Text.Encoding]::Unicode.GetString($value)
+            $file = ($text -split '\x00',2)[0]
+            if ($file -notmatch '(?i)\.(?:exe|jar|zip|dll|ahk|rar|7z)$') { continue }
+            $result.Rows.Add("RecentDocs entry | $file | Opened-document history, launch unverified")
+            if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No matching recent executable or archive names' }
+    } catch { $result.Status = 'Could not be read' }
+    finally { if ($key) { $key.Dispose() } }
+    $result
+}
+
+function Read-ShellBagEvidence([string[]]$Needles, [int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $root = $null
+    try {
+        $root = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\BagMRU')
+        if (-not $root) { $result.Status = 'BagMRU key missing'; return $result }
+        $seen = 0
+        $stack = New-Object System.Collections.Stack
+        $stack.Push(@{ Key = $root; Path = '' })
+        $result.Status = 'Read ShellBags'
+        while ($stack.Count -and $seen -lt 4000) {
+            $node = $stack.Pop()
+            $key = $node.Key
+            $seen++
+            foreach ($subName in @($key.GetSubKeyNames() | Select-Object -First 80)) {
+                $child = $key.OpenSubKey($subName)
+                if ($child) { $stack.Push(@{ Key = $child; Path = $node.Path }) }
+            }
+            foreach ($valueName in @($key.GetValueNames() | Select-Object -First 80)) {
+                if ($valueName -notmatch '^\d+$') { continue }
+                $bytes = $key.GetValue($valueName)
+                if ($bytes -isnot [byte[]] -or $bytes.Length -lt 4) { continue }
+                $text = [Text.Encoding]::Unicode.GetString($bytes)
+                $folder = ([regex]::Matches($text, '[\u0020-\u007E]{3,80}') | ForEach-Object Value | Select-Object -Last 1)
+                if (-not $folder) { continue }
+                $matched = $false
+                foreach ($needle in $Needles) {
+                    if ($needle -and $folder -match [regex]::Escape($needle)) { $matched = $true; break }
+                }
+                if (-not $matched -and $folder -notmatch '(?i)cheat|inject|clicker|vape|slinky|drip|entropy|meteor|wurst|liquidbounce|rusher') { continue }
+                $result.Rows.Add("ShellBag folder | $folder | Folder navigation history, not launch proof")
+                if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; break }
+            }
+            if ($key -ne $root) { $key.Dispose() }
+            if ($result.Rows.Count -ge $Limit) { break }
+        }
+        if ($seen -ge 4000) { $result.Status += ' | Read limit reached' }
+        if (-not $result.Rows.Count) { $result.Status += ' | No matching folder names' }
+    } catch { $result.Status = 'Could not be read' }
+    finally { if ($root) { $root.Dispose() } }
+    $result
+}
+
+function Read-StartupEvidence([int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $locations = @(
+        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'; Label = 'HKCU Run' }
+        @{ Path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce'; Label = 'HKCU RunOnce' }
+        @{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run'; Label = 'HKLM Run' }
+        @{ Path = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce'; Label = 'HKLM RunOnce' }
+    )
+    try {
+        $result.Status = 'Read Run and Startup entries'
+        foreach ($location in $locations) {
+            if (-not (Test-Path -LiteralPath $location.Path)) { continue }
+            $item = Get-ItemProperty -LiteralPath $location.Path -ErrorAction SilentlyContinue
+            if (-not $item) { continue }
+            foreach ($property in $item.PSObject.Properties) {
+                if ($property.Name -match '^PS') { continue }
+                $result.Rows.Add("Startup entry | $($location.Label) | $($property.Name) | $($property.Value)")
+                if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; return $result }
+            }
+        }
+        foreach ($folder in @(
+            [Environment]::GetFolderPath('Startup'),
+            [Environment]::GetFolderPath('CommonStartup')
+        )) {
+            if (-not $folder -or -not (Test-Path -LiteralPath $folder -PathType Container)) { continue }
+            foreach ($file in (Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Select-Object -First 20)) {
+                $result.Rows.Add("Startup folder item | $($file.FullName)")
+                if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; return $result }
+            }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No retained Run or Startup items' }
+    } catch { $result.Status = 'Could not be read' }
+    $result
+}
+
+function Read-UsbStorEvidence([int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $root = $null
+    try {
+        $root = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Enum\USBSTOR')
+        if (-not $root) { $result.Status = 'USBSTOR key missing'; return $result }
+        $result.Status = 'Read USBSTOR history'
+        foreach ($device in @($root.GetSubKeyNames() | Select-Object -First 80)) {
+            $deviceKey = $root.OpenSubKey($device)
+            if (-not $deviceKey) { continue }
+            try {
+                foreach ($instance in @($deviceKey.GetSubKeyNames() | Select-Object -First 8)) {
+                    $instanceKey = $deviceKey.OpenSubKey($instance)
+                    if (-not $instanceKey) { continue }
+                    try {
+                        $friendly = [string]$instanceKey.GetValue('FriendlyName')
+                        if (-not $friendly) { $friendly = $device }
+                        $result.Rows.Add("USBSTOR device | $friendly | $device | $instance | Presence after unplug possible")
+                        if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; return $result }
+                    } finally { $instanceKey.Dispose() }
+                }
+            } finally { $deviceKey.Dispose() }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No retained USB storage devices' }
+    } catch {
+        $result.Status = if ($_.Exception.GetBaseException() -is [UnauthorizedAccessException]) { 'Access denied' } else { 'Could not be read' }
+    } finally { if ($root) { $root.Dispose() } }
+    $result
+}
+
+function Read-DefenderExclusionEvidence {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    try {
+        $preference = Get-MpPreference -ErrorAction Stop
+        $result.Status = 'Read Defender exclusions'
+        foreach ($path in @($preference.ExclusionPath)) { if ($path) { $result.Rows.Add("Defender exclusion path | $path") } }
+        foreach ($process in @($preference.ExclusionProcess)) { if ($process) { $result.Rows.Add("Defender exclusion process | $process") } }
+        foreach ($extension in @($preference.ExclusionExtension)) { if ($extension) { $result.Rows.Add("Defender exclusion extension | $extension") } }
+        if (-not $result.Rows.Count) { $result.Status += ' | No configured exclusions' }
+    } catch { $result.Status = 'Defender preference unavailable' }
+    $result
+}
+
+function Read-PowerShellHistoryEvidence([int]$Limit = 20) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $path = Join-Path $env:APPDATA 'Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt'
+    try {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { $result.Status = 'PowerShell history file missing'; return $result }
+        $file = Get-Item -LiteralPath $path -Force
+        if ($file.Length -gt 4MB) { $result.Status = 'PowerShell history exceeded the read limit'; return $result }
+        $result.Status = 'Read PowerShell history'
+        $pattern = '(?i)deletejournal|wevtutil\s+cl|Clear-EventLog|fsutil\s+usn|Stop-Service\s+(?:SysMain|PcaSvc|EventLog|bam)|Remove-Item.+Prefetch|vssadmin\s+delete'
+        foreach ($line in (Get-Content -LiteralPath $path -Tail 4000 -ErrorAction Stop)) {
+            if ($line -notmatch $pattern) { continue }
+            $safe = ($line -replace '[\p{C}|]', ' ').Trim()
+            if ($safe.Length -gt 240) { $safe = $safe.Substring(0,240) }
+            $result.Rows.Add("PowerShell history command | $safe")
+            if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No matching clear, delete, or service-stop commands' }
+    } catch { $result.Status = 'Could not be read' }
+    $result
+}
+
+function Test-CleanerToolName([string]$Name) {
+    $Name -match '(?i)ccleaner|bleachbit|privazer|wise(?:disk|registry)?cleaner|ccleaner64|eraser\.exe'
+}
+
+function Get-PrefetchTamperEvidence([string]$Directory) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new(); Count = 0 }
+    try {
+        if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { $result.Status = 'Prefetch folder missing'; return $result }
+        $files = @(Get-ChildItem -LiteralPath $Directory -Filter '*.pf' -Force -ErrorAction Stop)
+        $result.Count = $files.Count
+        $result.Status = "Inspected $($files.Count) Prefetch files"
+        $hashes = @{}
+        foreach ($file in ($files | Select-Object -First 512)) {
+            if ($file.Attributes -band [IO.FileAttributes]::Hidden) { $result.Rows.Add("Prefetch hidden file | $($file.Name)") }
+            if ($file.Attributes -band [IO.FileAttributes]::ReadOnly) { $result.Rows.Add("Prefetch read-only file | $($file.Name)") }
+            if ($file.Length -gt 0 -and $file.Length -le 4MB) {
+                try {
+                    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+                    if ($hashes.ContainsKey($hash)) { $result.Rows.Add("Prefetch duplicate content | $($file.Name) | $($hashes[$hash])") }
+                    else { $hashes[$hash] = $file.Name }
+                } catch {}
+            }
+            if ($result.Rows.Count -ge 30) { $result.Status += ' | Display limit reached'; break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No hidden, read-only, or duplicate Prefetch files' }
+    } catch {
+        $result.Status = if ($_.Exception -is [UnauthorizedAccessException]) { 'Access denied' } else { 'Could not be read' }
+    }
+    $result
+}
+
+function Test-CheatSiteText([string]$Text, [string[]]$Needles) {
+    if (-not $Text) { return $false }
+    foreach ($needle in $Needles) {
+        if ($needle -and $Text.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true }
+    }
+    $Text -match '(?i)vape\.gg|drip\.gg|slinky\.gg|rusherhack|meteorclient|wurstclient|liquidbounce|intent\.store|boze\.dev|mcdevforge|futureclient|198macros|clickcrystals'
+}
+
+function Read-BrowserHistoryEvidence([string[]]$Needles, [int]$Limit = 30) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    $roots = @(
+        @{ Name = 'Chrome'; Path = Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data' }
+        @{ Name = 'Edge'; Path = Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data' }
+        @{ Name = 'Brave'; Path = Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data' }
+        @{ Name = 'Firefox'; Path = Join-Path $env:APPDATA 'Mozilla\Firefox\Profiles' }
+    )
+    $checked = 0
+    $unreadable = 0
+    foreach ($root in $roots) {
+        if (-not (Test-Path -LiteralPath $root.Path -PathType Container)) { continue }
+        $files = @(if ($root.Name -eq 'Firefox') {
+            Get-ChildItem -LiteralPath $root.Path -Filter 'places.sqlite' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 4
+        } else {
+            Get-ChildItem -LiteralPath $root.Path -Filter 'History' -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 6
+        })
+        foreach ($file in $files) {
+            $checked++
+            $copy = Join-Path $env:TEMP ('RainCheck-Browser-' + [guid]::NewGuid().ToString('N') + '.db')
+            try {
+                Copy-Item -LiteralPath $file.FullName -Destination $copy -Force -ErrorAction Stop
+                $bytes = [IO.File]::ReadAllBytes($copy)
+                if ($bytes.Length -gt 64MB) { $unreadable++; continue }
+                $ascii = [Text.Encoding]::UTF8.GetString($bytes)
+                foreach ($match in [regex]::Matches($ascii, 'https?://[^\s\x00''"<>]{8,180}')) {
+                    $url = $match.Value
+                    if (-not (Test-CheatSiteText $url $Needles)) { continue }
+                    $result.Rows.Add("Browser history match | $($root.Name) | $url | Visit time unverified")
+                    if ($result.Rows.Count -ge $Limit) { break }
+                }
+                foreach ($match in [regex]::Matches($ascii, '(?i)[A-Z]:\\[^\x00\r\n|]{3,180}\.(?:jar|exe|zip|rar|7z)')) {
+                    $path = $match.Value
+                    if (-not (Test-CheatSiteText $path $Needles) -and [IO.Path]::GetFileName($path) -notmatch '(?i)vape|slinky|drip|entropy|rusher|meteor|wurst|liquidbounce') { continue }
+                    $result.Rows.Add("Browser download match | $($root.Name) | $path | Download time unverified")
+                    if ($result.Rows.Count -ge $Limit) { break }
+                }
+            } catch { $unreadable++ }
+            finally { Remove-Item -LiteralPath $copy -Force -ErrorAction SilentlyContinue }
+            if ($result.Rows.Count -ge $Limit) { break }
+        }
+        if ($result.Rows.Count -ge $Limit) { break }
+    }
+    if (-not $checked) { $result.Status = 'No supported browser history database found' }
+    elseif ($unreadable -and -not $result.Rows.Count) { $result.Status = "Browser history unreadable for $unreadable database copies" }
+    else { $result.Status = "Checked $checked browser history databases | $($result.Rows.Count) matching rows" }
+    if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached' }
+    $result
+}
+
+function Read-DnsCacheEvidence([string[]]$Needles, [int]$Limit = 20) {
+    $result = @{ Status = 'Unavailable'; Rows = [Collections.Generic.List[string]]::new() }
+    try {
+        $entries = @(Get-DnsClientCache -ErrorAction Stop)
+        $result.Status = "Read DNS cache | $($entries.Count) entries"
+        foreach ($entry in $entries) {
+            $name = [string]$entry.Entry
+            if (-not (Test-CheatSiteText $name $Needles)) { continue }
+            $result.Rows.Add("DNS cache match | $name | Lookup time unverified")
+            if ($result.Rows.Count -ge $Limit) { $result.Status += ' | Display limit reached'; break }
+        }
+        if (-not $result.Rows.Count) { $result.Status += ' | No matching cheat-site names' }
+    } catch { $result.Status = 'DNS cache unavailable' }
+    $result
+}
+
+function Get-ClickScriptEvidence([string[]]$Lines, [string]$Extension) {
+    $click = 0; $delay = 0; $loop = 0
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*(?:#|//|--)') { continue }
+        if ($line -match '(?i)(?:pyautogui\.(?:click|mouseDown)|pynput|mouse\.click|MouseClick|click\(\)|SendKeys|keybd_event|mouse_event|robot\.mousePress|SendInput)') { $click++ }
+        if ($line -match '(?i)(?:sleep|delay|time\.sleep|Start-Sleep|Thread\.Sleep)\s*\(') { $delay++ }
+        if ($line -match '(?i)\b(?:while|for|loop|repeat)\b') { $loop++ }
+    }
+    if ($click -ge 1 -and ($delay -ge 1 -or $loop -ge 1 -or $click -ge 3)) {
+        "Timed click script | $Extension | $click input calls | delay or loop present"
+    }
+}
+
+function Read-LinuxLiveEvidence([int]$ProcessId) {
+    $rows = [Collections.Generic.List[string]]::new()
+    $proc = "/proc/$ProcessId"
+    try {
+        if (Test-Path -LiteralPath "$proc/environ") {
+            $environment = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes("$proc/environ"))
+            if ($environment -match '(?:^|\x00)LD_PRELOAD=([^\x00]+)') { $rows.Add("Linux LD_PRELOAD | PID $ProcessId | $($Matches[1])") }
+        }
+        if (Test-Path -LiteralPath "$proc/maps") {
+            foreach ($line in (Get-Content -LiteralPath "$proc/maps" -TotalCount 4000 -ErrorAction Stop)) {
+                if ($line -match '\s(/tmp/\S+\.so|/dev/shm/\S+\.so)\s*$') { $rows.Add("Linux mapped library | PID $ProcessId | $($Matches[1])") }
+                if ($rows.Count -ge 20) { break }
+            }
+        }
+    } catch { $rows.Add("Linux live maps or environment unavailable for PID $ProcessId") }
+    $rows
+}
+
 if ($InspectNativeFile -and $InspectJar) { throw 'Choose either -InspectNativeFile or -InspectJar.' }
 if ($NativeStringsJson -and -not $InspectNativeFile) { throw 'Use -NativeStringsJson with -InspectNativeFile.' }
 if ([bool]$NativeFlossTool -ne [bool]$NativeFlossSha256) { throw 'Supply both -NativeFlossTool and -NativeFlossSha256.' }
@@ -4017,6 +4423,14 @@ if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
             foreach ($root in $prismRoots) { @{ Path = (Join-Path $root 'accounts.json'); Launcher = 'Prism' } }
             @{ Path = (Join-Path $HOME '.lunarclient/settings/game/accounts.json'); Launcher = 'Lunar Client account manager' }
             @{ Path = (Join-Path $dataHome 'gg.essential.mod/microsoft_accounts.json'); Launcher = 'Essential account manager' }
+            @{ Path = (Join-Path $dataHome '.labymod/accounts.json'); Launcher = 'LabyMod' }
+            @{ Path = (Join-Path $HOME '.labymod/accounts.json'); Launcher = 'LabyMod' }
+            @{ Path = (Join-Path $dataHome '.tlauncher/accounts.json'); Launcher = 'TLauncher' }
+            @{ Path = (Join-Path $HOME '.tlauncher/accounts.json'); Launcher = 'TLauncher' }
+            @{ Path = (Join-Path $dataHome 'gdlauncher_next/accounts.json'); Launcher = 'GDLauncher' }
+            @{ Path = (Join-Path $dataHome '.hmcl/accounts.json'); Launcher = 'HMCL' }
+            @{ Path = (Join-Path $HOME '.hmcl/accounts.json'); Launcher = 'HMCL' }
+            @{ Path = (Join-Path $dataHome '.sklauncher/accounts.json'); Launcher = 'SKLauncher' }
         }
     )
     foreach ($source in $profileSources) {
@@ -4054,6 +4468,21 @@ $logDirectories = @(
             if ($IsMacOS) { Join-Path $dataHome 'curseforge/minecraft/Instances' }
             foreach ($root in $modrinthRoots) { Join-Path $root 'profiles' }
             $prismInstanceRoots.ToArray()
+            Join-Path $dataHome '.labymod/instances'
+            Join-Path $HOME '.labymod/instances'
+            Join-Path $dataHome '.tlauncher/legacy/Minecraft/game'
+            Join-Path $HOME '.tlauncher/legacy/Minecraft/game'
+            Join-Path $dataHome 'gdlauncher_next/instances'
+            Join-Path $dataHome '.atlauncher/instances'
+            Join-Path $HOME '.atlauncher/instances'
+            Join-Path $dataHome '.technic/installedPacks'
+            Join-Path $HOME '.technic/installedPacks'
+            Join-Path $dataHome 'FTB/instances'
+            Join-Path $HOME 'Documents/FTB/instances'
+            Join-Path $dataHome '.hmcl/instances'
+            Join-Path $HOME '.hmcl/instances'
+            Join-Path $dataHome '.sklauncher/instances'
+            Join-Path $HOME '.salwyrr/instances'
         ) + $instanceRoots.ToArray() | Sort-Object -Unique)) {
             if (Test-Path -LiteralPath $root -PathType Container) {
                 Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
@@ -4228,7 +4657,7 @@ function Get-DriveReadLimits {
     }
 }
 if ($FullScan -and $windowsHost) {
-    $drives = @($systemDrives | Where-Object { $_.IsReady -and ($_.DriveType -eq 'Fixed' -or ($CheatScan -and $_.DriveType -eq 'Removable')) })
+    $drives = @($systemDrives | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' })
     if (-not ('RainCheck.DriveSearch' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
@@ -4370,7 +4799,12 @@ namespace RainCheck {
                         string fileName = Marshal.PtrToStringUni(IntPtr.Add(data, FileNameOffset));
                         if (checkMacro && (fileName.EndsWith(".ahk", StringComparison.OrdinalIgnoreCase) ||
                             fileName.EndsWith(".ahk2", StringComparison.OrdinalIgnoreCase) ||
-                            fileName.EndsWith(".au3", StringComparison.OrdinalIgnoreCase)) &&
+                            fileName.EndsWith(".au3", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".py", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".js", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".cs", StringComparison.OrdinalIgnoreCase) ||
+                            fileName.EndsWith(".vbs", StringComparison.OrdinalIgnoreCase)) &&
                             Interlocked.Increment(ref MacroFilesFound) <= CandidateLimit) AutoHotkey.Add(prefix + fileName);
                         if (checkClient && (ClientSizes.Contains(size) || IsNamedClientCandidate(fileName)) &&
                             Interlocked.Increment(ref ClientFilesFound) <= CandidateLimit) ClientFiles.Add(prefix + fileName);
@@ -4787,6 +5221,13 @@ if ($CheatScan) {
                     }
                     continue
                 }
+                if ($argument -match '^-Dfabric\.addMods=(?<value>.+)$') {
+                    $liveEvidence.Add("  fabric.addMods path | $($Matches.value) | Extra mods outside the mods folder need review")
+                    foreach ($path in ($Matches.value -split '[;,]')) {
+                        if ($path) { Add-JavaLaunchPath $path 'fabric.addMods' $instance $gamePid }
+                    }
+                    continue
+                }
                 if ($argument -notmatch '^(?<option>-cp|-classpath|--class-path|-p|--module-path|--upgrade-module-path|--patch-module|-jar)(?:=(?<value>.+))?$') { continue }
                 $option = $Matches.option
                 $value = $Matches.value
@@ -4836,6 +5277,10 @@ if ($CheatScan) {
                     $liveModules[$path][$gamePid] = $moduleObserved
                 }
                 $moduleSections.Add(@{ After = $liveEvidence.Count; Paths = $modulePaths })
+                $instrumentLoaded = @($modulePaths | Where-Object { [IO.Path]::GetFileName($_) -ieq 'instrument.dll' }).Count -gt 0
+                if ($instrumentLoaded -and -not $agentCount) {
+                    $liveEvidence.Add('  instrument.dll loaded without a matching -javaagent | Hot-attach review lead')
+                }
             } catch { $liveEvidence.Add('  Loaded DLLs unavailable. The process may have closed or Windows denied access.') }
             finally { if ($process) { $process.Dispose() } }
 
@@ -4925,6 +5370,18 @@ if ($CheatScan) {
                         if ($instanceLogs -cnotin $logDirectories) { $logDirectories += $instanceLogs }
                         if ($instanceLogs -cnotin $configuredLogDirectories) { $configuredLogDirectories += $instanceLogs }
                     }
+                    $linuxAgentCount = 0
+                    foreach ($argument in $arguments) {
+                        if ($argument -cmatch $javaOptionEndPattern) { break }
+                        if ($argument -match '^-(?:javaagent|agentpath):(?<value>[^=]+)') {
+                            $linuxAgentCount++
+                            $liveEvidence.Add("  Explicit Java agent: $($Matches.value)")
+                        } elseif ($argument -match '^-Dfabric\.addMods=(?<value>.+)$') {
+                            $liveEvidence.Add("  fabric.addMods path | $($Matches.value) | Extra mods outside the mods folder need review")
+                        }
+                    }
+                    if (-not $linuxAgentCount) { $liveEvidence.Add('  No explicit Java agents in launch options.') }
+                    foreach ($row in (Read-LinuxLiveEvidence $process.Id)) { $liveEvidence.Add("  $row") }
                 } catch { continue } finally { $process.Dispose() }
             }
             if (-not $liveInstances.Count) { $liveEvidence.Add('No readable same-user Minecraft Java process identified.') }
@@ -5484,6 +5941,196 @@ namespace RainCheck {
                 }
                 return null;
             }
+        }
+
+        public static int? CountUnbackedExecutableRegions(int processId, long expectedStart) {
+            if (IntPtr.Size != 8 || expectedStart <= 0) return null;
+            const uint queryAndSynchronize = 0x100400, waitTimeout = 258, committed = 0x1000, imageMemory = 0x1000000;
+            const uint executable = 0xF0;
+            using (var handle = OpenProcess(queryAndSynchronize, false, processId)) {
+                long created, exited, kernel, user;
+                if (handle.IsInvalid || !GetProcessTimes(handle, out created, out exited, out kernel, out user) ||
+                    created != expectedStart || WaitForSingleObject(handle, 0) != waitTimeout) return null;
+                var budget = System.Diagnostics.Stopwatch.StartNew();
+                long address = 0;
+                int count = 0;
+                UIntPtr size = (UIntPtr)Marshal.SizeOf(typeof(LiveMemoryRegion));
+                for (int i = 0; i < 32768 && budget.ElapsedMilliseconds < 150; i++) {
+                    LiveMemoryRegion region;
+                    if (VirtualQueryEx(handle, new IntPtr(address), out region, size) == UIntPtr.Zero) {
+                        const int InvalidParameter = 87;
+                        return address > 0 && Marshal.GetLastWin32Error() == InvalidParameter &&
+                            WaitForSingleObject(handle, 0) == waitTimeout
+                            ? (int?)count : null;
+                    }
+                    if (region.State == committed && region.Type != imageMemory && (region.Protect & executable) != 0) count++;
+                    long start = region.Base.ToInt64();
+                    ulong length = region.Size.ToUInt64();
+                    if (start < 0 || length == 0 || length > (ulong)(long.MaxValue - start)) return null;
+                    long next = start + (long)length;
+                    if (next <= address) return null;
+                    address = next;
+                }
+                return null;
+            }
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadProcessMemory(SafeFileHandle process, IntPtr address, byte[] buffer, UIntPtr size, out UIntPtr read);
+
+        public static string[] FindProcessStrings(int processId, long expectedStart, string[] needles, int maxBytes, int maxHits) {
+            var hits = new List<string>();
+            if (IntPtr.Size != 8 || expectedStart <= 0 || needles == null || needles.Length == 0) return hits.ToArray();
+            const uint queryRead = 0x101410, waitTimeout = 258, committed = 0x1000, readable = 0xEE;
+            using (var handle = OpenProcess(queryRead, false, processId)) {
+                long created, exited, kernel, user;
+                if (handle.IsInvalid || !GetProcessTimes(handle, out created, out exited, out kernel, out user) ||
+                    created != expectedStart || WaitForSingleObject(handle, 0) != waitTimeout) return null;
+                var budget = System.Diagnostics.Stopwatch.StartNew();
+                long address = 0;
+                int scanned = 0;
+                UIntPtr size = (UIntPtr)Marshal.SizeOf(typeof(LiveMemoryRegion));
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < 32768 && budget.ElapsedMilliseconds < 1500 && scanned < maxBytes && hits.Count < maxHits; i++) {
+                    LiveMemoryRegion region;
+                    if (VirtualQueryEx(handle, new IntPtr(address), out region, size) == UIntPtr.Zero) break;
+                    long start = region.Base.ToInt64();
+                    ulong length = region.Size.ToUInt64();
+                    if (start < 0 || length == 0 || length > (ulong)(long.MaxValue - start)) break;
+                    if (region.State == committed && (region.Protect & readable) != 0) {
+                        long remaining = (long)Math.Min(length, (ulong)(maxBytes - scanned));
+                        long offset = 0;
+                        while (offset < remaining && budget.ElapsedMilliseconds < 1500 && hits.Count < maxHits) {
+                            int chunk = (int)Math.Min(65536, remaining - offset);
+                            var buffer = new byte[chunk];
+                            UIntPtr read;
+                            if (!ReadProcessMemory(handle, new IntPtr(start + offset), buffer, (UIntPtr)chunk, out read) || read.ToUInt64() == 0) break;
+                            int got = (int)read.ToUInt64();
+                            scanned += got;
+                            CollectNeedleHits(buffer, got, needles, seen, hits, maxHits);
+                            offset += got;
+                            if (got < chunk) break;
+                        }
+                    }
+                    long next = start + (long)length;
+                    if (next <= address) break;
+                    address = next;
+                }
+                return hits.ToArray();
+            }
+        }
+
+        private static void CollectNeedleHits(byte[] buffer, int length, string[] needles, HashSet<string> seen, List<string> hits, int maxHits) {
+            string ascii = Encoding.ASCII.GetString(buffer, 0, length);
+            string wide = length >= 2 ? Encoding.Unicode.GetString(buffer, 0, length - (length % 2)) : "";
+            foreach (string needle in needles) {
+                if (string.IsNullOrEmpty(needle) || needle.Length < 4 || hits.Count >= maxHits) continue;
+                if ((ascii.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    wide.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) && seen.Add(needle)) {
+                    hits.Add(needle);
+                }
+            }
+        }
+
+        private delegate bool EnumWindowsProc(IntPtr window, IntPtr state);
+
+        [DllImport("user32.dll")]
+        private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr state);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr window);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
+
+        public static string[] FindMinecraftWindowAffinity() {
+            var rows = new List<string>();
+            EnumWindows(delegate(IntPtr window, IntPtr state) {
+                if (!IsWindowVisible(window) || rows.Count >= 24) return rows.Count < 24;
+                var title = new StringBuilder(512);
+                if (GetWindowText(window, title, title.Capacity) <= 0) return true;
+                string text = title.ToString();
+                if (text.IndexOf("Minecraft", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    text.IndexOf("Lunar Client", StringComparison.OrdinalIgnoreCase) < 0) return true;
+                uint processId;
+                GetWindowThreadProcessId(window, out processId);
+                uint affinity;
+                string affinityText = GetWindowDisplayAffinity(window, out affinity)
+                    ? (affinity == 0x11 ? "exclude-from-capture" : affinity == 1 ? "monitor-only" : "none")
+                    : "unavailable";
+                rows.Add("Minecraft window | PID " + processId + " | " + text.Replace('|', '/') + " | DisplayAffinity " + affinityText);
+                return true;
+            }, IntPtr.Zero);
+            return rows.ToArray();
+        }
+
+        public static string[] ReadDeletedMftNames(string volumeRoot, string[] needles, int maxRecords, int maxHits) {
+            var hits = new List<string>();
+            if (string.IsNullOrEmpty(volumeRoot) || volumeRoot.Length < 2) return hits.ToArray();
+            string device = @"\\.\" + volumeRoot.TrimEnd('\\');
+            const uint readData = 0x80000000, shareAll = 3, openExisting = 3;
+            using (var handle = CreateFile(device, readData, shareAll, IntPtr.Zero, openExisting, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid) return null;
+                var boot = new byte[512];
+                uint read;
+                if (!ReadFile(handle, boot, 512, out read, IntPtr.Zero) || read < 512) return null;
+                ushort sectorSize = BitConverter.ToUInt16(boot, 0x0B);
+                byte sectorsPerCluster = boot[0x0D];
+                if (sectorSize < 512 || sectorsPerCluster == 0) return null;
+                long mftCluster = BitConverter.ToInt64(boot, 0x30);
+                sbyte clustersPerRecord = (sbyte)boot[0x40];
+                int recordSize = clustersPerRecord < 0 ? 1 << (-clustersPerRecord) : clustersPerRecord * sectorsPerCluster * sectorSize;
+                if (recordSize < 512 || recordSize > 4096) return null;
+                long mftOffset = mftCluster * sectorsPerCluster * sectorSize;
+                var record = new byte[recordSize];
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int index = 0; index < maxRecords && hits.Count < maxHits; index++) {
+                    long offset = mftOffset + (long)index * recordSize;
+                    if (!SetFilePointer(handle, offset)) break;
+                    if (!ReadFile(handle, record, (uint)recordSize, out read, IntPtr.Zero) || read < 56) break;
+                    if (record[0] != (byte)'F' || record[1] != (byte)'I' || record[2] != (byte)'L' || record[3] != (byte)'E') continue;
+                    ushort flags = BitConverter.ToUInt16(record, 0x16);
+                    if ((flags & 1) != 0) continue;
+                    ushort attrOffset = BitConverter.ToUInt16(record, 0x14);
+                    int cursor = attrOffset;
+                    while (cursor + 24 < recordSize) {
+                        uint type = BitConverter.ToUInt32(record, cursor);
+                        uint attrLength = BitConverter.ToUInt32(record, cursor + 4);
+                        if (type == 0xFFFFFFFF || attrLength < 24 || cursor + attrLength > recordSize) break;
+                        if (type == 0x30 && record[cursor + 8] == 0) {
+                            ushort contentOffset = BitConverter.ToUInt16(record, cursor + 20);
+                            int nameAt = cursor + contentOffset;
+                            if (nameAt + 66 < recordSize) {
+                                int nameLength = record[nameAt + 64];
+                                int nameBytes = nameLength * 2;
+                                if (nameLength > 0 && nameAt + 66 + nameBytes <= recordSize) {
+                                    string name = Encoding.Unicode.GetString(record, nameAt + 66, nameBytes);
+                                    foreach (string needle in needles) {
+                                        if (!string.IsNullOrEmpty(needle) && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0 && seen.Add(name)) {
+                                            hits.Add(name);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        cursor += (int)attrLength;
+                    }
+                }
+            }
+            return hits.ToArray();
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool ReadFile(SafeFileHandle handle, byte[] buffer, uint length, out uint read, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(SafeFileHandle handle, long distance, out long newPointer, uint method);
+
+        private static bool SetFilePointer(SafeFileHandle handle, long offset) {
+            long moved;
+            return SetFilePointerEx(handle, offset, out moved, 0);
         }
 
         public static string DevicePath(string drive) {
@@ -8865,6 +9512,31 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             Add-Type -TypeDefinition $archiveIndicatorSource
         }
     }
+    if ($windowsHost -and $liveInstances.Count -and ('RainCheck.ArchiveIndicators' -as [type])) {
+        $windowRows = @()
+        try { $windowRows = @([RainCheck.ArchiveIndicators]::FindMinecraftWindowAffinity()) } catch { $liveEvidence.Add('Minecraft window display affinity unavailable') }
+        foreach ($gamePid in @($liveInstances.Keys)) {
+            $session = $liveInstances[$gamePid]
+            if ($session.Invalid -or -not $session.Start) { continue }
+            $startTicks = $session.Start.ToFileTimeUtc()
+            foreach ($window in $windowRows) {
+                if ($window -match "PID $gamePid ") { $liveEvidence.Add($window) }
+            }
+            try {
+                $unbacked = [RainCheck.ArchiveIndicators]::CountUnbackedExecutableRegions([int]$gamePid, $startTicks)
+                if ($null -ne $unbacked) { $liveEvidence.Add("Executable regions without a loaded DLL image | PID $gamePid | $unbacked | Memory contents unread") }
+                else { $liveEvidence.Add("Unbacked executable region count unavailable | PID $gamePid") }
+            } catch { $liveEvidence.Add("Unbacked executable region count unavailable | PID $gamePid") }
+            try {
+                $needles = [string[]]@('KillAura','AutoTotem','CrystalAura','AimAssist','meteordevelopment','net.wurstclient','liquidbounce','vape','slinky')
+                $memoryHits = [RainCheck.ArchiveIndicators]::FindProcessStrings([int]$gamePid, $startTicks, $needles, 48MB, 16)
+                if ($null -eq $memoryHits) { $liveEvidence.Add("Minecraft memory string sweep unavailable | PID $gamePid") }
+                elseif ($memoryHits.Count) {
+                    foreach ($hit in $memoryHits) { $liveEvidence.Add("Minecraft memory string | PID $gamePid | $hit | Review evidence, not a launch or match-use verdict") }
+                } else { $liveEvidence.Add("Minecraft memory string sweep found no catalog labels | PID $gamePid") }
+            } catch { $liveEvidence.Add("Minecraft memory string sweep unavailable | PID $gamePid") }
+        }
+    }
     $catalog = @(
         @{ Name = 'Meteor Client'; Id = 'meteor-client'; Entry = 'meteordevelopment.meteorclient.MeteorClient'; Package = 'meteordevelopment/meteorclient/' }
         @{ Name = 'Wurst'; Id = 'wurst'; Entry = 'net.wurstclient.WurstInitializer'; Package = 'net/wurstclient/' }
@@ -10403,6 +11075,16 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         [Environment]::GetFolderPath('DesktopDirectory')
         if ([Environment]::GetFolderPath('MyDocuments')) { Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'AutoHotkey' }
         if ($env:APPDATA) { Join-Path $env:APPDATA 'MacroCreator'; Join-Path $env:APPDATA 'MacroGamer' }
+        if ($env:APPDATA) {
+            Join-Path $env:APPDATA 'SteelSeries\SteelSeries Engine 3'
+            Join-Path $env:APPDATA 'Glorious Core'
+            Join-Path $env:APPDATA 'ROCCAT\SWARM'
+            Join-Path $env:APPDATA 'Bloody'
+        }
+        if ($env:LOCALAPPDATA) {
+            Join-Path $env:LOCALAPPDATA 'SteelSeries\SteelSeries Engine 3'
+            Join-Path $env:LOCALAPPDATA 'Glorious Core'
+        }
         foreach ($root in $roots) { $root; Join-Path $root 'macros'; Join-Path $root 'config' }
     ) | Where-Object { $_ } | Sort-Object -Unique
     $macroCandidates = @(
@@ -10410,7 +11092,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         foreach ($folder in $macroFolders) {
             try {
                 if (Test-Path -LiteralPath $folder -PathType Container) {
-                    Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.au3','.lua','.xml','.pmc','.mgi','.mg' | Select-Object -ExpandProperty FullName
+                    Get-ChildItem -LiteralPath $folder -File -Force | Where-Object Extension -in '.ahk','.ahk2','.au3','.lua','.xml','.pmc','.mgi','.mg','.py','.ps1','.js','.cs','.vbs' | Select-Object -ExpandProperty FullName
                 }
             } catch { $issues.Add("Macro scripts could not be listed: $folder") }
         }
@@ -10498,6 +11180,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             $lines = [IO.File]::ReadAllLines($script.FullName)
             if ($script.Extension -ieq '.au3') {
                 $details = Get-AutoItMacroEvidence $lines
+                if ($details) { Add-MacroEvidence $script $details }
+                continue
+            }
+            if ($script.Extension -in '.py','.ps1','.js','.cs','.vbs') {
+                $details = Get-ClickScriptEvidence $lines $script.Extension
                 if ($details) { Add-MacroEvidence $script $details }
                 continue
             }
@@ -11988,6 +12675,27 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 } catch { $issues.Add("Client configuration could not be read: $(Join-Path $root $relative)") }
             }
         }
+        foreach ($relative in @(
+            'meteor-client/modules.json','config/meteor-client/modules.json','meteor-client/config.json',
+            'wurst/wurst.json','config/wurst/settings.json','config/wurst.json',
+            'LiquidBounce/modules.json','config/LiquidBounce/modules.json',
+            'config/future/config.json','future/config.json',
+            '.meteor-client/modules.json'
+        )) {
+            if ($modConfigEvidence.Count -ge 40) { $modConfigLimit = $true; break }
+            $configPath = Join-Path $root $relative
+            if (-not [IO.File]::Exists($configPath)) { continue }
+            try {
+                $file = Get-Item -LiteralPath $configPath -Force
+                if ($file.Length -gt 256KB -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $raw = [IO.File]::ReadAllText($file.FullName)
+                $matching = @(foreach ($key in $configFeatures) {
+                    if ($raw -match ('(?i)"' + [regex]::Escape($key) + '"\s*:\s*(true|false)')) { "$key=$($Matches[1].ToLowerInvariant())" }
+                })
+                if (-not $matching.Count) { continue }
+                $modConfigEvidence.Add("Leftover client config | $($file.FullName) | Modified $(Format-LocalTimestamp $file.LastWriteTimeUtc) | Config only | $($matching -join ', ')")
+            } catch { $issues.Add("Leftover client configuration could not be read: $configPath") }
+        }
     }
 
     Start-ScanPhase 'Match live game and launch evidence'
@@ -12474,11 +13182,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
     $binRemovals = [Collections.Generic.List[object]]::new()
     $binStates = [Collections.Generic.List[string]]::new()
     $inventoryEvidence = @{}
+    $sessionInventory = [Collections.Generic.List[string]]::new()
+    $sessionInventoryLimit = $false
+    $screenshareEvidence = [ordered]@{}
     $removableHistory = [Collections.Generic.List[object]]::new()
     $since = (Get-Date).AddHours(-$HistoryHours)
     $macroPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $macroEvidence) {
-        if ($entry.Path -match '\.(?:ahk2?|au3)$') { [void]$macroPaths.Add($entry.Path) }
+        if ($entry.Path -match '\.(?:ahk2?|au3|py|ps1|js|cs|vbs)$') { [void]$macroPaths.Add($entry.Path) }
     }
     $macroLaunches = @{}
     $interpreterPattern = '(?:^|\\)(?:AutoHotkey(?:U32|U64|A32|32|64|UX)?|AutoIt3(?:_x64)?)\.exe$'
@@ -12578,7 +13289,12 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             return
         }
         $reference = $inventoryReferences["$sha1|$size"]
-        if (-not $reference) { return }
+        if (-not $reference) {
+            if ((Test-SessionInventoryPath $path) -and $sessionInventory.Count -lt 40) {
+                $sessionInventory.Add("Amcache inventory | $path | SHA-1 $($sha1.ToUpperInvariant()) | $(Get-SessionInventoryReason $path)")
+            } elseif (Test-SessionInventoryPath $path) { $sessionInventoryLimit = $true }
+            return
+        }
         $stamp = [datetimeoffset]::MinValue
         $rawStamp = if ($Row.KeyLastWriteTimestamp) { $Row.KeyLastWriteTimestamp } else { $Row.LastModified }
         $inventoryTime = if ([datetimeoffset]::TryParse($rawStamp,$dateCulture,'AssumeUniversal',[ref]$stamp)) { $stamp.LocalDateTime }
@@ -12691,6 +13407,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if ([IO.Path]::GetPathRoot($path) -in $diskRoots) { [IO.Path]::GetFileName($path) -replace '[\p{C}|]',' ' }
                 })
                 if ($names.Count) { $findingUsbDevices[$disk.PNPDeviceID] = ($names | Sort-Object -Unique | Select-Object -First 3) -join ', ' }
+                elseif ($disk.PNPDeviceID) { $findingUsbDevices[$disk.PNPDeviceID] = 'No finding on the mounted volume' }
             }
         }
     } catch { $removableStatus += ' | USB disk associations unavailable' }
@@ -13458,6 +14175,18 @@ namespace RainCheck {
     Show-ScanStatus 96 'Reading Windows Prefetch' -Stage:$interactive
     $prefetchStatus = Read-PrefetchLaunches
     Add-PrefetchJarFindings
+    $prefetchTamper = Get-PrefetchTamperEvidence (Join-Path $env:WINDIR 'Prefetch')
+    try {
+        foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $env:WINDIR 'Prefetch') -Filter '*.pf' -Force -ErrorAction Stop | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 80)) {
+            if ($file.Name -notmatch '^(?<exe>.+\.EXE)-[A-F0-9]{8}\.pf$') { continue }
+            $exeName = $Matches.exe
+            if ($exeName -in 'JAVA.EXE','JAVAW.EXE') { continue }
+            if ($exeName -match '^(?:SVCHOST|RUNTIMEBROKER|SEARCHHOST|SHELLEXPERIENCEHOST|DLLHOST|CONHOST|CMD|POWERSHELL|PWSH|CHROME|MSEDGE|FIREFOX|DISCORD|STEAM|EXPLORER|TASKMGR|NOTEPAD)\.EXE$') { continue }
+            $prefetchInventoryCount = @($sessionInventory | Where-Object { $_ -like 'Prefetch inventory |*' }).Count
+            if ($prefetchInventoryCount -ge 15) { break }
+            $sessionInventory.Add("Prefetch inventory | $($file.Name) | Last write $(Format-LocalTimestamp $file.LastWriteTimeUtc) | Filename lead")
+        }
+    } catch {}
     $findingPaths = @($suspects.Keys | Where-Object { $behaviorByFile.ContainsKey($_) -or @($suspects[$_] -notmatch $genericReasonPattern).Count })
     $findingPathSet = [Collections.Generic.HashSet[string]]::new([string[]]$findingPaths,[StringComparer]::OrdinalIgnoreCase)
     $reviewPaths = @($suspects.Keys | Where-Object { -not $findingPathSet.Contains($_) })
@@ -13468,13 +14197,16 @@ namespace RainCheck {
         $pcaMatches = 0
         foreach ($line in ($rows | Select-Object -Last 12000)) {
             $path,$stamp = $line -split '\|',2
-            if (-not $stamp -or $path -notlike '*.exe' -or -not (Test-TrackedPath $path)) { continue }
+            if (-not $stamp -or $path -notlike '*.exe') { continue }
             $time = [datetimeoffset]::MinValue
-            if ([datetimeoffset]::TryParse($stamp,$dateCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$time) -and
-                $time.LocalDateTime -ge $since -and $time.LocalDateTime -le (Get-Date).AddMinutes(5)) {
+            if (-not [datetimeoffset]::TryParse($stamp,$dateCulture,[Globalization.DateTimeStyles]::AssumeUniversal,[ref]$time) -or
+                $time.LocalDateTime -lt $since -or $time.LocalDateTime -gt (Get-Date).AddMinutes(5)) { continue }
+            if (Test-TrackedPath $path) {
                 Add-History $time.LocalDateTime $path 'Recorded program launch' 'Windows PCA'
                 $pcaMatches++
-            }
+            } elseif ((Test-SessionInventoryPath $path) -and $sessionInventory.Count -lt 40) {
+                $sessionInventory.Add("PCA inventory | $(Format-LocalTimestamp $time.LocalDateTime) | $path | $(Get-SessionInventoryReason $path)")
+            } elseif (Test-SessionInventoryPath $path) { $sessionInventoryLimit = $true }
         }
         $pcaStatus = "Read launch dictionary | $pcaMatches matching records in the lookback"
         if ($rows.Count -gt 12000) { $pcaStatus += ' | Read limit reached' }
@@ -13508,15 +14240,20 @@ namespace RainCheck {
                     elseif ($code -ge 97 -and $code -le 122) { [char](97 + ($code - 97 + 13) % 26) }
                     else { $character }
                 })
-                if (-not (Test-TrackedPath $path)) { continue }
+                $trackedAssist = Test-TrackedPath $path
+                if (-not $trackedAssist -and -not (Test-SessionInventoryPath $path)) { continue }
                 $value = $userAssistKey.GetValue($encoded)
                 if ($value -isnot [byte[]] -or $value.Length -ne 72) { continue }
                 $ticks = [BitConverter]::ToInt64($value,60)
                 if ($ticks -le 0 -or $ticks -gt [datetime]::MaxValue.ToFileTimeUtc()) { continue }
                 $at = [datetime]::FromFileTimeUtc($ticks).ToLocalTime()
                 if ($at -lt $since -or $at -gt (Get-Date).AddMinutes(5)) { continue }
-                $userAssistEvidence.Add("UserAssist shell activity | $(Format-LocalTimestamp $at) | $path")
-                if ($userAssistEvidence.Count -ge 20) { $userAssistStatus += ' | Display limit reached'; break }
+                if ($trackedAssist) {
+                    $userAssistEvidence.Add("UserAssist shell activity | $(Format-LocalTimestamp $at) | $path")
+                    if ($userAssistEvidence.Count -ge 20) { $userAssistStatus += ' | Display limit reached'; break }
+                } elseif ($sessionInventory.Count -lt 40) {
+                    $sessionInventory.Add("UserAssist inventory | $(Format-LocalTimestamp $at) | $path | $(Get-SessionInventoryReason $path)")
+                } else { $sessionInventoryLimit = $true }
             }
         }
     } catch { $userAssistStatus = 'Executable shell activity could not be fully read' }
@@ -13571,18 +14308,80 @@ namespace RainCheck {
         }
         if ($bam.Read) {
             $bamStatus = 'Read successfully'
+            if (-not $bam.Records.Count) { $bamStatus = 'Read successfully | No BAM records for this user' }
             foreach ($entry in $bam.Records) {
                 if ($entry.DevicePath -notmatch '^(\\Device\\[^\\]+)(\\.+)$' -or -not $driveMap.ContainsKey($Matches[1])) { continue }
                 $path = $driveMap[$Matches[1]] + $Matches[2]
+                try { $bamAt = [datetime]::FromFileTime($entry.FileTime) } catch [ArgumentOutOfRangeException] { continue }
                 if (Test-TrackedPath $path) {
-                    try { Add-History ([datetime]::FromFileTime($entry.FileTime)) $path 'Last recorded executable activity' 'Windows BAM' }
-                    catch [ArgumentOutOfRangeException] {}
+                    Add-History $bamAt $path 'Last recorded executable activity' 'Windows BAM'
+                } elseif ((Test-SessionInventoryPath $path) -and $bamAt -ge $since -and $bamAt -le (Get-Date).AddMinutes(5)) {
+                    if ($sessionInventory.Count -lt 40) {
+                        $sessionInventory.Add("BAM inventory | $(Format-LocalTimestamp $bamAt) | $path | $(Get-SessionInventoryReason $path)")
+                    } else { $sessionInventoryLimit = $true }
                 }
             }
         } elseif ($bamStatus -eq 'Unavailable') {
             $bamStatus = if ($bam.Denied) { 'Access denied' } else { 'No BAM key for this user' }
         }
     } catch { $bamStatus = 'Registry read failed' }
+
+    $cheatNeedles = [string[]]@(
+        'vape','slinky','drip','entropy','rusherhack','meteor','wurst','liquidbounce','future client',
+        '198macros','clickcrystals','boze','prestige','doomsday'
+    )
+    $screenshareEvidence.ShimCache = Read-ShimCacheEvidence
+    $screenshareEvidence.MuiCache = Read-MuiCacheEvidence
+    $screenshareEvidence.RunMru = Read-RunMruEvidence
+    $screenshareEvidence.RecentDocs = Read-RecentDocsEvidence
+    $screenshareEvidence.ShellBags = Read-ShellBagEvidence $cheatNeedles
+    $screenshareEvidence.Startup = Read-StartupEvidence
+    $screenshareEvidence.UsbStor = Read-UsbStorEvidence
+    $screenshareEvidence.DefenderExclusions = Read-DefenderExclusionEvidence
+    $screenshareEvidence.PowerShellHistory = Read-PowerShellHistoryEvidence
+    $screenshareEvidence.Browser = Read-BrowserHistoryEvidence $cheatNeedles
+    $screenshareEvidence.Dns = Read-DnsCacheEvidence $cheatNeedles
+    $screenshareEvidence.PrefetchTamper = $prefetchTamper
+    $usnDeleteStatus = 'USN journal deletion events unavailable'
+    try {
+        $usnDeletes = @(Get-WinEvent -FilterHashtable @{LogName='Application'; Id=3079; StartTime=$since} -MaxEvents 20 -ErrorAction Stop | Where-Object { $_.Id -eq 3079 })
+        $usnDeleteStatus = if ($usnDeletes.Count) { "Read Application event 3079 | $($usnDeletes.Count) records" } else { 'No Application event 3079 in the lookback' }
+        foreach ($event in $usnDeletes) {
+            $screenshareEvidence.UsnDelete = @($screenshareEvidence.UsnDelete) + @("$(Format-LocalTimestamp $event.TimeCreated) | USN journal deleted | Application event 3079")
+        }
+    } catch {
+        if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $usnDeleteStatus = 'No Application event 3079 in the lookback' }
+        else { $usnDeleteStatus = 'Application event 3079 could not be read' }
+    }
+    $screenshareEvidence.UsnDeleteStatus = $usnDeleteStatus
+    $cleanerRows = [Collections.Generic.List[string]]::new()
+    foreach ($record in $history) {
+        if (Test-CleanerToolName ([IO.Path]::GetFileName($record.Path))) { $cleanerRows.Add("Cleaner tool history | $(Format-History $record) | $($record.Path)") }
+    }
+    foreach ($row in $sessionInventory) {
+        if (Test-CleanerToolName $row) { $cleanerRows.Add("Cleaner tool inventory | $row") }
+    }
+    $screenshareEvidence.Cleaners = $cleanerRows
+    $mftStatus = 'MFT deleted-name read unavailable'
+    $mftRows = [Collections.Generic.List[string]]::new()
+    if ($FullScan -and ('RainCheck.ArchiveIndicators' -as [type])) {
+        foreach ($drive in ($systemDrives | Where-Object { $_.IsReady -and $_.DriveType -eq 'Fixed' } | Select-Object -First 4)) {
+            try {
+                $names = [RainCheck.ArchiveIndicators]::ReadDeletedMftNames($drive.Name, $cheatNeedles, 80000, 20)
+                if ($null -eq $names) { $mftStatus = 'MFT access denied or unreadable'; continue }
+                $mftStatus = 'Read bounded MFT deleted names'
+                foreach ($name in $names) { $mftRows.Add("MFT deleted name | $($drive.Name) | $name | File bytes unrecovered") }
+            } catch { $mftStatus = 'MFT deleted-name read unavailable' }
+        }
+    }
+    $screenshareEvidence.MftStatus = $mftStatus
+    $screenshareEvidence.MftRows = $mftRows
+    if ($prefetchTamper.Count -eq 0 -and $prefetchPolicy -notmatch 'disabled') {
+        $screenshareEvidence.EmptyPrefetch = 'Prefetch folder is empty while Prefetch policy is not disabled'
+    }
+    if ($bamStatus -eq 'Read successfully | No BAM records for this user') {
+        $screenshareEvidence.EmptyBam = 'BAM key was readable and contained no executable records'
+    }
 
     function Read-RecycleMetadata([string]$Path) {
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
@@ -15359,6 +16158,41 @@ namespace RainCheck {
         if ($inventoryEvidence.Count -gt 20) { "Additional Amcache catalog paths: $($inventoryEvidence.Count - 20)" }
         "Removable history: $removableStatus"
         Get-StorageRemovalHistory $testWindow $findingUsbDevices
+        "USBSTOR: $($screenshareEvidence.UsbStor.Status)"
+        $screenshareEvidence.UsbStor.Rows.ToArray()
+        'Session executable inventory'
+        if ($sessionInventory.Count) { $sessionInventory.ToArray() } else { 'No unknown, unsigned, deleted, or user-folder executable inventory rows in the lookback.' }
+        if ($sessionInventoryLimit) { 'Session executable inventory reached the 40-row display limit.' }
+        'Catalog and finding matches remain the stronger identity evidence. Inventory rows are review leads.'
+        "ShimCache: $($screenshareEvidence.ShimCache.Status)"
+        $screenshareEvidence.ShimCache.Rows.ToArray()
+        "MuiCache: $($screenshareEvidence.MuiCache.Status)"
+        $screenshareEvidence.MuiCache.Rows.ToArray()
+        "RunMRU: $($screenshareEvidence.RunMru.Status)"
+        $screenshareEvidence.RunMru.Rows.ToArray()
+        "RecentDocs: $($screenshareEvidence.RecentDocs.Status)"
+        $screenshareEvidence.RecentDocs.Rows.ToArray()
+        "ShellBags: $($screenshareEvidence.ShellBags.Status)"
+        $screenshareEvidence.ShellBags.Rows.ToArray()
+        "Startup entries: $($screenshareEvidence.Startup.Status)"
+        $screenshareEvidence.Startup.Rows.ToArray()
+        "Prefetch tamper: $($screenshareEvidence.PrefetchTamper.Status)"
+        $screenshareEvidence.PrefetchTamper.Rows.ToArray()
+        if ($screenshareEvidence.EmptyPrefetch) { $screenshareEvidence.EmptyPrefetch }
+        if ($screenshareEvidence.EmptyBam) { $screenshareEvidence.EmptyBam }
+        "USN journal deletion: $($screenshareEvidence.UsnDeleteStatus)"
+        @($screenshareEvidence.UsnDelete)
+        "Defender exclusions: $($screenshareEvidence.DefenderExclusions.Status)"
+        $screenshareEvidence.DefenderExclusions.Rows.ToArray()
+        "PowerShell history: $($screenshareEvidence.PowerShellHistory.Status)"
+        $screenshareEvidence.PowerShellHistory.Rows.ToArray()
+        if ($screenshareEvidence.Cleaners.Count) { $screenshareEvidence.Cleaners.ToArray() } else { 'Cleaner tools: No matching cleaner-tool history in the collected records.' }
+        "Browser history: $($screenshareEvidence.Browser.Status)"
+        $screenshareEvidence.Browser.Rows.ToArray()
+        "DNS cache: $($screenshareEvidence.Dns.Status)"
+        $screenshareEvidence.Dns.Rows.ToArray()
+        "MFT deleted names: $($screenshareEvidence.MftStatus)"
+        $screenshareEvidence.MftRows.ToArray()
         foreach ($entry in ($removableHistory | Sort-Object At -Descending | Select-Object -First 15)) {
             "Removable volume path match | $($entry.Action) | $(Format-LocalTimestamp $entry.At) | $($entry.Path) -> $($entry.Current) | Volume serial $($entry.Serial) | $($entry.Source)"
         }
@@ -15448,6 +16282,56 @@ namespace RainCheck {
             'Platform coverage'
             '-----------------'
             'Windows process and execution artifacts are unavailable on this platform.'
+            if ($IsLinux) {
+                foreach ($historyPath in @((Join-Path $HOME '.bash_history'), (Join-Path $HOME '.zsh_history'))) {
+                    if (-not (Test-Path -LiteralPath $historyPath -PathType Leaf)) { "Linux shell history missing | $historyPath"; continue }
+                    try {
+                        $matched = 0
+                        foreach ($line in (Get-Content -LiteralPath $historyPath -Tail 2000 -ErrorAction Stop)) {
+                            if ($line -notmatch '(?i)minecraft|javaagent|LD_PRELOAD|cheat|inject|clicker') { continue }
+                            $safe = ($line -replace '[\p{C}|]', ' ').Trim()
+                            if ($safe.Length -gt 200) { $safe = $safe.Substring(0,200) }
+                            "Linux shell history | $historyPath | $safe"
+                            if (++$matched -ge 20) { break }
+                        }
+                        if (-not $matched) { "Linux shell history | $historyPath | No matching Minecraft or preload commands" }
+                    } catch { "Linux shell history unreadable | $historyPath" }
+                }
+                if (Test-Path -LiteralPath /tmp -PathType Container) {
+                    foreach ($file in (Get-ChildItem -LiteralPath /tmp -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '(?i)\.(?:jar|so|exe)$' } | Select-Object -First 20)) {
+                        "Linux temporary payload | $($file.FullName)"
+                    }
+                }
+            }
+            if ($IsMacOS) {
+                try {
+                    $macProcesses = @(Get-Process -Name java,javaw -ErrorAction SilentlyContinue | Select-Object -First 16)
+                    if ($macProcesses.Count) {
+                        foreach ($process in $macProcesses) { "macOS Java process | PID $($process.Id) | $($process.ProcessName)" }
+                    } else { 'macOS Java process: none identified' }
+                } catch { 'macOS Java process list unavailable' }
+                foreach ($historyPath in @((Join-Path $HOME '.zsh_history'), (Join-Path $HOME '.bash_history'))) {
+                    if (Test-Path -LiteralPath $historyPath -PathType Leaf) {
+                        try {
+                            $matched = 0
+                            foreach ($line in (Get-Content -LiteralPath $historyPath -Tail 2000 -ErrorAction Stop)) {
+                                if ($line -notmatch '(?i)minecraft|javaagent|DYLD_INSERT|cheat|inject') { continue }
+                                $safe = ($line -replace '[\p{C}|]', ' ').Trim()
+                                if ($safe.Length -gt 200) { $safe = $safe.Substring(0,200) }
+                                "macOS shell history | $historyPath | $safe"
+                                if (++$matched -ge 20) { break }
+                            }
+                        } catch { "macOS shell history unreadable | $historyPath" }
+                    }
+                }
+                $launchAgents = Join-Path $HOME 'Library/LaunchAgents'
+                if (Test-Path -LiteralPath $launchAgents -PathType Container) {
+                    foreach ($file in (Get-ChildItem -LiteralPath $launchAgents -File -Force -ErrorAction SilentlyContinue | Select-Object -First 20)) {
+                        "macOS LaunchAgent | $($file.FullName)"
+                    }
+                }
+                'macOS loaded dylib listing is limited to LaunchAgents, shell history, and Java process names in this scan.'
+            }
             ''
         }
         if ($javaAssetEvidence.Count) {

@@ -6,7 +6,8 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$
 if ($errors) { throw ($errors | Out-String) }
 foreach ($name in 'Get-SessionContextDetail','Get-PostLaunchFileChange','Read-LocalShortcutTarget',
     'Read-JumpListShortcutTargets','Test-RelevantShortcutTarget','Get-CurseForgeDownloadId',
-    'Get-CurseForgeReleaseEvidence','Get-PuloverMacroDetails') {
+    'Get-CurseForgeReleaseEvidence','Get-PuloverMacroDetails','Test-SessionInventoryPath',
+    'Get-ClickScriptEvidence','Test-CheatSiteText','Test-CleanerToolName','ConvertFrom-Rot13') {
     $definition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -64,4 +65,12 @@ try {
     $Offline = $true
     if ((Get-CurseForgeReleaseEvidence $items 'fixture').Count) { throw 'Offline CurseForge evidence returned' }
 } finally { Remove-Item -LiteralPath $file.FullName }
+if (-not (Test-SessionInventoryPath 'C:\Users\Public\Downloads\unknown-loader.exe')) { throw 'Downloads inventory path was rejected' }
+if (Test-SessionInventoryPath 'C:\Windows\System32\cmd.exe') { throw 'Windows system path was treated as inventory' }
+if ((Get-ClickScriptEvidence @('import pyautogui','pyautogui.click()','time.sleep(0.05)') '.py') -notmatch 'Timed click script') { throw 'Python click script was missed' }
+if (Get-ClickScriptEvidence @('print("hello")') '.py') { throw 'Ordinary Python script was treated as a click macro' }
+if (-not (Test-CheatSiteText 'https://vape.gg/download' @('vape'))) { throw 'Cheat-site URL was missed' }
+if (Test-CheatSiteText 'https://minecraft.net' @('vape')) { throw 'Ordinary site matched the cheat-site filter' }
+if (-not (Test-CleanerToolName 'CCleaner64.exe')) { throw 'Cleaner tool name was missed' }
+if ((ConvertFrom-Rot13 'rkr') -ne 'exe') { throw 'ROT13 helper failed' }
 'Guide evidence checks passed.'

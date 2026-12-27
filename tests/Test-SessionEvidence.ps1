@@ -438,7 +438,10 @@ try {
         'USB storage removal record | Related finding on mounted device:') {
         if ([regex]::Matches($incidentSections,[regex]::Escape($event)).Count -ne 1) { throw "Missing or duplicated incident evidence: $event" }
     }
-    if ($report -match 'USBSTOR|Java application crash \| other\.exe') { throw 'The incident report included unrelated identifiers or applications.' }
+    if ($report -match 'Java application crash \| other\.exe') { throw 'The incident report included unrelated identifiers or applications.' }
+    foreach ($expected in 'Session executable inventory','ShimCache:','MuiCache:','RunMRU:','ShellBags:','USBSTOR:','Defender exclusions:','PowerShell history:','Browser history:','DNS cache:','USN journal deletion:') {
+        if (-not $report.Contains($expected)) { throw "Missing screenshare coverage line: $expected" }
+    }
     if (-not $report.Contains("Registered task | \Fixture\ScanTask | Ready | $first") -or
         -not $report.Contains("Scheduled task action started | \Fixture\ScanTask | $first | Task Scheduler event 200") -or
         $report.Contains('\Fixture\Unrelated')) { throw 'Scheduled task evidence was missed or attributed to an unrelated task.' }

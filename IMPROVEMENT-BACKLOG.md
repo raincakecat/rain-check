@@ -29,6 +29,7 @@ Common launcher path discovery, compact scan coverage counts, single-JAR diagnos
 - RAR and 7z archives, including renamed files, are extracted with 7-Zip when it is installed. Inner JAR, ZIP, EXE, and DLL files then go through the normal checks. If 7-Zip is missing, the report marks that inspection incomplete.
 - Each finding includes a short session sequence covering the identified Minecraft process, loader record, class-load record, and remaining uncertainty.
 - Windows history reports Defender detection and quarantine events for tracked files, plus the oldest and newest retained times for Sysmon, Security, and Defender.
+- Windows history now keeps a bounded session inventory of unknown executables and reads ShimCache, MuiCache, RunMRU, ShellBags, RecentDocs, Startup entries, USBSTOR, Defender exclusions, PowerShell history, Application event 3079, Prefetch tamper attributes, filtered browser and DNS matches, and bounded MFT deleted names.
 - Future, Prestige, Gooba, Purxiy, and C Client now have paired method fingerprints from the published MCDevForge binaries. Those fingerprints ignore class names, so a relocated rebuild can still match when the two methods keep the same instruction shape.
 - A supplied `.mrpack` can be compared with the selected instance's top-level mod files. Linux now has a same-user process lookup for identifying a running game and its instance, with a portable regression fixture.
 - Resource pack findings show when a higher-priority local pack in the latest recorded reload contains the same flagged asset on disk. Resolving effective models and textures across the full stack remains a follow-up.
@@ -370,6 +371,6 @@ Suggested order. Ship the scoped static native pass and evidence layout first. A
 
 ## Review notes
 
-- SSTool is useful as a map of artifact parsers and tools. Several projects describe memory or DNS checks, and some advertised MacroScanner sections are marked planned. Current scope is passive inspection of game files, saved logs, and targeted local records. Broad memory or DNS collection, browser and Discord history, registry repair, and remote authentication are outside this backlog.
+- SSTool is useful as a map of artifact parsers and tools. Several projects describe memory or DNS checks, and some advertised MacroScanner sections are marked planned. Current scope is passive inspection of game files, saved logs, targeted local records, filtered browser and DNS matches, and a bounded Minecraft memory string sweep. Discord history, registry repair, and remote authentication remain outside this backlog.
 - Public descriptions and source excerpts were reviewed. Third-party tools and cheat samples were never run for this review. The small README-only analyzer repositories supplied too little implementation detail to use as references.
 - Before shipping, test positive cases and ordinary controls, including forged metadata, repacked JARs, shared mod IDs, stock event libraries, partial journal retention, disabled mods, and missing or stale logs. Compare findings and timings on the same Lunar profile.
