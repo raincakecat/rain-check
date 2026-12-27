@@ -1480,8 +1480,21 @@ if ($InspectNativeFile) { $FullScan = $false }
 if ($Combined -or $InspectNativeFile) { $CheatScan = $true }
 if ($InspectJar) {
     $jarToInspect = Get-Item -LiteralPath $InspectJar -Force
+    $inspectPacked = $false
+    if (-not $previousFinding -and [IO.Path]::GetExtension($jarToInspect.Name) -notin '.jar','.zip','.rar','.7z','.disabled') {
+        try {
+            $headerStream = [IO.File]::Open($jarToInspect.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $header = New-Object byte[] 6
+                $read = $headerStream.Read($header, 0, 6)
+                $inspectPacked = ($read -ge 4 -and $header[0] -eq 0x50 -and $header[1] -eq 0x4B) -or
+                    ($read -ge 4 -and $header[0] -eq 0x52 -and $header[1] -eq 0x61 -and $header[2] -eq 0x72 -and $header[3] -eq 0x21) -or
+                    ($read -ge 6 -and $header[0] -eq 0x37 -and $header[1] -eq 0x7A -and $header[2] -eq 0xBC -and $header[3] -eq 0xAF)
+            } finally { $headerStream.Dispose() }
+        } catch {}
+    }
     if ($jarToInspect.PSIsContainer -or ($jarToInspect.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
-        (-not $previousFinding -and [IO.Path]::GetExtension($jarToInspect.Name) -notin '.jar','.zip','.disabled')) { throw 'Select a regular JAR or ZIP archive.' }
+        (-not $previousFinding -and [IO.Path]::GetExtension($jarToInspect.Name) -notin '.jar','.zip','.rar','.7z','.disabled' -and -not $inspectPacked)) { throw 'Select a regular JAR, ZIP, RAR, or 7z archive.' }
     $CheatScan = $true
     $Combined = $false
     $FullScan = $false
@@ -8290,7 +8303,17 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             // Vector Addon 0.4.0: PacketHoleFill.onPreTick and SurroundPlus.onPreTick.
             new string[] { "Vector Addon 0.4.0", "FE01EE24B376092D22C488395E985A13FA063594111D93AC3124355033851D2B", "7D7780C0C7E2FF7653C643FC1C12D81A47C9C37D04274FA647A0AEC81AE3F998" },
             // ThunderHack 1.7: Aura.attack and AutoTotem.swapTo.
-            new string[] { "ThunderHack 1.7 for 1.21", "4928FB6DCD92E100A0DBE7DA9E92B6635BEE33F22CD1D92B28347739508BD0F5", "8AFB92C0873DF45AAECBB6FBF8596BD863702D7B1A57416855ED5FE217469ED5" }
+            new string[] { "ThunderHack 1.7 for 1.21", "4928FB6DCD92E100A0DBE7DA9E92B6635BEE33F22CD1D92B28347739508BD0F5", "8AFB92C0873DF45AAECBB6FBF8596BD863702D7B1A57416855ED5FE217469ED5" },
+            // Future Client published inner JAR: two obfuscated combat methods from the MCDevForge binary.
+            new string[] { "Future Client published inner JAR", "6A726F3345E9CBD6EC002F9C42A94E325729377FD9D9F54DA7FCF2293F4738A5", "EE550E967747287823E498FD8BAD5DFCDEB89A0CBEAFD84C348F4E3A5B0F8628" },
+            // Prestige 0.1.0: InventoryUtil.clickContainerSlot and AutoElytra.onClientTick.
+            new string[] { "Prestige 0.1.0 published JAR", "77116B5326D2E9CD13651CDE7197BF23CE190C642A83FFC4537B2092E678BCDF", "9CA8C0D14A46F7DBFF01D3707A01253128EB86D29996A12019A43E2763CA76EF" },
+            // Gooba: AutoTotem.equipPreparedTotem and TriggerBot.onTick.
+            new string[] { "Gooba published JAR", "FD0BEFF98591DFB23F4FB46C46F6890813289DA0B008EA23EA5F25E694018F8A", "76269578C98E3BF91F5DB657EC0F19679A1814FED710FC68724941743557A7CF" },
+            // Purxiy published inner JAR: beforeAttack and equipTotem.
+            new string[] { "Purxiy published inner JAR", "3B25FC5C86D5D71FCC7A500951453A5D9C21E2BDF49BFBCEE49E692545584D71", "9DD6B235E6CD7F4A5C36127D01B60BB34DE23C94C4CA84B467D3E3E219F2D40C" },
+            // C Client: AutoClicker.swingOrAttack and AutoTotem.onReset.
+            new string[] { "C Client published JAR", "66A166517B7C09595D985D89B5DD8DB316B722677C4FB6E02226F59A74D0804A", "02FC03BC4594DF6412E9E39C2A4F1E224B13B19B7EDFEC5BE404CE9C6A6F9ABF" }
         };
 
         public static string[] BehaviorReferenceRows() {
@@ -9019,6 +9042,36 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 'c0f629d0b2ec034ac28ea3bfc8e75e469aeb362ee5d43079bf7cb948db0537a3' = 'Impact Java installer 0.9.5'
             }
         }
+        @{
+            Paths = [string[]]@('net/futureclient/loader/SR.class', 'net/futureclient/loader/In.class', 'net/futureclient/loader/St.class')
+            Matches = @{
+                '936029167463A3E394942A9B8A2DDF6594A3C1A903A855F57C915E1ABE8FD934' = 'Future Client published inner JAR'
+            }
+        }
+        @{
+            Paths = [string[]]@('dev/zprestige/prestige/client/Prestige.class', 'dev/zprestige/prestige/module/combat/KillAura.class', 'dev/zprestige/prestige/module/combat/AutoTotem.class')
+            Matches = @{
+                'EA95B6F8CC61B786FBDFD7430631D8519621C6AF2A840DD7692FADEE25BC935E' = 'Prestige 0.1.0 published JAR'
+            }
+        }
+        @{
+            Paths = [string[]]@('ru/avdeeeeeva/Client.class', 'ru/avdeeeeeva/module/impl/combat/KillAura.class', 'ru/avdeeeeeva/module/impl/combat/AutoTotem.class')
+            Matches = @{
+                '8C26171D3089688D6F8B67D01F72F536FFF6DA8A53F8AD4835B4B4BFBE184A24' = 'Gooba published JAR'
+            }
+        }
+        @{
+            Paths = [string[]]@('dev/purxiy/c/e.class', 'dev/purxiy/c/d.class', 'dev/purxiy/b/y.class')
+            Matches = @{
+                '060507B3DF815FB561EF0F44C30C84A643E230ED54029E242712950E364F0F05' = 'Purxiy published inner JAR'
+            }
+        }
+        @{
+            Paths = [string[]]@('com/corz/client/CorzClient.class', 'com/corz/client/categories/combat/CrystalAura.class', 'com/corz/client/categories/combat/AutoTotem.class')
+            Matches = @{
+                '9225C57165CFB368955C98F784B4265C9013F0AABE12E45AA6772AF0F76F4684' = 'C Client published JAR'
+            }
+        }
     )
     function Get-MatchingClassSet($Archive) {
         foreach ($reference in $selectedClassReferences) {
@@ -9741,6 +9794,51 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
         catch { return $false }
     }
+    function Get-PackedArchiveKind([string]$Path) {
+        try {
+            $probe = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite, Delete')
+            try {
+                $header = New-Object byte[] 6
+                $read = $probe.Read($header, 0, 6)
+                if ($read -ge 4 -and $header[0] -eq 0x50 -and $header[1] -eq 0x4B) { return 'zip' }
+                if ($read -ge 4 -and $header[0] -eq 0x52 -and $header[1] -eq 0x61 -and $header[2] -eq 0x72 -and $header[3] -eq 0x21) { return 'rar' }
+                if ($read -ge 6 -and $header[0] -eq 0x37 -and $header[1] -eq 0x7A -and $header[2] -eq 0xBC -and $header[3] -eq 0xAF -and $header[4] -eq 0x27 -and $header[5] -eq 0x1C) { return '7z' }
+            } finally { $probe.Dispose() }
+        } catch {}
+        return $null
+    }
+    function Find-SevenZipTool {
+        foreach ($candidate in @((Join-Path ${env:ProgramFiles} '7-Zip\7z.exe'), (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe'))) {
+            if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+        }
+        $command = Get-Command 7z.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($command) { return $command.Source }
+        return $null
+    }
+    $packedArchiveRoots = [Collections.Generic.List[string]]::new()
+    function Expand-PackedClientArchive([string]$Path, [string]$Kind) {
+        $tool = Find-SevenZipTool
+        if (-not $tool) {
+            $issues.Add("RAR or 7z inspection needs 7-Zip: $Path")
+            return $null
+        }
+        $scratch = Join-Path ([IO.Path]::GetTempPath()) ('RainCheck-Pack-' + [guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($scratch)
+        try {
+            $output = & $tool x -y "-o$scratch" -- $Path 2>&1
+            if ($LASTEXITCODE) { throw ($output | Out-String) }
+            $extracted = @(Get-ChildItem -LiteralPath $scratch -Recurse -File -Force -ErrorAction SilentlyContinue)
+            if ($extracted.Count -gt 4000 -or (@($extracted | Measure-Object Length -Sum).Sum -gt 512MB)) {
+                throw 'Packed archive extraction exceeded the size or file limit.'
+            }
+            $packedArchiveRoots.Add($scratch)
+            return $scratch
+        } catch {
+            $issues.Add("Packed archive could not be extracted ($Kind): $Path")
+            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+            return $null
+        }
+    }
     function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot, [switch]$ProbeLooseJars, [switch]$InspectArchives) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -9805,7 +9903,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 try {
                                     $firstByte = $probe.ReadByte()
                                     $secondByte = $probe.ReadByte()
-                                    $disguised = $firstByte -eq 80 -and $secondByte -eq 75 -and $probe.ReadByte() -eq 3 -and $probe.ReadByte() -eq 4
+                                    $thirdByte = $probe.ReadByte()
+                                    $fourthByte = $probe.ReadByte()
+                                    $disguised = $firstByte -eq 80 -and $secondByte -eq 75 -and $thirdByte -eq 3 -and $fourthByte -eq 4
+                                    if (-not $disguised -and $firstByte -eq 0x52 -and $secondByte -eq 0x61 -and $thirdByte -eq 0x72 -and $fourthByte -eq 0x21) { $disguised = $true }
+                                    if (-not $disguised -and $firstByte -eq 0x37 -and $secondByte -eq 0x7A -and $thirdByte -eq 0xBC -and $fourthByte -eq 0xAF) { $disguised = $true }
                                     if ($firstByte -eq 77 -and $secondByte -eq 90 -and $child.Extension -notin '.exe','.dll') {
                                         [void]$discoveredExePaths.Add($child.FullName)
                                     }
@@ -9816,7 +9918,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             if ($child.Name -like '*.disabled') { $disguised = $false }
                         }
                         $inspectKnownArchive = $child.Name -match $knownArchiveNames
-                        $archiveFile = $child.Extension -iin '.jar','.zip','.disabled' -or $disguised -or $child.Name -match '\.(?:jar|zip)\.disabled$'
+                        $archiveFile = $child.Extension -iin '.jar','.zip','.rar','.7z','.disabled' -or $disguised -or $child.Name -match '\.(?:jar|zip|rar|7z)\.disabled$'
                         $probeClasses = $ProbeLooseJars -and $archiveFile
                         $inspectArchive = $InspectArchives -and $archiveFile
                         if ($NameOnly -and -not $inspectKnownArchive -and -not $probeClasses -and -not $inspectArchive -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
@@ -10117,14 +10219,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
     }
     foreach ($root in $roots) {
-        Add-ScanFiles $root @('.jar', '.zip') $false $true
-        Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip', '.disabled') $true $true $false $root
-        Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip', '.disabled') $true $true
+        Add-ScanFiles $root @('.jar', '.zip', '.rar', '.7z') $false $true
+        Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip', '.rar', '.7z', '.disabled') $true $true $false $root
+        Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip', '.rar', '.7z', '.disabled') $true $true
         Add-ScanFiles (Join-Path $root 'libraries/EMC') @('.jar', '.zip') $true $false -ProbeLooseJars
-        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -InspectArchives
+        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.rar', '.7z', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -InspectArchives
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ -and -not $InspectJar } | Sort-Object -Unique) {
-        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars -InspectArchives
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.rar', '.7z', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars -InspectArchives
     }
     foreach ($path in $driveClientPaths) {
         if ($files.ContainsKey($path)) { continue }
@@ -10139,6 +10241,26 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
     if ($InspectJar) {
         $files.Clear()
         $files[$jarToInspect.FullName] = [pscustomobject]@{ File=$jarToInspect; Inspect=$true; ModRoot=''; UnexpectedExtension=$false }
+    }
+    foreach ($packedPath in @($files.Keys)) {
+        $packedKind = Get-PackedArchiveKind $packedPath
+        if ($packedKind -notin 'rar','7z') { continue }
+        $expanded = Expand-PackedClientArchive $packedPath $packedKind
+        if (-not $expanded) { continue }
+        $review.Add("Packed archive contents | $packedKind | $packedPath")
+        foreach ($inner in @(Get-ChildItem -LiteralPath $expanded -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+            if ($inner.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $innerArchive = $inner.Name -match '\.(?:jar|zip)(?:\.disabled)?$' -or (Get-PackedArchiveKind $inner.FullName) -eq 'zip'
+            $innerNative = $inner.Extension -in '.exe','.dll'
+            if (-not $innerArchive -and -not $innerNative) { continue }
+            if ($innerNative) {
+                if ($inner.Extension -ieq '.dll') { [void]$discoveredNativePaths.Add($inner.FullName) }
+                if ($inner.Extension -ieq '.exe') { [void]$discoveredExePaths.Add($inner.FullName) }
+            }
+            if (-not $files.ContainsKey($inner.FullName)) {
+                $files[$inner.FullName] = [pscustomobject]@{ File = $inner; Inspect = [bool]$innerArchive; ModRoot = $files[$packedPath].ModRoot; UnexpectedExtension = $false; ProbeClasses = [bool]$innerArchive }
+            }
+        }
     }
     $manifestArchiveSources = @{}
     function Get-ManifestArchiveDependencies([IO.FileInfo]$File) {
@@ -11127,6 +11249,10 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     $issues.Add("Archive inspection skipped above 512 MiB: $path")
                     continue
                 }
+                if ((Get-PackedArchiveKind $path) -in 'rar','7z') {
+                    $issues.Add("Packed archive inspected through extracted contents: $path")
+                    continue
+                }
                 $archive = if ($prepared) { $prepared.Archive } else { [IO.Compression.ZipArchive]::new($stream, 'Read', $true) }
                 if ($archive.Entries.Count -gt 50000) {
                     $issues.Add("Archive inspection skipped above 50,000 entries: $path")
@@ -12028,6 +12154,32 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid }).Count) { return 'No Minecraft process running.' }
         if (-not @($liveInstances.Values | Where-Object { -not $_.Invalid -and $_.Root }).Count) { return 'Minecraft is running. Its instance directory could not be verified.' }
         'Found on disk, no load record.'
+    }
+    function Get-FindingSessionSequence([string]$Path, $Mod) {
+        $lines = [Collections.Generic.List[string]]::new()
+        $lines.Add('Session sequence:')
+        $games = @($liveInstances.GetEnumerator() | Where-Object { -not $_.Value.Invalid } | Sort-Object Key)
+        if ($games.Count -eq 1) {
+            $start = if ($games[0].Value.Start) { Format-LocalTimestamp $games[0].Value.Start } else { 'unknown' }
+            $lines.Add("  Minecraft PID $($games[0].Key) started $start")
+        } elseif ($games.Count -gt 1) {
+            $lines.Add("  $($games.Count) Minecraft processes were identified. Load records below stay tied to a PID.")
+        } else {
+            $lines.Add('  No live Minecraft process was identified for this scan.')
+        }
+        $links = @(Get-CurrentInstanceEvidence $Path $Mod)
+        $loader = @($links | Where-Object { $_ -like 'Loader discovered this archive*' } | Select-Object -First 1)
+        $listed = @($links | Where-Object { $_ -like '* listed mod ID *' } | Select-Object -First 1)
+        $classLoad = @($links | Where-Object { $_ -like 'JVM loaded class*' } | Select-Object -First 1)
+        $dll = @($links | Where-Object { $_ -like 'Loaded DLL*' } | Select-Object -First 1)
+        if ($loader) { $lines.Add("  $($loader[0])") } else { $lines.Add('  Loader archive record: none linked.') }
+        if ($listed) { $lines.Add("  $($listed[0])") }
+        if ($classLoad) { $lines.Add("  $($classLoad[0])") } else { $lines.Add('  JVM class-load record: none linked.') }
+        if ($dll) { $lines.Add("  $($dll[0])") }
+        $historyHit = @($history | Where-Object { $_.Path -eq $Path } | Sort-Object At -Descending | Select-Object -First 1)
+        if ($historyHit) { $lines.Add("  Windows history: $($historyHit[0].Action) | $(Format-LocalTimestamp $historyHit[0].At) | $($historyHit[0].Source)") }
+        $lines.Add('  Remaining uncertainty: feature use stays unverified unless a load or module record is listed above.')
+        return $lines
     }
     function Get-ModifiedAfterRecord([string]$Path, $At) {
         if (-not $At -or -not $files.ContainsKey($Path)) { return }
@@ -14855,6 +15007,7 @@ namespace RainCheck {
             foreach ($line in $suspectedCheatByPath[$file]) { "  $line" }
             "  Result: $($findingEvidenceLabels[$block.Id])"
             foreach ($line in $htmlFindingsById[$block.Id].EvidenceSummary) { "  $line" }
+            foreach ($line in (Get-FindingSessionSequence $file $inventoryByFile[$file])) { "  $line" }
             $mod = $inventoryByFile[$file]
             "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
             foreach ($copy in ($block.Paths | Select-Object -Skip 1)) {
@@ -15113,10 +15266,67 @@ namespace RainCheck {
             $recentShortcutEvidence.ToArray()
             'Shortcut timestamps describe the saved link. Target launch is unverified.'
         }
+        function Get-EventChannelBounds([string]$LogName) {
+            try {
+                $log = Get-WinEvent -ListLog $LogName -ErrorAction Stop
+                $oldest = Get-WinEvent -LogName $LogName -MaxEvents 1 -Oldest -ErrorAction Stop
+                $newest = Get-WinEvent -LogName $LogName -MaxEvents 1 -ErrorAction Stop
+                $oldestText = if ($oldest.TimeCreated) { Format-LocalTimestamp $oldest.TimeCreated } else { 'unknown' }
+                $newestText = if ($newest.TimeCreated) { Format-LocalTimestamp $newest.TimeCreated } else { 'unknown' }
+                "$LogName | oldest retained $oldestText | newest retained $newestText | records $($log.RecordCount) | mode $($log.LogMode)"
+            } catch [System.Exception] {
+                if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*' -or $_.Exception.Message -match 'No events were found|does not exist') { "$LogName | Event log missing" }
+                elseif ($_.Exception -is [UnauthorizedAccessException] -or $_.FullyQualifiedErrorId -like '*Unauthorized*') { "$LogName | Access denied" }
+                else { "$LogName | Could not be read" }
+            }
+        }
+        'Windows event source bounds'
+        Get-EventChannelBounds 'Microsoft-Windows-Sysmon/Operational'
+        Get-EventChannelBounds 'Security'
+        Get-EventChannelBounds 'Microsoft-Windows-Windows Defender/Operational'
+        $defenderStatus = 'Checked'
+        try {
+            $defenderEvents = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational'; Id=1116,1117,1118,1119; StartTime=$since} -MaxEvents 200 -ErrorAction Stop)
+            if ($defenderEvents.Count -eq 200) { $defenderStatus = 'Read limit reached' }
+            $defenderRows = 0
+            foreach ($event in $defenderEvents) {
+                $data = @{}
+                foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
+                $target = @($data['Path'], $data['Process Name'], $data['Detection Path'] | Where-Object { $_ -match '^[A-Z]:\\' } | Select-Object -First 1)
+                if (-not $target) { continue }
+                $targetPath = ($target -replace '^file:_+', '') -replace '[\p{C}|]', '_'
+                $targetName = [IO.Path]::GetFileNameWithoutExtension($targetPath)
+                if (-not (Test-TrackedPath $targetPath) -and -not $suspects.ContainsKey($targetPath) -and $targetName -notmatch $standaloneNames -and [IO.Path]::GetFileName($targetPath) -notmatch $knownArchiveNames) { continue }
+                $threat = if ($data['Threat Name']) { $data['Threat Name'] } else { 'unnamed detection' }
+                $action = switch ($event.Id) { 1116 { 'Defender detected a threat' } 1117 { 'Defender took action' } 1118 { 'Defender action failed' } 1119 { 'Defender remediation succeeded' } default { "Defender event $($event.Id)" } }
+                "$(Format-LocalTimestamp $event.TimeCreated) | $action | $threat | $targetPath | Defender event $($event.Id)"
+                $defenderRows++
+            }
+            if (-not $defenderRows) { 'Defender history: No matching detection or quarantine records for tracked files.' }
+        } catch {
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingLogsFound*') { $defenderStatus = 'Event log missing' }
+            elseif ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $defenderStatus = 'No matching Windows events' }
+            else { $defenderStatus = 'Could not be read' }
+            "Defender history: $defenderStatus"
+        }
+        if ($defenderStatus -ne 'Checked') { "Defender history: $defenderStatus" }
         "Windows BAM: $bamStatus"
         foreach ($line in ($serviceHistory -match '^(?:bam|SysMain) \| ')) { "  $line" }
         "Windows Prefetch: $prefetchStatus"
         "Prefetch policy: $prefetchPolicy"
+        $prefetchIdentity = @($history | Where-Object { $_.Source -eq 'Windows Prefetch' -and $_.Path -match '^[A-Z]:\\' } | Sort-Object At -Descending | Select-Object -ExpandProperty Path -Unique | Select-Object -First 20)
+        foreach ($check in (& $verifyModules ([string[]]$prefetchIdentity))) {
+            $present = Test-Path -LiteralPath $check.Path -PathType Leaf
+            if ($check.Hash) {
+                $publisher = if ($check.Signer) { " | Signer: $($check.Signer)" } else { '' }
+                "Prefetch path identity | $($check.Path) | Present | SHA-256 $($check.Hash) | Signature: $($check.Signature)$publisher"
+            } elseif ($present) {
+                "Prefetch path identity | $($check.Path) | Present | Current file identity unavailable"
+            } else {
+                "Prefetch path identity | $($check.Path) | File currently missing or inaccessible"
+            }
+        }
+        if ($prefetchIdentity.Count) { 'Prefetch hashes and signatures describe the files read during this scan. A reused path can hold a different file.' }
         if ($prefetchFileChanges.Count) {
             foreach ($record in $prefetchFileChanges) { "Prefetch file history | $(Format-History $record) | $($record.Path)" }
             if ($prefetchFileChanges.Action -like 'Security descriptor changed*') {
@@ -15180,6 +15390,8 @@ namespace RainCheck {
                 $publisher = if ($current.Signer) { " | Signer: $($current.Signer)" } else { '' }
                 "  Current file SHA-256: $($current.Hash) | Signature: $($current.Signature)$publisher"
             } elseif ($current) { '  Current file identity unavailable.' }
+            elseif (Test-Path -LiteralPath $record.Path -PathType Leaf) { '  Current file present. Hash skipped because of size or read limits.' }
+            else { '  File currently missing or inaccessible' }
         }
         if ($bamFileChecks.Count) { 'Current hashes and signatures describe the files read during this scan.' }
         if (-not $bamHistory.Count -and $bamStatus -eq 'Read successfully') { 'No matching BAM timestamps in the lookback window.' }
@@ -15916,6 +16128,16 @@ if ($Combined) {
         } finally {
             $liveWatchWorker.Worker.Dispose()
             $liveWatchWorker.Finish.Dispose()
+        }
+    }
+    if ($packedArchiveRoots) {
+        $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+        foreach ($root in $packedArchiveRoots) {
+            $resolved = Get-Item -LiteralPath $root -ErrorAction SilentlyContinue
+            if ($resolved -and $resolved.Parent.FullName -eq $tempRoot -and $resolved.Name -match '^RainCheck-Pack-[0-9a-f]{32}$' -and
+                -not ($resolved.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Remove-Item -LiteralPath $resolved.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }

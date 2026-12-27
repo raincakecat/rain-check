@@ -42,7 +42,8 @@ $java = [ordered]@{
     'net/minecraft/class_1536.java' = 'package net.minecraft; public class class_1536 { public boolean field_23232; }'
     'net/minecraft/class_1802.java' = 'package net.minecraft; public class class_1802 { public static Object field_8378; }'
     'net/minecraft/class_1799.java' = 'package net.minecraft; public class class_1799 { public boolean method_31574(Object item) { return false; } }'
-    'net/minecraft/class_636.java' = 'package net.minecraft; public class class_636 { public void method_2919(Object player, Object hand) {} }'
+    'net/minecraft/class_636.java' = 'package net.minecraft; public class class_636 { public void method_2919(Object player, Object hand) {} public void method_2918(class_1297 player, class_1297 target) {} }'
+    'net/minecraft/class_3966.java' = 'package net.minecraft; public class class_3966 { public class_1297 method_17782() { return null; } }'
     'WorldAutomationFixture.java' = @'
 import net.minecraft.*;
 import net.minecraft.client.network.ClientPlayerInteractionManager;
@@ -460,6 +461,33 @@ public class OfficialAttack {
     }
 }
 '@
+    'MappedAttack.java' = @'
+import net.minecraft.class_1297;
+import net.minecraft.class_3966;
+import net.minecraft.class_636;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class MappedAttack {
+    class_1297 player;
+    class_3966 hit;
+    class_636 controller;
+    void tick(ClientTickEvent event) {
+        class_1297 clicked = hit.method_17782();
+        controller.method_2918(player, clicked);
+    }
+}
+'@
+    'OfficialHud.java' = @'
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class OfficialHud {
+    EntityHitResult hit;
+    void tick(ClientTickEvent event) {
+        Entity clicked = hit.getEntity();
+        if (clicked != null) System.out.println("target");
+    }
+}
+'@
     'DifferentEntity.java' = @'
 import net.minecraft.entity.Entity;
 import net.minecraft.util.hit.EntityHitResult;
@@ -735,6 +763,8 @@ $configDirectory = Join-Path $game 'config'
 '{"triggerBot":true}' | Set-Content -LiteralPath (Join-Path $configDirectory 'liquidbounce.json')
 $actual = New-FixtureArchive 'renamed-first.jar' 'TracedAttack' 'wurst'
 $official = New-FixtureArchive 'official-attack.jar' 'OfficialAttack' ''
+$mapped = New-FixtureArchive 'mapped-attack.jar' 'MappedAttack' ''
+$officialHud = New-FixtureArchive 'official-hud.jar' 'OfficialHud' ''
 $dependency = New-FixtureArchive 'dependency-fixture.jar' 'DifferentEntity' 'inertia'
 $dependencyDirectory = [IO.Directory]::CreateDirectory((Join-Path $mods 'extra')).FullName
 $dependencyPath = Join-Path $dependencyDirectory 'dependency fixture.jar'
@@ -1044,6 +1074,18 @@ $officialFinding = [regex]::Match($report,'(?ms)^F\d+ \| official-attack\.jar\r?
 if ($officialFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
     $officialFinding -notmatch 'OfficialAttack\.class') {
     throw "Official 26.1 attack names were not detected. $officialFinding"
+}
+$mappedFinding = [regex]::Match($report,'(?ms)^F\d+ \| mapped-attack\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
+if ($mappedFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+    $mappedFinding -notmatch 'MappedAttack\.class') {
+    throw "Intermediary 1.21.11 attack names were not detected. $mappedFinding"
+}
+if ($report -match '(?ms)^F\d+ \| official-hud\.jar\r?\n.*?Triggerbot-style auto-attack') {
+    throw "An official-name HUD fixture was treated as triggerbot. $report"
+}
+if ($triggerFinding -notmatch '(?m)^  Session sequence:\r?$' -or
+    $triggerFinding -notmatch 'Remaining uncertainty: feature use stays unverified') {
+    throw "The finding did not include a session sequence. $triggerFinding"
 }
 if ($report -notmatch '(?m)^  Location: ') {
     throw "The ticket excerpt did not include a finding location. Report: $reportPath"
@@ -1519,6 +1561,31 @@ foreach ($clientName in 'Future Client','Myau','Echo Client','Gooba Client','Pur
 }
 if ($renamedReport -match 'SHA-256 15a72d8c5236ad68cf82246e5ecc98f8df302a33e758be1b3086a7aaafc77a5c') {
     throw 'The renamed fixture was treated as the original C Client download hash.'
+}
+
+$packedDownloads = Join-Path $workspace 'Packed downloads'
+[void][IO.Directory]::CreateDirectory($packedDownloads)
+$innerPacked = Join-Path $workspace 'packed-inner.jar'
+Copy-Item -LiteralPath (Join-Path $mods 'renamed-first.jar') -Destination $innerPacked
+$sevenZip = @(
+    (Join-Path ${env:ProgramFiles} '7-Zip\7z.exe'),
+    (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe')
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+$packedArchive = Join-Path $packedDownloads 'quarterly-pack.7z'
+if ($sevenZip) {
+    & $sevenZip a -y $packedArchive $innerPacked | Out-Null
+    if ($LASTEXITCODE) { throw 'Could not create the 7z fixture.' }
+} else {
+    [IO.File]::WriteAllBytes($packedArchive, [byte[]](0x37,0x7A,0xBC,0xAF,0x27,0x1C,0,0))
+}
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $packedDownloads | Out-Null
+$packedReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $packedDownloads)
+if ($sevenZip) {
+    if ($packedReport -notmatch 'packed-inner\.jar' -or $packedReport -notmatch 'entity from a hit result flows into an attack') {
+        throw "A 7z archive hid the inner triggerbot JAR. $packedReport"
+    }
+} elseif ($packedReport -notmatch 'RAR or 7z inspection needs 7-Zip') {
+    throw "A 7z archive without 7-Zip was treated as fully inspected. $packedReport"
 }
 
 function Add-ArchiveBytes($Archive, [string]$Name, [byte[]]$Bytes) {
