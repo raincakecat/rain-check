@@ -1356,6 +1356,38 @@ if ($banLog -notmatch '3 ban messages across 3 logs checked' -or
 }
 $banFixtureRoots = $null
 
+$discoveryGame = Join-Path $workspace 'Discovery instance'
+$discoveryMods = Join-Path $discoveryGame 'mods'
+$discoveryDownloads = Join-Path $workspace 'Discovery downloads'
+foreach ($directory in @((Join-Path $discoveryGame 'logs'), $discoveryMods, $discoveryDownloads)) {
+    [void][IO.Directory]::CreateDirectory($directory)
+}
+$disabledSource = New-FixtureArchive 'discovery-source.jar' 'TracedAttack' 'discovery-fixture'
+$disabledPath = Join-Path $discoveryMods 'notes.jar.disabled'
+Move-Item -LiteralPath $disabledSource -Destination $disabledPath
+$loosePath = Join-Path $discoveryDownloads 'quarterly-notes.jar'
+Copy-Item -LiteralPath $disabledPath -Destination $loosePath
+$identityJar = Join-Path $discoveryMods 'identity-notes.jar'
+$identityArchive = [IO.Compression.ZipFile]::Open($identityJar, 'Create')
+try {
+    foreach ($entryName in 'net/ccbluex/liquidbounce/FDPClient.class','org/kamiblue/client/KamiMod.class') {
+        $entry = $identityArchive.CreateEntry($entryName)
+        $bytes = [Text.Encoding]::ASCII.GetBytes('fixture')
+        $stream = $entry.Open()
+        try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    }
+} finally { $identityArchive.Dispose() }
+& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $discoveryDownloads | Out-Null
+$discoveryReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $discoveryDownloads)
+if (-not $discoveryReport.Contains($disabledPath) -or
+    -not $discoveryReport.Contains($loosePath) -or
+    -not $discoveryReport.Contains($identityJar) -or
+    $discoveryReport -notmatch 'entity from a hit result flows into an attack' -or
+    $discoveryReport -notmatch 'FDPClient' -or
+    $discoveryReport -notmatch 'KAMI Blue') {
+    throw "Renamed, disabled, or class-identified archives were missed. $discoveryReport"
+}
+
 'PASS: copied ban logs, interface and bundled dispatch, launcher paths, JAR diagnostics, archive and log reuse, log-only JARs, module labels, bundle limits, current-session evidence, pack reloads, and report comparison'
 } finally {
     $resolved = Get-Item -LiteralPath $workspace -ErrorAction SilentlyContinue

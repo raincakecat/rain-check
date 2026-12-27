@@ -4013,9 +4013,14 @@ $standaloneNames = '^(?:prestige(?:[ ._-]*(?:client|launcher|injector))?|doomsda
 $archiveFilenameLeads = 'dqrkis(?:[-_ ]client)?|rusherhack(?:[-_ ]?(?:client|loader|installer))?|future[-_ ]client|shoreline[-_ ]client|raven[-_ ]?b4(?:[-_ ]loader)?'
 $archiveNameSuffix = '(?:[-_. ][A-Za-z0-9][A-Za-z0-9_. +()\-]*)?\.(?:jar|zip)(?:\.disabled)?$'
 $archiveLeadNames = "^(?:$archiveFilenameLeads)$archiveNameSuffix"
-$knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
+$knownArchiveNames = "^(?:(?:tridents[-_ ])?(?:macecore|spearcore|crystalcore|cartcore|totemcore|bridgecore)(?:[-_ ]mini)?|clickcrystals|prestige[-_ ]+injector|doomsday|aoba(?:[-_ ]client)?|3arthh4ck|earthhack|forgehax|kami[-_ ]?blue|fdp[-_ ]?client|jex[-_ ]client|[0-9]?trouser[-_ ]?streak|meteor[-_ ]rejects|seppuku|$archiveFilenameLeads)$archiveNameSuffix"
 $shippedSignatures = @{
     # Release hashes and public sample references. Sources are recorded in the coverage guide.
+    'BD4D28BBBA073840A084C8D2C77C401C1D5A3B63D077D483124FA88528C32672' = @{ Name = 'FDPClient b18'; Kind = 'Jar'; Bytes = 31647766; Source = 'SkidderMC GitHub release b18' }
+    'C102D43A70A70F5EA616B42F98897C682D98C38A52D54EEEA192FF9AA77BE475' = @{ Name = 'FDPClient b18 Lunar inject'; Kind = 'Jar'; Bytes = 36791765; Source = 'SkidderMC GitHub release b18' }
+    '76315E9082D7FEAE78E5A979537CB15491E33364AB9BE90C74A65E132066521F' = @{ Name = 'KAMI Blue 2.04.21-3c581c22b'; Kind = 'Jar'; Bytes = 8863924; Source = 'kami-blue GitHub release 2.04.21-3c581c22b' }
+    'C096EDE5C93C617E19B410944129C859A91ECDC2BC2FB38EEA018E05F020500E' = @{ Name = 'CrystalCore 20.1 for 26.3'; Kind = 'Jar'; Bytes = 5108966; Source = 'CurseForge file 10021017' }
+    '138023006371D9050066DBF983F6084439499939A1391E8656C31C10B162B44F' = @{ Name = 'CrystalCore 26.1 for 26.4'; Kind = 'Jar'; Bytes = 5111212; Source = 'CurseForge file 10426226' }
     '757637796ab34d8d0de62d55d001c2305975ca7d09a8349a8fcaa00e50c730b5' = @{ Name = 'ThunderHack 1.6 for 1.20.6'; Kind = 'Jar'; Bytes = 6339918; Source = 'Pan4ur GitHub release 1.20.6' }
     '91f16a43f85db7726e2694df12db7bc85156e9ba8047fe6eedfefda37f244ed3' = @{ Name = 'BleachHack 1.2.5 for 1.17.1'; Kind = 'Jar'; Bytes = 1494693; Source = 'BleachDev GitHub release 1.2.5' }
     '9c5d85a0fd41f6090d437dd49b7ecb9c3b314b4bac21012cf4487e72d33417c5' = @{ Name = 'BleachHack 1.2.5 for 1.18.1'; Kind = 'Jar'; Bytes = 1493941; Source = 'BleachDev GitHub release 1.2.5' }
@@ -8246,7 +8251,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         @{ Name = 'Wurst+3'; Id = 'wurstplusthree'; Package = 'me/travis/wurstplusthree/' }
         @{ Name = 'SalHack'; Id = 'salhack'; Package = 'me/ionar/salhack/' }
         @{ Name = 'Phobot'; Id = 'phobot'; Package = 'me/earth/phobot/' }
-        @{ Name = 'FDPClient'; Id = 'fdpclient'; Package = '' }
+        @{ Name = 'FDPClient'; Id = 'fdpclient'; Class = 'net/ccbluex/liquidbounce/FDPClient.class' }
         @{ Name = 'SpearCore'; Id = 'spearcore'; Entry = 'thetruetrident.spearcore.SpearcoreClient'; Package = 'thetruetrident/spearcore/' }
         @{ Name = 'MaceCore'; Id = 'mace-utils'; Entry = 'thetruetrident.macecore.MacecoreClient'; Package = 'thetruetrident/macecore/' }
         @{ Name = 'ClickCrystals'; Id = 'clickcrystals'; Entry = 'io.github.itzispyder.clickcrystals.client.ClickCrystalsClient'; Package = 'io/github/itzispyder/clickcrystals/' }
@@ -8262,7 +8267,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         @{ Name = 'BlackOut (Meteor add-on)'; Id = ''; Entry = 'kassuk.addon.blackout.BlackOut'; Package = 'kassuk/addon/blackout/' }
         @{ Name = '3arthh4ck'; Id = 'earthhack'; Package = 'me/earth/earthhack/' }
         @{ Name = 'ForgeHax'; Id = 'forgehax'; Package = 'dev/fiki/forgehax/' }
-        @{ Name = 'KAMI Blue'; Id = 'kamiblue'; Package = '' }
+        @{ Name = 'KAMI Blue'; Id = 'kamiblue'; Entry = 'org.kamiblue.client.KamiMod'; Package = 'org/kamiblue/client/'; Class = 'org/kamiblue/client/KamiMod.class' }
         @{ Name = 'GameSense'; Id = 'gamesense'; Package = 'com/gamesense/client/' }
         @{ Name = 'Seppuku'; Id = 'seppukumod'; Package = 'me/rigamortis/seppuku/' }
         @{ Name = 'Raven XD'; Id = 'ravenxd' }
@@ -9116,7 +9121,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         }
         catch { return $false }
     }
-    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot, [switch]$ProbeLooseJars) {
+    function Add-ScanFiles([string]$Path, [string[]]$Extensions, [bool]$Recurse, [bool]$Inspect, [bool]$NameOnly = $false, [string]$ModRoot, [switch]$ProbeLooseJars, [switch]$InspectArchives) {
         $pending = [Collections.Generic.Stack[string]]::new()
         $visited = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $configured = $ModRoot -and (Join-Path $ModRoot 'logs') -in $configuredLogDirectories -and (Test-Path -LiteralPath $ModRoot -PathType Container)
@@ -9191,14 +9196,16 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                             if ($child.Name -like '*.disabled') { $disguised = $false }
                         }
                         $inspectKnownArchive = $child.Name -match $knownArchiveNames
-                        $probeClasses = $ProbeLooseJars -and $child.Extension -ieq '.jar'
-                        if ($NameOnly -and -not $inspectKnownArchive -and -not $probeClasses -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
+                        $archiveFile = $child.Extension -iin '.jar','.zip','.disabled' -or $disguised -or $child.Name -match '\.(?:jar|zip)\.disabled$'
+                        $probeClasses = $ProbeLooseJars -and $archiveFile
+                        $inspectArchive = $InspectArchives -and $archiveFile
+                        if ($NameOnly -and -not $inspectKnownArchive -and -not $probeClasses -and -not $inspectArchive -and -not $signatureSizes.Contains($child.Length) -and $child.BaseName -notmatch $standaloneNames) { continue }
                         if ($files.ContainsKey($child.FullName)) {
-                            $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect -or $inspectKnownArchive
+                            $files[$child.FullName].Inspect = $files[$child.FullName].Inspect -or $Inspect -or $inspectKnownArchive -or $inspectArchive
                             if ($probeClasses) { $files[$child.FullName].ProbeClasses = $true }
                             if ($ModRoot) { $files[$child.FullName].ModRoot = $ModRoot }
                         } else {
-                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = ($Inspect -or $inspectKnownArchive); ModRoot = $ModRoot; UnexpectedExtension = $disguised; ProbeClasses = $probeClasses }
+                            $files[$child.FullName] = [pscustomobject]@{ File = $child; Inspect = ($Inspect -or $inspectKnownArchive -or $inspectArchive); ModRoot = $ModRoot; UnexpectedExtension = $disguised; ProbeClasses = $probeClasses }
                         }
                         if ($disguised) { $files[$child.FullName].UnexpectedExtension = $true }
                     }
@@ -9474,20 +9481,21 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
     }
     foreach ($root in $roots) {
         Add-ScanFiles $root @('.jar', '.zip') $false $true
-        Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip') $true $true $false $root
-        Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip') $true $true
+        Add-ScanFiles (Join-Path $root 'mods') @('.jar', '.zip', '.disabled') $true $true $false $root
+        Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip', '.disabled') $true $true
         Add-ScanFiles (Join-Path $root 'libraries/EMC') @('.jar', '.zip') $true $false -ProbeLooseJars
-        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count))
+        Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -InspectArchives
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ -and -not $InspectJar } | Sort-Object -Unique) {
-        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars
+        Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars -InspectArchives
     }
     foreach ($path in $driveClientPaths) {
         if ($files.ContainsKey($path)) { continue }
         try {
             $file = Get-Item -LiteralPath $path -Force -ErrorAction Stop
             if (-not $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $files[$path] = [pscustomobject]@{ File = $file; Inspect = ($file.Name -match $knownArchiveNames); ModRoot = ''; UnexpectedExtension = $false }
+                $archiveFile = $file.Name -match '\.(?:jar|zip)(?:\.disabled)?$'
+                $files[$path] = [pscustomobject]@{ File = $file; Inspect = ($archiveFile -or $file.Name -match $knownArchiveNames); ModRoot = ''; UnexpectedExtension = $false; ProbeClasses = $archiveFile }
             }
         } catch { $issues.Add("Known-client candidate could not be read: $path") }
     }
