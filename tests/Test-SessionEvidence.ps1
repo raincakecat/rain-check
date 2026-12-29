@@ -468,6 +468,13 @@ try {
     foreach ($expected in 'PCA recorded launch at this path','Windows PCA (path only)') {
         if (-not $excerpt.Contains($expected)) { throw "Missing PCA ticket evidence: $expected" }
     }
+    if ($report -notmatch 'Path-only Windows history does not prove the bytes at that path ran' -and
+        $report -notmatch 'Windows PCA \(path only\)') {
+        throw 'Path-only PCA history was treated as proof that the file bytes ran.'
+    }
+    if ($report -notmatch 'USN, MFT, \$I30, and \$LogFile recover names and some older paths\. File bytes are not recovered') {
+        throw 'Deleted-file coverage did not keep byte recovery unavailable.'
+    }
     foreach ($expected in 'Windows PCA: Read launch dictionary | 2 matching records',
         "Amcache inventory match | $removedPath", 'Windows PCA launch at the same path',
         'File identity at launch unverified', "Removable volume path match | Deleted",
@@ -902,7 +909,7 @@ class Fixture {
     $tokens = $null
     $parseErrors = $null
     $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-    foreach ($name in 'Add-JavaPrefetchReferences','Get-LocalJavaPath','Add-RemovablePrefetchReference','Resolve-RemovableFinding','ConvertTo-VolumeSerial','Format-LocalTimestamp','Read-LocalShortcutTarget') {
+    foreach ($name in 'Add-JavaPrefetchReferences','Add-PrefetchJarFindings','Get-LocalJavaPath','Resolve-JavaPrefetchPath','Select-PrefetchJarLeads','Add-RemovablePrefetchReference','Resolve-RemovableFinding','ConvertTo-VolumeSerial','Format-LocalTimestamp','Read-LocalShortcutTarget') {
         $definition = $scannerAst.Find({ param($node)
             $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         },$true)
@@ -925,23 +932,72 @@ class Fixture {
     $prefetchJavaStats = @{ Rows=0 }
     $prefetchJarLeads = [Collections.Generic.List[string]]::new()
     $prefetchJarRefs = [Collections.Generic.List[object]]::new()
+    $prefetchJarCandidates = [Collections.Generic.List[object]]::new()
+    $prefetchDriveMap = @{}
+    $prefetchInstanceRoots = @()
+    $prefetchJarLimit = 64
+    function Add-LooseClasspathClasses { param($Directory,$Instance,$ProcessId,[switch]$SkipInstanceNoise) }
     $windowsHost = $true
     $localJavaDrives = @{ 'C:\' = $true }
-    $prefetchModFolders = @('C:\Games\Fixture\mods\')
+    $presentJar = Join-Path $mods 'present-instance.jar'
+    $missingJar = Join-Path $mods 'missing-instance.jar'
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $presentArchive = [IO.Compression.ZipFile]::Open($presentJar,'Create')
+    try {
+        $entry = $presentArchive.CreateEntry('FixturePresent.class')
+        $writer = [IO.StreamWriter]::new($entry.Open())
+        try { $writer.Write('fixture') } finally { $writer.Dispose() }
+    } finally { $presentArchive.Dispose() }
+    $prefetchModFolders = @('C:\Games\Fixture\mods\', ($mods.TrimEnd('\') + '\'))
     $knownArchiveNames = '^FixtureClient\.jar$'
-    $prefetchFixture = @'
+    $archiveLeadNames = '^$'
+    $DownloadsDirectory = $downloads
+    $desktopFolder = $null
+    $files = @{}
+    $suspects = @{}
+    $evidenceByFile = @{}
+    $signatures = @{}
+    $issues = [Collections.Generic.List[string]]::new()
+    $catalog = @([pscustomobject]@{ Name='Fixture Present'; Id=''; Class='FixturePresent.class'; Package=''; Resource=''; Entry='' })
+    $classPathIndex = [RainCheck.ArchiveIndicators+ClassPathSelectors]::new([string[]]@('FixturePresent.class'))
+    $prefetchFixture = @"
 ExecutableName,SourceFilename,FilesLoaded,LastRun,ParsingError
-javaw.exe,JAVAW.EXE-1234ABCD.pf,"C:\Games\other.jar, C:\Games\Doomsday-1.2.jar, C:\Games\Doomsday-1.2.jar, \DEVICE\HARDDISKVOLUME4\Downloads\Doomsday Launcher.jar, C:\Doomsday\ordinary.jar, C:\Games\NotDoomsday.jar, C:\Games\FixtureClient.jar, C:\Games\Fixture\mods\missing.jar",2026-06-01T12:30:00Z,False
+javaw.exe,JAVAW.EXE-1234ABCD.pf,"C:\Games\other.jar, C:\Games\Doomsday-1.2.jar, C:\Games\Doomsday-1.2.jar, \DEVICE\HARDDISKVOLUME4\Downloads\Doomsday Launcher.jar, C:\Doomsday\ordinary.jar, C:\Games\NotDoomsday.jar, C:\Games\FixtureClient.jar, C:\Games\Fixture\mods\missing.jar, $presentJar, $missingJar",2026-06-01T12:30:00Z,False
 notjava.exe,NOTJAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,False
 java.exe,JAVA.EXE-1234ABCD.pf,C:\Doomsday.jar,2026-06-01T12:30:00Z,True
-'@
+"@
     foreach ($row in ($prefetchFixture | ConvertFrom-Csv)) { Add-JavaPrefetchReferences $row }
-    if ($prefetchJavaStats.Rows -ne 1 -or $prefetchJarLeads.Count -ne 4 -or
-        $prefetchJarLeads[0] -notlike '*C:\Games\Doomsday-1.2.jar*Latest retained Java run:*' -or
-        $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*JAVAW.EXE-1234ABCD.pf*' -or
-        $prefetchJarLeads[2] -notlike 'Catalog filename | *FixtureClient.jar*' -or
-        $prefetchJarLeads[3] -notlike 'Instance JAR unavailable | *missing.jar*') {
+    if ($prefetchJavaStats.Rows -ne 1 -or $prefetchJarLeads.Count -ne 6 -or
+        $prefetchJarLeads[0] -notlike '*C:\Games\Doomsday-1.2.jar*Latest retained Java run:*JAR load time unverified from the Java run*' -or
+        $prefetchJarLeads[1] -notlike '*\Downloads\Doomsday Launcher.jar*Prefetch source: JAVAW.EXE-1234ABCD.pf*' -or
+        $prefetchJarLeads[2] -notlike 'Catalog filename | Path: *FixtureClient.jar*' -or
+        $prefetchJarLeads[3] -notlike 'Instance JAR unavailable | Path: *missing.jar*' -or
+        $prefetchJarLeads[4] -notlike "Instance JAR unavailable | Path: $missingJar*" -or
+        $prefetchJarLeads[5] -notlike "Instance JAR | Path: $presentJar*") {
         throw "Incorrect Java Prefetch file references: $($prefetchJarLeads -join ', ')"
+    }
+    Add-PrefetchJarFindings
+    $missingLead = "Prefetch lead: $missingJar"
+    $missingEvidence = @($evidenceByFile[$missingLead])
+    if (-not $suspects.ContainsKey($presentJar) -or
+        -not $suspects.ContainsKey($missingLead) -or
+        $missingEvidence -notcontains "Prefetch path: $missingJar" -or
+        $missingEvidence -notcontains 'Prefetch source: JAVAW.EXE-1234ABCD.pf' -or
+        ($missingEvidence -join ' ') -notmatch 'Latest retained Java run:' -or
+        $missingEvidence -notcontains 'JAR load time unverified from the Java run' -or
+        $missingEvidence -notcontains 'Disk inspection unavailable: the referenced JAR is missing' -or
+        ($missingEvidence -join ' ') -match 'JAR loaded') {
+        throw "Prefetch JAR findings lost a present archive, a missing path, or the separate Java-run fields. Present: $($suspects.ContainsKey($presentJar)). Missing: $($missingEvidence -join ' | ')"
+    }
+    $libraryLead = [pscustomobject]@{
+        ExecutableName='javaw.exe'; SourceFilename='JAVAW.EXE-1234ABCD.pf'; ParsingError='False'; LastRun='2026-06-01T12:30:00Z'
+        FilesLoaded = ((1..70 | ForEach-Object { "C:\Games\Fixture\libraries\lib$_.jar" }) + 'C:\Games\Fixture\mods\Doomsday-late.jar') -join ', '
+    }
+    $prefetchJarCandidates.Clear(); $prefetchJarLeads.Clear(); $prefetchJarRefs.Clear(); $prefetchJavaStats.Rows = 0
+    Add-JavaPrefetchReferences $libraryLead
+    if ($prefetchJarLeads.Count -ne 1 -or $prefetchJarLeads[0] -notlike '*Doomsday-late.jar*') {
+        throw "Instance library JARs filled the Prefetch lead list or hid a later Doomsday JAR. $($prefetchJarLeads -join ', ')"
     }
     $since = $clock.AddHours(-1)
     $suspects = @{}

@@ -4132,8 +4132,24 @@ namespace RainCheck {
             if (-not [uri]::TryCreate($uriPath,[UriKind]::Absolute,[ref]$uri) -or -not $uri.IsFile -or $uri.IsUnc) { return }
             $path = $uri.LocalPath
         }
-        if ($path -notmatch '\.(?:jar|zip)$') { return }
+        if ($path -notmatch '\.(?:jar|zip|class)$' -and -not [IO.Directory]::Exists($path)) { return }
         if ($windowsHost) { Get-LocalJavaPath $path.Replace('/','\') } else { Get-LocalJavaPath $path }
+    }
+    function Resolve-JavaLaunchPath([string]$Path, [string]$Instance) {
+        $value = $Path.Replace('/','\')
+        $wildcard = $value.EndsWith('\*')
+        $trimmed = if ($wildcard) { $value.Substring(0, $value.Length - 2) } else { $value }
+        $local = Get-LocalJavaPath $trimmed
+        if ($local) { return $(if ($wildcard) { "$local\*" } else { $local }) }
+        if ([IO.Path]::IsPathRooted($trimmed)) { return }
+        foreach ($base in @($Instance, $MinecraftDirectory) | Where-Object { $_ } | Select-Object -Unique) {
+            try {
+                $candidate = Get-LocalJavaPath ([IO.Path]::GetFullPath((Join-Path $base $trimmed)))
+                if ($candidate -and (Test-Path -LiteralPath $candidate)) {
+                    return $(if ($wildcard) { "$candidate\*" } else { $candidate })
+                }
+            } catch {}
+        }
     }
     function Read-JavaLaunchArguments([string]$Command) {
         $result = [Collections.Generic.List[string]]::new()
@@ -5349,12 +5365,88 @@ if ($CheatScan) {
     $liveInstances = @{}
     $liveReferences = @{}
     $liveModules = @{}
+    $liveClassDirectories = @{}
+    $looseClasspathClasses = [Collections.Generic.List[object]]::new()
+    $looseClassLimit = 4096
+    $looseClassWalkLimit = 20000
     $javaPathNotes = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $looseClassSkipNames = [Collections.Generic.HashSet[string]]::new([string[]]@(
+        'libraries','assets','runtime','cache','logs','resourcepacks','shaderpacks','saves','crash-reports',
+        'screenshots','natives','jre','java','webcache','webcache2','downloads','backups','data'
+    ), [StringComparer]::OrdinalIgnoreCase)
+    function Test-LooseClassPriority($File, [string]$Relative) {
+        $name = [IO.Path]::GetFileNameWithoutExtension($File.Name)
+        if ($knownArchiveNames -and ($File.Name -match $knownArchiveNames -or $name -match $standaloneNames)) { return 0 }
+        if ($Relative -match '(?i)(?:^|[\\/])(?:client|hack|cheat|inject|aura|crystal)') { return 1 }
+        return 2
+    }
+    function Add-LooseClasspathClasses([string]$Directory, [string]$Instance, [int]$ProcessId, [switch]$SkipInstanceNoise) {
+        if (-not $liveClassDirectories.ContainsKey($Directory)) {
+            $liveClassDirectories[$Directory] = @{ Instance = $Instance; Pids = @{} }
+            $stack = [Collections.Generic.Stack[string]]::new()
+            $stack.Push($Directory)
+            $found = [Collections.Generic.List[object]]::new()
+            $walked = 0
+            while ($stack.Count -and $walked -lt $looseClassWalkLimit) {
+                $current = $stack.Pop()
+                try {
+                    $folder = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+                    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                        [void]$javaPathNotes.Add("Linked classpath entry skipped: $current")
+                        continue
+                    }
+                    foreach ($child in (Get-ChildItem -LiteralPath $current -Force -ErrorAction Stop)) {
+                        $walked++
+                        if ($walked -ge $looseClassWalkLimit) { break }
+                        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                            [void]$javaPathNotes.Add("Linked classpath entry skipped: $($child.FullName)")
+                            continue
+                        }
+                        if ($child.PSIsContainer) {
+                            if ($SkipInstanceNoise -and $looseClassSkipNames.Contains($child.Name)) { continue }
+                            $stack.Push($child.FullName)
+                            continue
+                        }
+                        if ($child.Extension -ne '.class' -or $child.Length -lt 8 -or $child.Length -gt 512KB) { continue }
+                        $relative = $child.FullName.Substring($Directory.TrimEnd('\').Length).TrimStart('\')
+                        $found.Add([pscustomobject]@{
+                            Directory = $Directory
+                            File = $child
+                            Relative = $relative
+                            Instance = $Instance
+                            Priority = (Test-LooseClassPriority $child $relative)
+                        })
+                    }
+                } catch {
+                    [void]$javaPathNotes.Add("Classpath directory could not be fully read: $current")
+                }
+            }
+            $selected = @($found | Sort-Object Priority, Relative | Select-Object -First $looseClassLimit)
+            foreach ($entry in $selected) { $looseClasspathClasses.Add($entry) }
+            if ($found.Count -gt $looseClassLimit -or $walked -ge $looseClassWalkLimit) {
+                [void]$javaPathNotes.Add("Loose classpath class inspection reached the $looseClassLimit-file limit: $Directory")
+            }
+            if (-not $selected.Count) {
+                [void]$javaPathNotes.Add("Classpath directory had no inspectable loose classes: $Directory")
+            } else {
+                $scope = if ($ProcessId) { 'Startup reference; class load unverified' } else { 'Found on disk after launch; class load unverified' }
+                [void]$javaPathNotes.Add("Classpath directory loose classes queued for inspection: $Directory | $($selected.Count) classes | $scope")
+            }
+        }
+        if ($ProcessId) { $liveClassDirectories[$Directory].Pids[$ProcessId] = $true }
+        if (-not $ProcessId) { return }
+        foreach ($entry in $looseClasspathClasses) {
+            if ($entry.Directory -ne $Directory) { continue }
+            if (-not $liveReferences.ContainsKey($entry.File.FullName)) { $liveReferences[$entry.File.FullName] = @{} }
+            $liveReferences[$entry.File.FullName][$ProcessId] = 'Classpath directory'
+        }
+    }
     function Add-JavaLaunchPath([string]$Path, [string]$Role, [string]$Instance, [int]$ProcessId) {
-        $value = $Path.Replace('/','\')
+        $resolved = Resolve-JavaLaunchPath $Path $Instance
+        $value = if ($resolved) { $resolved } else { $Path.Replace('/','\') }
         $wildcard = $value.EndsWith('\*') -and $Role -eq 'Classpath'
         $local = if ($wildcard) { Get-LocalJavaPath $value.Substring(0,$value.Length - 2) } else { Get-LocalJavaPath $value }
-        if (-not $local -or $javaArchivePaths.Count -ge 512) {
+        if (-not $local) {
             [void]$javaPathNotes.Add('Some Java paths were relative, unsupported, or above the 512-file inspection limit.')
             return
         }
@@ -5365,8 +5457,8 @@ if ($CheatScan) {
                 return
             }
             if ($item.PSIsContainer) {
-                if (-not $wildcard -and $Role -eq 'Classpath') {
-                    [void]$javaPathNotes.Add("Classpath directory. Loose classes were not inspected: $local")
+                if (-not $wildcard -and $Role -in 'Classpath','Module path','fabric.addMods') {
+                    Add-LooseClasspathClasses $local $Instance $ProcessId
                     return
                 }
                 $items = Get-ChildItem -LiteralPath $local -Filter '*.jar' -File -Force -ErrorAction Stop | Select-Object -First 513
@@ -6537,6 +6629,246 @@ namespace RainCheck {
                 }
             }
             return hits.ToArray();
+        }
+
+        private static bool NameMatches(string name, string[] needles) {
+            if (string.IsNullOrEmpty(name) || needles == null) return false;
+            foreach (string needle in needles) {
+                if (!string.IsNullOrEmpty(needle) && name.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static void CollectIndexNames(byte[] data, int start, int length, string[] needles, HashSet<string> seen, List<string> hits, int maxHits) {
+            int cursor = start;
+            int end = Math.Min(data.Length, start + length);
+            while (cursor + 16 <= end && hits.Count < maxHits) {
+                ushort entryLength = BitConverter.ToUInt16(data, cursor + 8);
+                ushort streamLength = BitConverter.ToUInt16(data, cursor + 10);
+                if (entryLength < 16 || cursor + entryLength > end) break;
+                if (streamLength >= 66 && cursor + 16 + streamLength <= end) {
+                    int nameLength = data[cursor + 16 + 64];
+                    int nameBytes = nameLength * 2;
+                    if (nameLength > 0 && 66 + nameBytes <= streamLength) {
+                        string name = Encoding.Unicode.GetString(data, cursor + 16 + 66, nameBytes);
+                        if (NameMatches(name, needles) && seen.Add(name)) hits.Add(name);
+                    }
+                }
+                if ((BitConverter.ToUInt16(data, cursor + 12) & 2) != 0) break;
+                cursor += entryLength;
+            }
+        }
+
+        public static string[] ReadI30DeletedNames(string volumeRoot, string[] needles, int maxRecords, int maxHits) {
+            var hits = new List<string>();
+            if (string.IsNullOrEmpty(volumeRoot) || volumeRoot.Length < 2) return hits.ToArray();
+            string device = @"\\.\" + volumeRoot.TrimEnd('\\');
+            const uint readData = 0x80000000, shareAll = 3, openExisting = 3;
+            using (var handle = CreateFile(device, readData, shareAll, IntPtr.Zero, openExisting, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid) return null;
+                var boot = new byte[512];
+                uint read;
+                if (!ReadFile(handle, boot, 512, out read, IntPtr.Zero) || read < 512) return null;
+                ushort sectorSize = BitConverter.ToUInt16(boot, 0x0B);
+                byte sectorsPerCluster = boot[0x0D];
+                if (sectorSize < 512 || sectorsPerCluster == 0) return null;
+                int clusterSize = sectorSize * sectorsPerCluster;
+                long mftCluster = BitConverter.ToInt64(boot, 0x30);
+                sbyte clustersPerRecord = (sbyte)boot[0x40];
+                sbyte clustersPerIndex = (sbyte)boot[0x44];
+                int recordSize = clustersPerRecord < 0 ? 1 << (-clustersPerRecord) : clustersPerRecord * clusterSize;
+                int indexRecordSize = clustersPerIndex < 0 ? 1 << (-clustersPerIndex) : clustersPerIndex * clusterSize;
+                if (recordSize < 512 || recordSize > 4096) return null;
+                if (indexRecordSize < 512 || indexRecordSize > 8192) indexRecordSize = 4096;
+                long mftOffset = mftCluster * clusterSize;
+                var record = new byte[recordSize];
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int indexBytes = 0;
+                for (int index = 0; index < maxRecords && hits.Count < maxHits; index++) {
+                    long offset = mftOffset + (long)index * recordSize;
+                    if (!SetFilePointer(handle, offset)) break;
+                    if (!ReadFile(handle, record, (uint)recordSize, out read, IntPtr.Zero) || read < 56) break;
+                    if (record[0] != (byte)'F' || record[1] != (byte)'I' || record[2] != (byte)'L' || record[3] != (byte)'E') continue;
+                    ushort flags = BitConverter.ToUInt16(record, 0x16);
+                    if ((flags & 2) == 0) continue;
+                    ushort attrOffset = BitConverter.ToUInt16(record, 0x14);
+                    int cursor = attrOffset;
+                    while (cursor + 24 < recordSize && hits.Count < maxHits) {
+                        uint type = BitConverter.ToUInt32(record, cursor);
+                        uint attrLength = BitConverter.ToUInt32(record, cursor + 4);
+                        if (type == 0xFFFFFFFF || attrLength < 24 || cursor + attrLength > recordSize) break;
+                        if (type == 0x90 && record[cursor + 8] == 0) {
+                            ushort contentOffset = BitConverter.ToUInt16(record, cursor + 20);
+                            int rootAt = cursor + contentOffset;
+                            if (rootAt + 32 < recordSize) {
+                                int headerAt = rootAt + 16;
+                                int firstEntry = BitConverter.ToInt32(record, headerAt);
+                                int totalSize = BitConverter.ToInt32(record, headerAt + 4);
+                                int allocated = BitConverter.ToInt32(record, headerAt + 8);
+                                int entriesAt = headerAt + firstEntry;
+                                if (firstEntry >= 16 && totalSize > 0 && entriesAt + totalSize <= recordSize) {
+                                    CollectIndexNames(record, entriesAt, totalSize, needles, seen, hits, maxHits);
+                                    int slackAt = entriesAt + totalSize;
+                                    int slackLength = Math.Max(0, allocated - totalSize);
+                                    if (slackLength >= 16 && slackAt + slackLength <= recordSize) {
+                                        CollectIndexNames(record, slackAt, slackLength, needles, seen, hits, maxHits);
+                                        CollectUtf16Needles(record, slackAt, slackLength, needles, hits, maxHits, seen);
+                                    }
+                                }
+                            }
+                        } else if (type == 0xA0 && record[cursor + 8] != 0 && indexBytes < 8 * 1024 * 1024) {
+                            ushort runOffset = BitConverter.ToUInt16(record, cursor + 32);
+                            var runs = ReadRunList(record, cursor + runOffset, cursor + (int)attrLength);
+                            indexBytes += ReadIndexAllocation(handle, runs, clusterSize, indexRecordSize, needles, seen, hits, maxHits, 8 * 1024 * 1024 - indexBytes);
+                        }
+                        cursor += (int)attrLength;
+                    }
+                }
+            }
+            return hits.ToArray();
+        }
+
+        private static List<long[]> ReadRunList(byte[] record, int runAt, int recordSize) {
+            var runs = new List<long[]>();
+            long lcn = 0;
+            int cursor = runAt;
+            while (cursor < recordSize && record[cursor] != 0) {
+                int lengthSize = record[cursor] & 0x0F;
+                int offsetSize = record[cursor] >> 4;
+                cursor++;
+                if (lengthSize == 0 || cursor + lengthSize + offsetSize > recordSize) break;
+                long length = 0;
+                for (int i = 0; i < lengthSize; i++) length |= ((long)record[cursor + i]) << (8 * i);
+                cursor += lengthSize;
+                long offset = 0;
+                if (offsetSize > 0) {
+                    for (int i = 0; i < offsetSize; i++) offset |= ((long)record[cursor + i]) << (8 * i);
+                    if ((record[cursor + offsetSize - 1] & 0x80) != 0) offset -= 1L << (8 * offsetSize);
+                    cursor += offsetSize;
+                    lcn += offset;
+                }
+                if (length > 0) runs.Add(new long[] { lcn, length });
+            }
+            return runs;
+        }
+
+        private static int ReadIndexAllocation(SafeFileHandle handle, List<long[]> runs, int clusterSize, int indexRecordSize, string[] needles, HashSet<string> seen, List<string> hits, int maxHits, int maxBytes) {
+            int used = 0;
+            uint read;
+            foreach (long[] run in runs) {
+                if (used >= maxBytes || hits.Count >= maxHits) break;
+                if (run[0] < 0) continue;
+                long bytes = run[1] * clusterSize;
+                long offset = run[0] * clusterSize;
+                while (bytes >= indexRecordSize && used + indexRecordSize <= maxBytes && hits.Count < maxHits) {
+                    var block = new byte[indexRecordSize];
+                    if (!SetFilePointer(handle, offset) || !ReadFile(handle, block, (uint)indexRecordSize, out read, IntPtr.Zero) || read < 40) break;
+                    used += indexRecordSize;
+                    offset += indexRecordSize;
+                    bytes -= indexRecordSize;
+                    if (block[0] != (byte)'I' || block[1] != (byte)'N' || block[2] != (byte)'D' || block[3] != (byte)'X') continue;
+                    int headerAt = 0x18;
+                    int firstEntry = BitConverter.ToInt32(block, headerAt);
+                    int totalSize = BitConverter.ToInt32(block, headerAt + 4);
+                    int allocated = BitConverter.ToInt32(block, headerAt + 8);
+                    int entriesAt = headerAt + firstEntry;
+                    if (firstEntry < 16 || totalSize <= 0 || entriesAt + totalSize > block.Length) continue;
+                    CollectIndexNames(block, entriesAt, totalSize, needles, seen, hits, maxHits);
+                    int slackAt = entriesAt + totalSize;
+                    int slackLength = Math.Max(0, Math.Min(allocated, block.Length - entriesAt) - totalSize);
+                    if (slackLength >= 16 && slackAt + slackLength <= block.Length) {
+                        CollectIndexNames(block, slackAt, slackLength, needles, seen, hits, maxHits);
+                        CollectUtf16Needles(block, slackAt, slackLength, needles, hits, maxHits, seen);
+                    }
+                }
+            }
+            return used;
+        }
+
+        public static string[] ReadLogFileDeletedNames(string volumeRoot, string[] needles, int maxBytes, int maxHits) {
+            var hits = new List<string>();
+            if (string.IsNullOrEmpty(volumeRoot) || volumeRoot.Length < 2) return hits.ToArray();
+            string device = @"\\.\" + volumeRoot.TrimEnd('\\');
+            const uint readData = 0x80000000, shareAll = 3, openExisting = 3;
+            using (var handle = CreateFile(device, readData, shareAll, IntPtr.Zero, openExisting, 0, IntPtr.Zero)) {
+                if (handle.IsInvalid) return null;
+                var boot = new byte[512];
+                uint read;
+                if (!ReadFile(handle, boot, 512, out read, IntPtr.Zero) || read < 512) return null;
+                ushort sectorSize = BitConverter.ToUInt16(boot, 0x0B);
+                byte sectorsPerCluster = boot[0x0D];
+                if (sectorSize < 512 || sectorsPerCluster == 0) return null;
+                int clusterSize = sectorSize * sectorsPerCluster;
+                long mftCluster = BitConverter.ToInt64(boot, 0x30);
+                sbyte clustersPerRecord = (sbyte)boot[0x40];
+                int recordSize = clustersPerRecord < 0 ? 1 << (-clustersPerRecord) : clustersPerRecord * clusterSize;
+                if (recordSize < 512 || recordSize > 4096) return null;
+                long mftOffset = mftCluster * clusterSize;
+                var record = new byte[recordSize];
+                if (!SetFilePointer(handle, mftOffset + 2L * recordSize)) return hits.ToArray();
+                if (!ReadFile(handle, record, (uint)recordSize, out read, IntPtr.Zero) || read < 56) return hits.ToArray();
+                if (record[0] != (byte)'F' || record[1] != (byte)'I' || record[2] != (byte)'L' || record[3] != (byte)'E') return hits.ToArray();
+                ushort attrOffset = BitConverter.ToUInt16(record, 0x14);
+                int cursor = attrOffset;
+                var runs = new List<long[]>();
+                while (cursor + 24 < recordSize) {
+                    uint type = BitConverter.ToUInt32(record, cursor);
+                    uint attrLength = BitConverter.ToUInt32(record, cursor + 4);
+                    if (type == 0xFFFFFFFF || attrLength < 24 || cursor + attrLength > recordSize) break;
+                    if (type == 0x80) {
+                        if (record[cursor + 8] == 0) {
+                            ushort contentOffset = BitConverter.ToUInt16(record, cursor + 20);
+                            uint contentLength = BitConverter.ToUInt32(record, cursor + 16);
+                            int dataAt = cursor + contentOffset;
+                            int take = (int)Math.Min(contentLength, (uint)Math.Max(0, recordSize - dataAt));
+                            CollectUtf16Needles(record, dataAt, take, needles, hits, maxHits);
+                        } else {
+                            ushort runOffset = BitConverter.ToUInt16(record, cursor + 32);
+                            runs = ReadRunList(record, cursor + runOffset, cursor + (int)attrLength);
+                        }
+                        break;
+                    }
+                    cursor += (int)attrLength;
+                }
+                int remaining = maxBytes;
+                var seen = new HashSet<string>(hits, StringComparer.OrdinalIgnoreCase);
+                foreach (long[] run in runs) {
+                    if (remaining <= 0 || hits.Count >= maxHits) break;
+                    if (run[0] < 0) continue;
+                    long bytes = run[1] * clusterSize;
+                    long offset = run[0] * clusterSize;
+                    while (bytes > 0 && remaining > 0 && hits.Count < maxHits) {
+                        int chunk = (int)Math.Min(Math.Min(bytes, remaining), 1024 * 1024);
+                        var buffer = new byte[chunk];
+                        if (!SetFilePointer(handle, offset) || !ReadFile(handle, buffer, (uint)chunk, out read, IntPtr.Zero) || read == 0) break;
+                        CollectUtf16Needles(buffer, 0, (int)read, needles, hits, maxHits, seen);
+                        offset += read;
+                        bytes -= read;
+                        remaining -= (int)read;
+                    }
+                }
+            }
+            return hits.ToArray();
+        }
+
+        private static void CollectUtf16Needles(byte[] data, int start, int length, string[] needles, List<string> hits, int maxHits, HashSet<string> seen = null) {
+            if (seen == null) seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int end = Math.Min(data.Length, start + length);
+            for (int i = start; i + 8 < end && hits.Count < maxHits; i += 2) {
+                if (data[i + 1] != 0 || data[i] < 32) continue;
+                int chars = 0;
+                while (i + (chars + 1) * 2 <= end && chars < 80) {
+                    byte lo = data[i + chars * 2];
+                    byte hi = data[i + chars * 2 + 1];
+                    if (hi != 0 || lo < 32 || lo > 126) break;
+                    chars++;
+                }
+                if (chars < 4) continue;
+                string name = Encoding.Unicode.GetString(data, i, chars * 2);
+                if ((name.EndsWith(".jar", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".class", StringComparison.OrdinalIgnoreCase)) &&
+                    NameMatches(name, needles) && seen.Add(name)) hits.Add(name);
+                i += Math.Max(0, (chars - 1) * 2);
+            }
         }
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -11312,6 +11644,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         Add-ScanFiles (Join-Path $root 'versions') @('.jar', '.zip', '.rar', '.7z', '.disabled') $true $true
         Add-ScanFiles (Join-Path $root 'libraries/EMC') @('.jar', '.zip') $true $false -ProbeLooseJars
         Add-ScanFiles $root @('.exe', '.dll', '.msi', '.jar', '.zip', '.rar', '.7z', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -InspectArchives
+        if (-not $InspectJar) { Add-LooseClasspathClasses $root $root 0 -SkipInstanceNoise }
     }
     foreach ($folder in @($DownloadsDirectory, [Environment]::GetFolderPath('DesktopDirectory')) | Where-Object { $_ -and -not $InspectJar } | Sort-Object -Unique) {
         Add-ScanFiles $folder @('.exe', '.dll', '.msi', '.jar', '.zip', '.rar', '.7z', '.bin', '.disabled') $true $false (-not ($hasUnsizedStandalone -or $standaloneRuleset.Count)) -ProbeLooseJars -InspectArchives
@@ -11732,6 +12065,20 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             }
         }
         $file = if ($archivePath) { Get-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue }
+        if ($file -and $file.PSIsContainer -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Add-LooseClasspathClasses $file.FullName $Root 0
+            $logArchivePaths[$Path] = $file.FullName
+            return $file.FullName
+        }
+        if ($file -and -not $file.PSIsContainer -and $file.Extension -eq '.class' -and -not ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $parent = $file.DirectoryName
+            if ($parent) { Add-LooseClasspathClasses $parent $Root 0 }
+            if (-not $files.ContainsKey($file.FullName)) {
+                $files[$file.FullName] = [pscustomobject]@{ File=$file; Inspect=$false; ModRoot=$Root; UnexpectedExtension=$false; ProbeClasses=$false }
+            }
+            $logArchivePaths[$Path] = $file.FullName
+            return $file.FullName
+        }
         if (-not $file -or $file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             $missingLogArchives[$Path] = [pscustomobject]@{ Path=$Path; Source=$Source; At=$At; Kind=$Kind }
             return
@@ -11744,10 +12091,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 }
             }
         }
+        $inspectArchive = $file.Extension -in '.jar','.zip'
         if (-not $files.ContainsKey($archivePath)) {
-            $files[$archivePath] = [pscustomobject]@{ File=$file; Inspect=$true; ModRoot=$Root; UnexpectedExtension=$false }
+            $files[$archivePath] = [pscustomobject]@{ File=$file; Inspect=$inspectArchive; ModRoot=$Root; UnexpectedExtension=$false; ProbeClasses = (-not $inspectArchive) }
         } else {
-            $files[$archivePath].Inspect = $true
+            $files[$archivePath].Inspect = $files[$archivePath].Inspect -or $inspectArchive
             if ($Root -and -not $files[$archivePath].ModRoot) { $files[$archivePath].ModRoot = $Root }
         }
         $logArchivePaths[$Path] = $archivePath
@@ -11832,6 +12180,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         }
                         $path = Add-LogArchive $path $instance $row.Source $at 'JVM class load'
                         if (-not $path) { continue }
+                        if ([IO.Directory]::Exists($path)) {
+                            $classRelative = (($row.Class -replace '\.','/') + '.class') -replace '/','\'
+                            $classFile = Join-Path $path $classRelative
+                            if ([IO.File]::Exists($classFile)) { $path = $classFile }
+                        }
                         if (-not $jvmArchiveLoads.ContainsKey($path) -or ($at -and (-not $jvmArchiveLoads[$path].At -or $at -gt $jvmArchiveLoads[$path].At))) { $jvmArchiveLoads[$path] = $row }
                         if ($at -and $processId -and $liveInstances.ContainsKey($processId)) {
                             $game = $liveInstances[$processId]
@@ -13178,6 +13531,84 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             default { 'A class path, package, or entrypoint matches a catalog rule and needs review.' }
         }
     }
+    function Get-LooseClassFile([string]$Directory, [string]$ClassPath) {
+        if (-not $ClassPath -or $ClassPath -eq '(unusual class name)') { return $Directory }
+        $relative = $ClassPath -replace '/','\'
+        $direct = Join-Path $Directory $relative
+        if ([IO.File]::Exists($direct)) { return $direct }
+        $classMatches = @($looseClasspathClasses | Where-Object {
+            $_.Directory -eq $Directory -and (
+                $_.Relative -eq $relative -or
+                $_.Relative.EndsWith('\' + $relative) -or
+                $_.File.Name -eq [IO.Path]::GetFileName($relative)
+            )
+        })
+        $exact = @($classMatches | Where-Object { $_.Relative -eq $relative -or $_.Relative.EndsWith('\' + $relative) })
+        if ($exact.Count -eq 1) { return $exact[0].File.FullName }
+        if ($classMatches.Count -eq 1) { return $classMatches[0].File.FullName }
+        return $Directory
+    }
+    function Inspect-LooseClasspathClasses {
+        if (-not $liveClassDirectories.Count -or -not $classPathIndex) { return }
+        foreach ($directory in @($liveClassDirectories.Keys | Sort-Object)) {
+            $classes = @($looseClasspathClasses | Where-Object { $_.Directory -eq $directory })
+            if (-not $classes.Count) { continue }
+            $memory = $null
+            $writer = $null
+            $archive = $null
+            try {
+                $memory = [IO.MemoryStream]::new()
+                $writer = [IO.Compression.ZipArchive]::new($memory, [IO.Compression.ZipArchiveMode]::Create, $true)
+                foreach ($entry in $classes) {
+                    $zipEntry = $writer.CreateEntry(($entry.Relative -replace '\\','/'))
+                    $classStream = [IO.File]::Open($entry.File.FullName, 'Open', 'Read', 'Read')
+                    $output = $zipEntry.Open()
+                    try { $classStream.CopyTo($output) } finally { $output.Dispose(); $classStream.Dispose() }
+                    if (-not $files.ContainsKey($entry.File.FullName)) {
+                        $files[$entry.File.FullName] = [pscustomobject]@{ File = $entry.File; Inspect = $false; ModRoot = $entry.Instance; UnexpectedExtension = $false; ProbeClasses = $true }
+                    }
+                }
+                $writer.Dispose(); $writer = $null
+                $memory.Position = 0
+                $archive = [IO.Compression.ZipArchive]::new($memory, 'Read', $true)
+                $classMatches = $classPathIndex.Find($archive)
+                for ($ruleIndex = 0; $ruleIndex -lt $catalog.Count; $ruleIndex++) {
+                    $rule = $catalog[$ruleIndex]
+                    $signals = @()
+                    if ($classMatches[$ruleIndex]) {
+                        if ($rule.Class) { $signals += "class path $($rule.Class)" }
+                        elseif ($rule.Package) { $signals += "class package $($rule.Package)" }
+                    }
+                    if (-not $signals.Count) { continue }
+                    $matched = if ($rule.Class) { Get-LooseClassFile $directory $rule.Class } else { $directory }
+                    $review.Add("$($rule.Name) | $($signals -join ', ') | $matched")
+                }
+                $hits = @([RainCheck.ArchiveIndicators]::AnalyzeCombatCode($archive).Hits)
+                foreach ($hit in $hits) {
+                    $kind, $class, $method = $hit.Split('|', 3)
+                    if ($kind -eq 'LIMIT') { $issues.Add("Bytecode inspection limit reached: $directory"); continue }
+                    if ($kind -eq 'METHODLIMIT') { $issues.Add("Method behavior inspection limit reached: $directory"); continue }
+                    if ($kind -eq 'SKIP') { $issues.Add("Class data could not be inspected: $directory"); continue }
+                    if ($kind -in 'UNREADCLASS','STRINGARRAYINFO') { continue }
+                    $label = $codeLabels[$kind]
+                    if (-not $label) { continue }
+                    if ($class -notmatch '^[A-Za-z0-9_$./-]+\.class$') { $class = '(unusual class name)' }
+                    $routine = if ($method) { " [$($method -replace '[\x00-\x1f|]', '_')]" } else { '' }
+                    $classFile = Get-LooseClassFile $directory $class
+                    $codeReview.Add("$label | $class$routine | $classFile")
+                    $classScope = if ($liveClassDirectories[$directory] -and $liveClassDirectories[$directory].Pids.Count) { 'Startup reference; class load unverified' } else { 'Found on disk after launch; class load unverified' }
+                    $codeReview.Add("Loose classpath class inspected | $classScope | $classFile")
+                }
+            } catch {
+                $issues.Add("Loose classpath classes could not be inspected: $directory")
+            } finally {
+                if ($archive) { $archive.Dispose() }
+                if ($writer) { $writer.Dispose() }
+                if ($memory) { $memory.Dispose() }
+            }
+        }
+    }
+    Inspect-LooseClasspathClasses
     $suspects = @{}
     $evidenceByFile = @{}
     function Get-LatestModLogStatus($Mod) {
@@ -13213,7 +13644,12 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 "Loaded DLL in PID $gamePid | Observed $(Format-LocalTimestamp $liveModules[$Path][$gamePid])"
             }
             if (-not $ModEvidenceOnly -and $liveReferences.ContainsKey($Path) -and $liveReferences[$Path].ContainsKey($gamePid)) {
-                "JVM argument references this file ($($liveReferences[$Path][$gamePid])) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
+                $role = $liveReferences[$Path][$gamePid]
+                if ($role -eq 'Classpath directory') {
+                    "JVM argument references this classpath directory | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed) | Startup reference; class load unverified"
+                } else {
+                    "JVM argument references this file ($role) | PID $gamePid | Observed $(Format-LocalTimestamp $game.Observed)"
+                }
             }
             $loadedClass = Get-LinkedJvmClassLoad $Path $Mod $gamePid
             if ($loadedClass) {
@@ -13302,8 +13738,44 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         if ($dll) { $lines.Add("  $($dll[0])") }
         $historyHit = @($history | Where-Object { $_.Path -eq $Path } | Sort-Object At -Descending | Select-Object -First 1)
         if ($historyHit) { $lines.Add("  Windows history: $($historyHit[0].Action) | $(Format-LocalTimestamp $historyHit[0].At) | $($historyHit[0].Source)") }
+        foreach ($note in (Get-LaunchProofLimits $Path $Mod)) { $lines.Add("  $note") }
         $lines.Add('  Remaining uncertainty: feature use stays unverified unless a load or module record is listed above.')
         return $lines
+    }
+    function Get-LaunchProofLimits([string]$Path, $Mod) {
+        $notes = [Collections.Generic.List[string]]::new()
+        $namedOnly = $Path -like 'Prefetch lead:*' -or $Path -like 'Journal lead:*' -or $Path -match '\[volume '
+        $present = -not $namedOnly -and $Path -match '^[A-Za-z]:\\' -and (Test-Path -LiteralPath $Path -PathType Leaf)
+        if ($namedOnly -or -not $present) {
+            $notes.Add('Disk inspection unavailable: the source file is missing or only named by path.')
+        }
+        $pathOnly = @($history | Where-Object { $_.Path -eq $Path -and $_.Source -in 'Windows BAM','Windows PCA','SRUM' })
+        if ($pathOnly.Count) {
+            $notes.Add('Path-only Windows history does not prove the bytes at that path ran.')
+        }
+        $bamHit = @($history | Where-Object { $_.Path -eq $Path -and $_.Source -eq 'Windows BAM' })
+        $pcaHit = @($history | Where-Object { $_.Path -eq $Path -and $_.Source -eq 'Windows PCA' })
+        if (-not $bamHit.Count -and $bamStatus -and $bamStatus -notlike 'Read successfully*') {
+            $notes.Add("BAM path check unavailable: $bamStatus")
+        }
+        if (-not $pcaHit.Count -and $pcaStatus -and $pcaStatus -notlike 'Read*') {
+            $notes.Add("PCA path check unavailable: $pcaStatus")
+        }
+        if ($sysmonStatus -and $sysmonStatus -ne 'Checked') {
+            $notes.Add("Sysmon process-start check unavailable: $sysmonStatus")
+        }
+        $startup = $liveReferences.ContainsKey($Path)
+        $loaded = $false
+        foreach ($gamePid in $orderedGamePids) {
+            if (Get-LinkedJvmClassLoad $Path $Mod $gamePid) { $loaded = $true; break }
+        }
+        if ($startup -and -not $loaded) {
+            $notes.Add('Startup reference recorded. Class load remains unverified.')
+        }
+        if (-not $startup -and -not $loaded -and -not $pathOnly.Count -and $present) {
+            $notes.Add('No loader, class-load, Prefetch, BAM, PCA, or live module record was linked to this path.')
+        }
+        return $notes
     }
     function Get-ModifiedAfterRecord([string]$Path, $At) {
         if (-not $At -or -not $files.ContainsKey($Path)) { return }
@@ -14230,13 +14702,14 @@ namespace RainCheck {
                     } else { '0 paths' }
                     $historicalLimit = if ($journalLimits.Count) { ' | ' + ($journalLimits -join ' | ') }
                     $journalRanges.Add("USN historical parent reconstruction | $($drive.Name) | $reconstructionStatus$historicalLimit")
+                    $journalRanges.Add("USN journal limits | $($drive.Name) | Retention ends at the retained range | Sample capped at the last 32 MiB and 64 read batches | File bytes are not recovered")
                     $created = try { [RainCheck.NtfsHistory]::GetJournalFileCreation($drive.Name) } catch { $null }
                     if ($created -and $boot -and $created -gt $boot.ToUniversalTime()) {
                         $journalRanges.Add("USN journal file metadata | $($drive.Name) | Created $(Format-LocalTimestamp $created) | Windows boot $(Format-LocalTimestamp $boot) | Creation timestamp follows boot")
                     }
                     foreach ($entry in $records) {
                         $resolution = if ($entry.HistoricalPath) { 'historical path reconstructed from retained directory records' }
-                            elseif ($entry.Path) { 'parent matched a directory present at scan time' } else { 'filename lead' }
+                            elseif ($entry.Path) { 'parent matched a directory present at scan time' } else { 'unresolved parent; filename lead' }
                         $action = "$($entry.Action) in NTFS journal ($resolution)"
                         if ($entry.PreviousName) { $action += " | Earlier name: $($entry.PreviousName)" }
                         $filename = if ($entry.Path) { $entry.Path } else { "$($entry.Name) [volume $($drive.Name)]" }
@@ -14283,7 +14756,47 @@ namespace RainCheck {
     $prefetchJarLeads = [Collections.Generic.List[string]]::new()
     $prefetchJarRefs = [Collections.Generic.List[object]]::new()
     $prefetchJavaStats = @{ Rows = 0 }
-    $prefetchModFolders = [string[]]@($roots | ForEach-Object { (Join-Path $_ 'mods').TrimEnd('\') + '\' })
+    $prefetchJarFolders = [Collections.Generic.List[string]]::new()
+    $prefetchInstanceRoots = [Collections.Generic.List[string]]::new()
+    foreach ($root in $roots) {
+        $prefetchInstanceRoots.Add($root.TrimEnd('\') + '\')
+        $prefetchJarFolders.Add((Join-Path $root 'mods').TrimEnd('\') + '\')
+    }
+    if ($DownloadsDirectory) { $prefetchJarFolders.Add($DownloadsDirectory.TrimEnd('\') + '\') }
+    $desktopFolder = [Environment]::GetFolderPath('Desktop')
+    if ($desktopFolder) { $prefetchJarFolders.Add($desktopFolder.TrimEnd('\') + '\') }
+    $prefetchModFolders = [string[]]$prefetchJarFolders
+    $prefetchDriveMap = @{}
+    $prefetchJarCandidates = [Collections.Generic.List[object]]::new()
+    $prefetchJarLimit = 64
+    if ('RainCheck.ArchiveIndicators' -as [type]) {
+        foreach ($drive in $systemDrives | Where-Object { $_.IsReady -and $_.DriveType -in 'Fixed','Removable' }) {
+            $letter = $drive.Name.TrimEnd('\')
+            $device = [RainCheck.ArchiveIndicators]::DevicePath($letter)
+            if ($device) { $prefetchDriveMap[$device] = $letter }
+        }
+    }
+    function Resolve-JavaPrefetchPath([string]$Reference) {
+        if ($Reference -match '^[A-Za-z]:\\') { return (Get-LocalJavaPath $Reference) }
+        if ($Reference -match '^(\\Device\\HarddiskVolume\d+)(\\.*)$' -and $prefetchDriveMap.ContainsKey($Matches[1])) {
+            return (Get-LocalJavaPath ($prefetchDriveMap[$Matches[1]] + $Matches[2]))
+        }
+        if ($Reference -match '^\\Volume\{[a-f0-9-]{8,64}\}\\(.+)$') {
+            foreach ($letter in $prefetchDriveMap.Values) {
+                $candidate = Get-LocalJavaPath ($letter + '\' + $Matches[1])
+                if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+            }
+        }
+    }
+    function Select-PrefetchJarLeads {
+        $prefetchJarLeads.Clear()
+        $prefetchJarRefs.Clear()
+        foreach ($candidate in ($prefetchJarCandidates | Sort-Object Rank, Order)) {
+            if ($prefetchJarLeads.Count -ge $prefetchJarLimit) { break }
+            $prefetchJarLeads.Add($candidate.Lead)
+            $prefetchJarRefs.Add($candidate.Ref)
+        }
+    }
     $readPrefetchFiles = {
         param([string]$Directory, [string[]]$ExeNames, [string]$NamePattern)
         $names = [Collections.Generic.HashSet[string]]::new($ExeNames,[StringComparer]::OrdinalIgnoreCase)
@@ -14338,35 +14851,62 @@ namespace RainCheck {
         } else { '' }
         $paths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($reference in ($filesLoaded -split ', (?=(?:[A-Z]:\\|\\(?:Device\\|Volume\{)))')) {
-            if ($prefetchJarLeads.Count -ge 32) { break }
+            if ($prefetchJarCandidates.Count -ge 512) { break }
             if ($reference -notmatch '^(?:[A-Z]:\\|\\Device\\HarddiskVolume\d+\\|\\Volume\{[a-f0-9-]{8,64}\}\\)[^|\p{C}<>:"?*]{1,1500}$') { continue }
             $file = $reference.Substring($reference.LastIndexOf('\') + 1)
-            if ($file -notmatch '\.jar$' -or -not $paths.Add($reference)) { continue }
+            if ($file -notmatch '\.(?:jar|class)$' -or -not $paths.Add($reference)) { continue }
+            $localPath = Resolve-JavaPrefetchPath $reference
+            if ($file -match '\.class$') {
+                if ($localPath -and [IO.File]::Exists($localPath)) {
+                    $parent = [IO.Path]::GetDirectoryName($localPath)
+                    if ($parent) { Add-LooseClasspathClasses $parent '' 0 }
+                }
+                continue
+            }
             $isDoomsday = $file -match '^doomsday(?:[ ._-]*(?:client|launcher|loader))?(?:[ ._-]*v?\d[0-9a-z._-]*)?\.jar$'
-            $localPath = if ($reference -match '^[A-Z]:\\') { Get-LocalJavaPath $reference }
             $status = ''
-            $label = if ($isDoomsday) { 'Doomsday filename' }
-                elseif ($knownArchiveNames -and $file -match $knownArchiveNames) { 'Catalog filename' }
+            $rank = 9
+            $label = if ($isDoomsday) { $rank = 0; 'Doomsday filename' }
+                elseif ($knownArchiveNames -and $file -match $knownArchiveNames) { $rank = 1; 'Catalog filename' }
+                elseif ($archiveLeadNames -and $file -match $archiveLeadNames) { $rank = 2; 'Filename lead' }
                 elseif ($localPath) {
+                    $parent = [IO.Path]::GetDirectoryName($localPath).TrimEnd('\') + '\'
+                    $inInstanceRoot = [bool]($prefetchInstanceRoots | Where-Object { $parent -eq $_ })
+                    $inMods = $false
                     foreach ($folder in $prefetchModFolders) {
-                        if ($localPath.StartsWith($folder,[StringComparison]::OrdinalIgnoreCase)) {
-                            if ($suspects -and $suspects.ContainsKey($localPath)) { 'Flagged instance JAR' }
-                            elseif (-not [IO.File]::Exists($localPath)) { 'Instance JAR unavailable' }
-                            break
-                        }
+                        if ($localPath.StartsWith($folder,[StringComparison]::OrdinalIgnoreCase)) { $inMods = $true; break }
+                    }
+                    if ($inMods -or $inInstanceRoot) {
+                        $inDownloads = $DownloadsDirectory -and $localPath.StartsWith($DownloadsDirectory.TrimEnd('\') + '\',[StringComparison]::OrdinalIgnoreCase)
+                        $inDesktop = $desktopFolder -and $localPath.StartsWith($desktopFolder.TrimEnd('\') + '\',[StringComparison]::OrdinalIgnoreCase)
+                        if ($suspects -and $suspects.ContainsKey($localPath)) { $rank = 3; 'Flagged instance JAR' }
+                        elseif (-not [IO.File]::Exists($localPath)) {
+                            $rank = 4
+                            if ($inDownloads) { 'Downloads JAR unavailable' }
+                            elseif ($inDesktop) { 'Desktop JAR unavailable' }
+                            else { 'Instance JAR unavailable' }
+                        } elseif ($inDownloads) { $rank = 6; 'Downloads JAR' }
+                        elseif ($inDesktop) { $rank = 6; 'Desktop JAR' }
+                        else { $rank = 5; 'Instance JAR' }
                     }
                 }
             if (-not $label) { continue }
             if ($localPath -and $files -and $files.ContainsKey($localPath)) { $status = ' | Path included in the file scan' }
-            $prefetchJarLeads.Add("$label | $reference | $source$lastRun$status")
-            $prefetchJarRefs.Add([pscustomobject]@{
-                Reference = $reference
-                LocalPath = $localPath
-                Source = $source
-                LastRun = if ($lastRun) { $lastRun.Substring(3) } else { '' }
-                Label = $label
+            $runField = if ($lastRun) { $lastRun } else { ' | Latest retained Java run: unavailable' }
+            $prefetchJarCandidates.Add([pscustomobject]@{
+                Rank = $rank
+                Order = $prefetchJarCandidates.Count
+                Lead = "$label | Path: $reference | Prefetch source: $source$runField | JAR load time unverified from the Java run$status"
+                Ref = [pscustomobject]@{
+                    Reference = $reference
+                    LocalPath = $localPath
+                    Source = $source
+                    LastRun = if ($lastRun) { $lastRun.Substring(3) } else { 'Latest retained Java run: unavailable' }
+                    Label = $label
+                }
             })
         }
+        Select-PrefetchJarLeads
     }
 
     function Add-PrefetchJarFindings {
@@ -14388,7 +14928,7 @@ namespace RainCheck {
                         if (-not $suspects.ContainsKey($ref.LocalPath)) { $suspects[$ref.LocalPath] = [System.Collections.Generic.HashSet[string]]::new() }
                         [void]$suspects[$ref.LocalPath].Add("$($exact.Name) (exact hash)")
                         if (-not $evidenceByFile.ContainsKey($ref.LocalPath)) { $evidenceByFile[$ref.LocalPath] = [System.Collections.Generic.HashSet[string]]::new() }
-                        [void]$evidenceByFile[$ref.LocalPath].Add("$($exact.Name) | SHA-256 $hash | Prefetch $($ref.Source)")
+                        [void]$evidenceByFile[$ref.LocalPath].Add("$($exact.Name) | SHA-256 $hash | Prefetch source $($ref.Source) | JAR load time unverified from the Java run")
                     }
                     $stream = [IO.File]::Open($ref.LocalPath, 'Open', 'Read', 'Read')
                     $archive = $null
@@ -14416,14 +14956,14 @@ namespace RainCheck {
                             $reason = if ($rule.Id -and ($signals -match '^mod ID ')) { "$($rule.Name) (mod ID)" } else { "$($rule.Name) (code indicator)" }
                             [void]$suspects[$ref.LocalPath].Add($reason)
                             if (-not $evidenceByFile.ContainsKey($ref.LocalPath)) { $evidenceByFile[$ref.LocalPath] = [System.Collections.Generic.HashSet[string]]::new() }
-                            [void]$evidenceByFile[$ref.LocalPath].Add("$($rule.Name) | $($signals -join ', ') | Prefetch $($ref.Source)")
+                            [void]$evidenceByFile[$ref.LocalPath].Add("$($rule.Name) | $($signals -join ', ') | Prefetch source $($ref.Source) | JAR load time unverified from the Java run")
                         }
                         $hits = @([RainCheck.ArchiveIndicators]::AnalyzeCombatCode($archive).Hits | Where-Object { $_ -match '^(?!SKIP|LIMIT|METHODLIMIT|STRINGARRAYINFO|UNREADCLASS)' })
                         if ($hits.Count) {
                             if (-not $suspects.ContainsKey($ref.LocalPath)) { $suspects[$ref.LocalPath] = [System.Collections.Generic.HashSet[string]]::new() }
                             [void]$suspects[$ref.LocalPath].Add('Prefetch-referenced archive combat code')
                             if (-not $evidenceByFile.ContainsKey($ref.LocalPath)) { $evidenceByFile[$ref.LocalPath] = [System.Collections.Generic.HashSet[string]]::new() }
-                            [void]$evidenceByFile[$ref.LocalPath].Add("Prefetch-referenced JAR inspected | $($ref.Source) | $($ref.LastRun)")
+                            [void]$evidenceByFile[$ref.LocalPath].Add("Prefetch-referenced JAR inspected | Path: $($ref.LocalPath) | Prefetch source: $($ref.Source) | $($ref.LastRun) | JAR load time unverified from the Java run")
                         }
                     } finally {
                         if ($archive) { $archive.Dispose() }
@@ -14438,8 +14978,11 @@ namespace RainCheck {
             if (-not $suspects.ContainsKey($missingPath)) { $suspects[$missingPath] = [System.Collections.Generic.HashSet[string]]::new() }
             [void]$suspects[$missingPath].Add('Prefetch referenced missing JAR')
             if (-not $evidenceByFile.ContainsKey($missingPath)) { $evidenceByFile[$missingPath] = [System.Collections.Generic.HashSet[string]]::new() }
-            $runNote = if ($ref.LastRun) { " | $($ref.LastRun)" } else { '' }
-            [void]$evidenceByFile[$missingPath].Add("Prefetch referenced missing JAR | $path | $($ref.Source)$runNote")
+            [void]$evidenceByFile[$missingPath].Add("Prefetch path: $path")
+            [void]$evidenceByFile[$missingPath].Add("Prefetch source: $($ref.Source)")
+            [void]$evidenceByFile[$missingPath].Add($(if ($ref.LastRun) { $ref.LastRun } else { 'Latest retained Java run: unavailable' }))
+            [void]$evidenceByFile[$missingPath].Add('JAR load time unverified from the Java run')
+            [void]$evidenceByFile[$missingPath].Add('Disk inspection unavailable: the referenced JAR is missing')
         }
     }
 
@@ -14492,7 +15035,6 @@ namespace RainCheck {
         $stage = 'listing Prefetch files'
         try {
             $names = [string[]]@($suspects.Keys | Where-Object { $_ -like '*.exe' } | ForEach-Object { [IO.Path]::GetFileName($_) } | Sort-Object -Unique)
-            if ($Offline) { return 'Unavailable in offline mode (Prefetch parser download skipped)' }
             $snapshot = & $readPrefetchFiles $directory $names $standaloneNames
             $filterNote = if ($snapshot.FilterLimited) { ' Candidate executable names were capped.' } else { '' }
             if (-not $snapshot.Candidates) { return "No matching Prefetch files found.$filterNote" }
@@ -14502,24 +15044,44 @@ namespace RainCheck {
             $inputDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'input')).FullName
             $zipPath = Join-Path $scratch 'parser.zip'
             $exe = Join-Path $scratch 'PECmd.exe'
-            $stage = 'downloading PECmd'
-            Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri 'https://download.ericzimmermanstools.com/PECmd.zip' -OutFile $zipPath
-            $stage = 'verifying and extracting PECmd'
-            if ((Get-Item -LiteralPath $zipPath).Length -gt 16MB) { return 'Unavailable (PECmd download exceeded the size limit)' }
-            $hash = [Security.Cryptography.SHA256]::Create()
-            $zipStream = [IO.File]::OpenRead($zipPath)
-            try {
-                $digest = [BitConverter]::ToString($hash.ComputeHash($zipStream)).Replace('-','')
-                if ($digest -cne '605D95D30F6A1D1487F415E60A55803AF4F29B40C6639267730A9C0320BE38B0') { return 'Unavailable (PECmd release checksum mismatch)' }
-                $zipStream.Position = 0
-                $package = [IO.Compression.ZipArchive]::new($zipStream,'Read',$true)
+            $parserCache = Join-Path (Join-Path $configHome $productName) 'PECmd.exe'
+            $parserCacheHash = Join-Path (Join-Path $configHome $productName) 'PECmd.sha256'
+            $usedCache = $false
+            if ((Test-Path -LiteralPath $parserCache -PathType Leaf) -and (Test-Path -LiteralPath $parserCacheHash -PathType Leaf)) {
+                $cachedDigest = (Get-FileHash -LiteralPath $parserCache -Algorithm SHA256).Hash
+                $expectedDigest = ([IO.File]::ReadAllText($parserCacheHash)).Trim()
+                if ($cachedDigest -ceq $expectedDigest) {
+                    [IO.File]::Copy($parserCache, $exe, $true)
+                    $usedCache = $true
+                }
+            }
+            if (-not $usedCache) {
+                if ($Offline) { return 'Unavailable in offline mode (no verified Prefetch parser cache)' }
+                $stage = 'downloading PECmd'
+                Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Uri 'https://download.ericzimmermanstools.com/PECmd.zip' -OutFile $zipPath
+                $stage = 'verifying and extracting PECmd'
+                if ((Get-Item -LiteralPath $zipPath).Length -gt 16MB) { return 'Unavailable (PECmd download exceeded the size limit)' }
+                $hash = [Security.Cryptography.SHA256]::Create()
+                $zipStream = [IO.File]::OpenRead($zipPath)
                 try {
-                    $entry = $package.GetEntry('PECmd.exe')
-                    $from = $entry.Open()
-                    $to = [IO.File]::Create($exe)
-                    try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
-                } finally { $package.Dispose() }
-            } finally { $zipStream.Dispose(); $hash.Dispose() }
+                    $digest = [BitConverter]::ToString($hash.ComputeHash($zipStream)).Replace('-','')
+                    if ($digest -cne '605D95D30F6A1D1487F415E60A55803AF4F29B40C6639267730A9C0320BE38B0') { return 'Unavailable (PECmd release checksum mismatch)' }
+                    $zipStream.Position = 0
+                    $package = [IO.Compression.ZipArchive]::new($zipStream,'Read',$true)
+                    try {
+                        $entry = $package.GetEntry('PECmd.exe')
+                        $from = $entry.Open()
+                        $to = [IO.File]::Create($exe)
+                        try { $from.CopyTo($to) } finally { $to.Dispose(); $from.Dispose() }
+                    } finally { $package.Dispose() }
+                } finally { $zipStream.Dispose(); $hash.Dispose() }
+                try {
+                    $cacheDir = Split-Path -Parent $parserCache
+                    if (-not (Test-Path -LiteralPath $cacheDir)) { [void][IO.Directory]::CreateDirectory($cacheDir) }
+                    [IO.File]::Copy($exe, $parserCache, $true)
+                    [IO.File]::WriteAllText($parserCacheHash, (Get-FileHash -LiteralPath $parserCache -Algorithm SHA256).Hash)
+                } catch {}
+            }
             $copied = 0
             $javaCopied = 0
             $javaDir = [IO.Directory]::CreateDirectory((Join-Path $scratch 'java')).FullName
@@ -14787,6 +15349,12 @@ namespace RainCheck {
                 if ($null -eq $names) { $mftStatus = 'MFT access denied or unreadable'; continue }
                 $mftStatus = 'Read bounded MFT deleted names'
                 foreach ($name in $names) { $mftRows.Add("MFT deleted name | $($drive.Name) | $name | File bytes unrecovered") }
+                $i30Names = [RainCheck.ArchiveIndicators]::ReadI30DeletedNames($drive.Name, $cheatNeedles, 80000, 20)
+                if ($null -eq $i30Names) { $mftRows.Add("I30 deleted names | $($drive.Name) | Directory index unreadable") }
+                else { foreach ($name in $i30Names) { $mftRows.Add("I30 deleted name | $($drive.Name) | $name | File bytes unrecovered") } }
+                $logFileNames = [RainCheck.ArchiveIndicators]::ReadLogFileDeletedNames($drive.Name, $cheatNeedles, 16MB, 20)
+                if ($null -eq $logFileNames) { $mftRows.Add("LogFile deleted names | $($drive.Name) | `$LogFile unreadable") }
+                else { foreach ($name in $logFileNames) { $mftRows.Add("LogFile deleted name | $($drive.Name) | $name | File bytes unrecovered") } }
             } catch { $mftStatus = 'MFT deleted-name read unavailable' }
         }
     }
@@ -16226,6 +16794,7 @@ namespace RainCheck {
             foreach ($line in (Get-FindingSessionSequence $file $inventoryByFile[$file])) { "  $line" }
             $mod = $inventoryByFile[$file]
             "  Current instance: $(Get-CurrentInstanceStatus $file $mod)"
+            foreach ($note in (Get-LaunchProofLimits $file $mod)) { "  $note" }
             foreach ($copy in ($block.Paths | Select-Object -Skip 1)) {
                 "  Identical copy: $copy"
                 foreach ($note in (Format-FindingPathHistory $copy)) { "    $note" }
@@ -16554,6 +17123,7 @@ namespace RainCheck {
             'Prefetch file history: The journal or the Prefetch directory could not be resolved in this scan.'
         }
         "Windows PCA: $pcaStatus"
+        if ($pcaStatus -like 'Read*') { 'PCA launch records are path-only. They do not prove the bytes at that path ran.' }
         "SRUM: $($srum.Status)"
         if ($srum.Rows.Count) {
             'SRUM timestamps describe recorded application activity. Execution time and the file bytes at that path remain unverified.'
@@ -16610,6 +17180,7 @@ namespace RainCheck {
         $screenshareEvidence.Dns.Rows.ToArray()
         "MFT deleted names: $($screenshareEvidence.MftStatus)"
         $screenshareEvidence.MftRows.ToArray()
+        'USN, MFT, $I30, and $LogFile recover names and some older paths. File bytes are not recovered.'
         foreach ($entry in ($removableHistory | Sort-Object At -Descending | Select-Object -First 15)) {
             "Removable volume path match | $($entry.Action) | $(Format-LocalTimestamp $entry.At) | $($entry.Path) -> $($entry.Current) | Volume serial $($entry.Serial) | $($entry.Source)"
         }
@@ -16619,8 +17190,8 @@ namespace RainCheck {
             if ($prefetchJarLeads.Count) {
                 'Referenced JARs still on disk are inspected with the normal archive rules. Missing paths stay as findings with the Prefetch source and latest retained Java run. The saved Java run time does not date an individual file reference.'
                 $prefetchJarLeads.ToArray()
-                if ($prefetchJarLeads.Count -ge 32) { 'Java Prefetch reference display reached the 32-row limit.' }
-            } else { 'No matching catalog filenames or unavailable or flagged instance JAR paths in those records.' }
+                if ($prefetchJarLeads.Count -ge 64) { 'Java Prefetch reference display reached the 64-row limit.' }
+            } else { 'No matching catalog filenames or instance, Downloads, or Desktop JAR paths in those records.' }
         }
         if ($FullScan) {
             if ($usnStatus.Count) { "NTFS USN Journal: $($usnStatus -join ' | ')" }
@@ -16644,7 +17215,7 @@ namespace RainCheck {
             elseif (Test-Path -LiteralPath $record.Path -PathType Leaf) { '  Current file present. Hash skipped because of size or read limits.' }
             else { '  File currently missing or inaccessible' }
         }
-        if ($bamFileChecks.Count) { 'Current hashes and signatures describe the files read during this scan.' }
+        if ($bamFileChecks.Count) { 'Current hashes and signatures describe the files read during this scan. A BAM timestamp is path activity and does not prove the bytes at that path ran.' }
         if (-not $bamHistory.Count -and $bamStatus -eq 'Read successfully') { 'No matching BAM timestamps in the lookback window.' }
         if ($bamHistory.Count -gt 150) { "Showing 150 of $($bamHistory.Count) matching BAM records." }
         $otherHistory = @($history | Where-Object { $_.Source -ne 'Windows BAM' -and $_ -notin $deletionHistory -and -not $suspects.ContainsKey($_.Path) -and -not ($_.PreviousPath -and $suspects.ContainsKey($_.PreviousPath)) })
@@ -16926,7 +17497,7 @@ namespace RainCheck {
     $consoleHistory = @(
         if ($bamStatus -eq 'Read successfully') { 'BAM read' } else { 'BAM unavailable' }
         if ($prefetchStatus -match '^(?:Parsed|No matching Prefetch files found)') { 'Prefetch checked' }
-        elseif ($Offline) { 'Prefetch skipped offline' }
+        elseif ($Offline -and $prefetchStatus -notmatch '^(?:Parsed|No matching Prefetch files found)') { 'Prefetch skipped offline' }
         else { 'Prefetch limited' }
         switch ($sysmonStatus) {
             'Checked' { 'Sysmon read' }

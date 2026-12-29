@@ -818,6 +818,26 @@ $miningFixture = New-FixtureArchive 'neutral-block-tools.jar' 'MiningStateFixtur
 $loaderOnly = New-FixtureArchive 'loader-only.jar' 'CipherFixture' 'loader-path-test' -DeclareEntry
 $outside = Join-Path $workspace 'External Archives'
 [void][IO.Directory]::CreateDirectory($outside)
+$looseClasspath = Join-Path $workspace 'Loose Classes'
+[void][IO.Directory]::CreateDirectory($looseClasspath)
+Copy-Item -LiteralPath (Join-Path $classes 'TracedAttack.class') -Destination (Join-Path $looseClasspath 'TracedAttack.class')
+$ordinaryClass = Get-Item -LiteralPath (Join-Path $classes 'ImageFixture.class') -ErrorAction SilentlyContinue
+if (-not $ordinaryClass) { throw 'The Java fixtures did not compile an ordinary class for the loose-class cap check.' }
+foreach ($index in 1..300) {
+    Copy-Item -LiteralPath $ordinaryClass.FullName -Destination (Join-Path $looseClasspath ('aaa-filler-{0:d3}.class' -f $index))
+}
+$relativeClasspath = Join-Path $game 'relclasses'
+[void][IO.Directory]::CreateDirectory($relativeClasspath)
+Copy-Item -LiteralPath (Join-Path $classes 'CameraControlFixture.class') -Destination (Join-Path $relativeClasspath 'CameraControlFixture.class')
+$moduleClasspath = Join-Path $game 'module-classes'
+[void][IO.Directory]::CreateDirectory($moduleClasspath)
+Copy-Item -LiteralPath (Join-Path $classes 'MiningStateFixture.class') -Destination (Join-Path $moduleClasspath 'MiningStateFixture.class')
+$historyClasspath = Join-Path $game 'history-classes'
+[void][IO.Directory]::CreateDirectory($historyClasspath)
+Copy-Item -LiteralPath (Join-Path $classes 'WorldAutomationFixture.class') -Destination (Join-Path $historyClasspath 'WorldAutomationFixture.class')
+$diskOnlyClasspath = Join-Path $workspace 'Disk Only Classes'
+[void][IO.Directory]::CreateDirectory($diskOnlyClasspath)
+Copy-Item -LiteralPath (Join-Path $classes 'WorldAutomationFixture.class') -Destination (Join-Path $diskOnlyClasspath 'WorldAutomationFixture.class')
 Move-Item -LiteralPath $jvmOnly,$loaderOnly -Destination $outside
 $jvmOnly = Join-Path $outside 'jvm-only.jar'
 $loaderOnly = Join-Path $outside 'loader-only.jar'
@@ -873,6 +893,7 @@ $missingUri = ([uri]$missing).AbsoluteUri
     "[$($when.ToString('o'))][info][class,load] MiningStateFixture source: $(([uri]$miningFixture).AbsoluteUri)"
     "[$($when.ToString('o'))][$($fixturePid+5)][info][class,load] UnrelatedProcess source: $jvmOnlyUri"
     "[$($when.ToString('o'))][info][class,load] UnknownFixture source: $missingUri"
+    "[$($when.ToString('o'))][info][class,load] CameraControlFixture source: $(([uri](Join-Path $relativeClasspath 'CameraControlFixture.class')).AbsoluteUri)"
 ))
 @(
     "[$($when.ToString('yyyy-MM-dd HH:mm:ss'))] [main/INFO]: Loading 2 mods:"
@@ -906,8 +927,8 @@ function Get-CimInstance {
     } elseif (-not $disableFixtureProcess -and $Filter -like "*javaw.exe*") {
         [pscustomobject]@{
             ProcessId=$fixturePid; CreationDate=$fixtureStarted; ExecutablePath=$null
-            CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" -cp "{2}" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
-                (Join-Path $logs 'class-%p.log'), $game, $actual)
+            CommandLine=('"C:\Java\bin\javaw.exe" "-Xlog:class+load:file={0}:time,tags" -cp "{2};{3};relclasses" -p "{4}" net.minecraft.client.main.Main --gameDir "{1}" --version 1.21.11' -f
+                (Join-Path $logs 'class-%p.log'), $game, $actual, $looseClasspath, $moduleClasspath)
         }
     }
 }
@@ -936,6 +957,34 @@ if ($matchLoads -notmatch 'Class CameraControlFixture .*neutral-view-tools\.jar'
     $matchLoads -match 'neutral-world-tools\.jar' -or
     $report -match '(?:client tick reaches a fishing rod check|code sets the camera to a new client player entity).*?(?:FishingHudFixture|ReplayViewFixture)') {
     throw 'Fishing or camera review evidence was confused with a benign control or JVM load.'
+}
+$looseClass = Join-Path $looseClasspath 'TracedAttack.class'
+$relativeClass = Join-Path $relativeClasspath 'CameraControlFixture.class'
+$moduleClass = Join-Path $moduleClasspath 'MiningStateFixture.class'
+$historyClass = Join-Path $historyClasspath 'WorldAutomationFixture.class'
+$diskOnlyClass = Join-Path $diskOnlyClasspath 'WorldAutomationFixture.class'
+$looseFinding = [regex]::Match($report,'(?ms)^F\d+ \| TracedAttack\.class\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+$relativeFinding = [regex]::Match($report,'(?ms)^F\d+ \| CameraControlFixture\.class\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+$moduleFinding = [regex]::Match($report,'(?ms)^F\d+ \| MiningStateFixture\.class\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+$historyFinding = [regex]::Match($report,'(?ms)^F\d+ \| WorldAutomationFixture\.class\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+if (-not $report.Contains("Path: $looseClass") -or
+    $looseFinding -notmatch 'JVM argument references this classpath directory' -or
+    $looseFinding -notmatch 'Startup reference; class load unverified' -or
+    $looseFinding -match 'JVM loaded class TracedAttack from this archive' -or
+    -not $report.Contains("Path: $relativeClass") -or
+    $relativeFinding -notmatch 'JVM loaded class CameraControlFixture from this archive' -or
+    -not $report.Contains("Path: $moduleClass") -or
+    $moduleFinding -notmatch 'JVM argument references this classpath directory|Startup reference; class load unverified' -or
+    -not $report.Contains("Path: $historyClass") -or
+    $historyFinding -match 'JVM loaded class WorldAutomationFixture from this archive' -or
+    $report.Contains("Path: $diskOnlyClass") -or
+    $report -match 'Loose classes were not inspected') {
+    throw "Loose classpath inspection missed a flagged class, treated a startup reference as a class load, or scanned an unreferenced disk-only class. $looseFinding | $relativeFinding | $moduleFinding | $historyFinding"
+}
+$diskOnlyJar = [regex]::Match($report,'(?ms)^F\d+ \| neutral-world-tools\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
+if ($diskOnlyJar -notmatch 'Found on disk|No load or execution evidence was linked in this scan' -or
+    $diskOnlyJar -match 'Loaded in Minecraft|JVM loaded class WorldAutomationFixture') {
+    throw "A disk-only finding was promoted to launch proof. $diskOnlyJar"
 }
 foreach ($pattern in 'clears the block-breaking cooldown.*MiningStateFixture\.update',
     'clears the block-breaking cooldown.*MiningStateFixture\.mapped',
@@ -1019,8 +1068,8 @@ foreach ($expected in @(
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
-    'Read 9 lines across 2 logs and linked 6 flagged archives',
-    'Archives referenced by logs: 2 added to inspection | 1 unavailable',
+    'Read 10 lines across 2 logs and linked 7 flagged archives',
+    'Archives referenced by logs: 3 added to inspection | 1 unavailable',
     "Archive unavailable | JVM class load | $missing",
     "JVM loaded class RelatedFixture from this archive | PID $fixturePid",
     'File modified after this record', 'Previously loaded bytes unverified',
@@ -1275,10 +1324,12 @@ if ((Get-FindingHeadline @('AutoTotem indicator') $totemDescription) -ne 'Auto T
     @(Format-SuspectedCheat $totemCode $totemDescription).Count -ne 2) {
     throw 'The report failed to give priority to stronger Auto Totem evidence.'
 }
-$launcherFunction = $scannerAst.Find({ param($node)
-    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-AdditionalLauncherLogs'
-},$true)
-. ([scriptblock]::Create($launcherFunction.Extent.Text))
+foreach ($name in 'Get-InstanceGameLogDirectories','Get-AdditionalLauncherLogs') {
+    $launcherFunction = $scannerAst.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    },$true)
+    . ([scriptblock]::Create($launcherFunction.Extent.Text))
+}
 $fixtureHome = Join-Path $workspace 'Launcher Home'
 $fixtureData = Join-Path $workspace 'Launcher Data'
 $multiGame = Join-Path $fixtureData 'MultiMC/instances/Pack/.minecraft'

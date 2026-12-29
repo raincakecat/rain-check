@@ -365,7 +365,7 @@ Suggested order. Ship the scoped static native pass and evidence layout first. A
 | Process tools | Read-only Minecraft module, mod folder, and memory-map observations. Process termination is outside scanner scope. |
 | Task Scheduler | Current matching actions, retained action starts, and creation or update definitions tied to tracked paths. |
 | Account scripts | Minecraft launcher and log identity evidence. |
-| NTFS LogFile and regex recipes | Optional filtered timeline CSV and normalized file-history import. Raw NTFS LogFile collection and decoding have separate requirements and remain open. |
+| NTFS LogFile and regex recipes | Optional filtered timeline CSV and normalized file-history import. A full scan can list bounded `$I30` and `$LogFile` names that match catalog needles. File bytes are not recovered. |
 
 [SS-Utils tool index](https://github.com/yungestlavi/SS-Utils)
 
