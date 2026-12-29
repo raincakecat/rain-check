@@ -604,6 +604,19 @@ public class SendHook {
     void quiet(Object packet, CallbackInfo callback) { callback.cancel(); }
 }
 '@
+    'net/minecraft/client/gui/hud/InGameHud.java' = 'package net.minecraft.client.gui.hud; public class InGameHud { public void renderCrosshair() {} }'
+    'HudCancelFixture.java' = @'
+import net.minecraft.client.gui.hud.InGameHud;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(InGameHud.class)
+public class HudCancelFixture {
+    @Inject(method="renderCrosshair", at=@At("HEAD"), cancellable=true)
+    void hide(CallbackInfo callback) { callback.cancel(); }
+}
+'@
     'ReadOnlyHook.java' = @'
 import net.minecraft.network.ClientConnection;
 import org.spongepowered.asm.mixin.Mixin;
@@ -1180,6 +1193,14 @@ foreach ($expected in @(
 $expandedWithoutPack = $expanded -replace '(?ms)^Reference modpack comparison\r?\n.*?(?=^[^\r\n]+\r?\n-{3,}\r?$)'
 if ($report.Length -ge $expandedWithoutPack.Length -or $expandedWithoutPack -match 'ordinary-observer\.jar|JVM loaded class DifferentEntity') {
     throw "The report modes changed finding accuracy or failed to reduce default output. Report: $expandedPath"
+}
+$hudCancel = New-FixtureArchive 'hud-cancel.jar' 'HudCancelFixture' ''
+$hudDownloads = Join-Path $workspace 'Hud Downloads'
+[void][IO.Directory]::CreateDirectory($hudDownloads)
+& $scanner -Combined -Offline -InspectJar $hudCancel -DownloadsDirectory $hudDownloads -NoDecompile | Out-Null
+$hudReport = Get-Content -LiteralPath (Get-FixtureReportLog $hudDownloads 'Rain Check - JAR inspection') -Raw
+if ($hudReport -match 'Declared Mixin hook with gameplay code') {
+    throw "A HUD render cancel was treated as a gameplay Mixin hook. Report: $hudReport"
 }
 $movedPath = Join-Path $outside 'moved-copy.jar'
 $comparedPath = Join-Path $downloads 'comparison-fixture.log'

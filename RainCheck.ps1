@@ -8657,8 +8657,100 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 (Has(direct, GameAction.CallbackReturn) || (tick && Has(direct, GameAction.TargetedAttack)))) signals.Add("HITBOXCHANGE");
         }
 
+        private static string MixinTargetOwner(string target) {
+            if (String.IsNullOrEmpty(target)) return "";
+            if (target.StartsWith("L", StringComparison.Ordinal) && target.EndsWith(";", StringComparison.Ordinal) && target.Length > 2)
+                return target.Substring(1, target.Length - 2);
+            return target.Replace('.', '/');
+        }
+
+        private static string MixinSelectorName(string selector) {
+            if (String.IsNullOrEmpty(selector)) return "";
+            int paren = selector.IndexOf('(');
+            return paren < 0 ? selector.Trim() : selector.Substring(0, paren).Trim();
+        }
+
+        private static bool IsVisualMixinSelector(string selector) {
+            string name = MixinSelectorName(selector);
+            return name.IndexOf("render", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("particle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name == "method_5839" || name == "spawnSprintingParticles" ||
+                name == "addCritParticles" || name == "addEnchantedHitParticles";
+        }
+
+        private static bool IsReachMixinSelector(string selector) {
+            string name = MixinSelectorName(selector);
+            return name.IndexOf("reach", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("crosshair", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("raycast", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("pick", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name == "findCrosshairTarget" || name == "updateCrosshairTarget" || name == "getCrosshairTarget" ||
+                name == "method_3190" || name == "method_56153";
+        }
+
+        private static bool IsPacketMixinTarget(string owner) {
+            return owner == "net/minecraft/class_2535" || owner == "net/minecraft/class_634" || owner == "net/minecraft/class_8673" ||
+                owner.EndsWith("/Connection", StringComparison.Ordinal) || owner.EndsWith("/ClientConnection", StringComparison.Ordinal) ||
+                owner.EndsWith("/ClientPacketListener", StringComparison.Ordinal) || owner.EndsWith("/ClientPlayNetworkHandler", StringComparison.Ordinal) ||
+                owner.EndsWith("/ClientCommonNetworkHandler", StringComparison.Ordinal) || owner.EndsWith("/NetworkManager", StringComparison.Ordinal) ||
+                owner.EndsWith("/NetHandlerPlayClient", StringComparison.Ordinal) ||
+                owner.IndexOf("/network/packet/", StringComparison.Ordinal) >= 0 ||
+                owner.IndexOf("/network/protocol/", StringComparison.Ordinal) >= 0 ||
+                IsGameplayPacket(owner) || IsVelocityPacket(owner);
+        }
+
+        private static bool IsEntityMixinTarget(string owner) {
+            return owner == "net/minecraft/class_1297" || owner == "net/minecraft/entity/Entity" ||
+                owner.EndsWith("/Entity", StringComparison.Ordinal);
+        }
+
+        private static bool IsGameRendererMixinTarget(string owner) {
+            return owner == "net/minecraft/class_757" || owner.EndsWith("/GameRenderer", StringComparison.Ordinal);
+        }
+
+        private static bool IsCombatMovementReachMixinTarget(string owner) {
+            return IsClientPlayer(owner) || IsMiningController(owner) ||
+                owner == "net/minecraft/class_1657" || owner == "net/minecraft/entity/player/PlayerEntity" ||
+                owner == "net/minecraft/world/entity/player/Player" || owner.EndsWith("/PlayerEntity", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_1309" || owner.EndsWith("/LivingEntity", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_744" || owner == "net/minecraft/class_743" ||
+                owner.EndsWith("/KeyboardInput", StringComparison.Ordinal) || owner.EndsWith("/Input", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_310" || owner == "net/minecraft/client/MinecraftClient" || owner == "net/minecraft/client/Minecraft";
+        }
+
+        private static bool HasGameplayMixinTarget(MethodActions method) {
+            if (method.MixinTargets == null) return false;
+            bool entityTarget = false, rendererTarget = false, otherGameplay = false;
+            foreach (string target in method.MixinTargets) {
+                string owner = MixinTargetOwner(target);
+                if (IsPacketMixinTarget(owner) || IsCombatMovementReachMixinTarget(owner)) otherGameplay = true;
+                else if (IsEntityMixinTarget(owner)) entityTarget = true;
+                else if (IsGameRendererMixinTarget(owner)) rendererTarget = true;
+            }
+            if (otherGameplay) return true;
+            if (!entityTarget && !rendererTarget) return false;
+            if (method.Hooks == null || method.Hooks.Count == 0) return entityTarget;
+            bool sawSelector = false, gameplaySelector = false;
+            foreach (string hook in method.Hooks) {
+                int start = hook.IndexOf(" target ", StringComparison.Ordinal);
+                if (start < 0) continue;
+                start += 8;
+                int at = hook.IndexOf(" at ", start, StringComparison.Ordinal);
+                string selectors = at < 0 ? hook.Substring(start) : hook.Substring(start, at - start);
+                foreach (string raw in selectors.Split(',')) {
+                    string selector = raw.Trim();
+                    if (selector.Length == 0) continue;
+                    sawSelector = true;
+                    if (rendererTarget && IsReachMixinSelector(selector)) gameplaySelector = true;
+                    if (entityTarget && !IsVisualMixinSelector(selector)) gameplaySelector = true;
+                }
+            }
+            if (!sawSelector) return entityTarget;
+            return gameplaySelector;
+        }
+
         private static bool HasRelevantMixin(MethodActions method) {
-            return method.MixinTargets != null &&
+            return method.MixinTargets != null && HasGameplayMixinTarget(method) &&
                 (method.Actions & (GameAction.Cancel | GameAction.CallbackReturn | GameAction.PacketWrite | GameAction.Send)) != 0;
         }
 
@@ -13487,7 +13579,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Cleartext combat module labels \(review\)$' { 'Compiled code uses explicit module labels together or alongside a module-style callback. The labels leave the gameplay action unverified.'; break }
             '^Possible opaque string construction \(low confidence\)$' { 'A helper transforms array elements in a loop and constructs a string. Local call evidence links its input to an initialized array or encoded string constant. The evidence leaves the cheat type undetermined.'; break }
             '^Rebuilt client behavior match' { 'Two distinct methods match static behavior from the same reference. Review the methods and runtime evidence before attributing use.'; break }
-            '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
+            '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a combat, movement, packet, or reach target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
             '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
             '^Bytecode behavior: totem item check and explicit offhand swap' { 'A tick method checks the totem item and calls the inventory click API with the offhand swap button. The source slot and branch conditions still need review.'; break }
