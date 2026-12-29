@@ -92,7 +92,7 @@ During an online scan, the checker can look up Minecraft names and UUIDs or down
 
 ## What it detects
 
-- Minecraft Java accounts and known renames, plus launches that still appear in local records.
+- Minecraft Java accounts and known renames, plus this user's launcher, alt-manager, log, and live-launch records that still name those accounts. Reports keep the IGN and UUID.
 - Known client builds and mods with signs of combat automation or packet changes. The checker can also inspect supported embedded Java code.
 - Supported macros, scripts, and X-ray resource-pack patterns.
 - On Windows, available evidence of loaded modules, program launches, and file changes.

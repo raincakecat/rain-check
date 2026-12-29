@@ -3787,6 +3787,8 @@ $identityRecords = @{}
 $launchRecords = @{}
 $offlineLaunches = @{}
 $uuidLaunches = @{}
+$userCacheRecords = [Collections.Generic.List[object]]::new()
+$accountSwitchLogs = @{}
 $dateFormats = [string[]]@('yyyy-MM-dd', 'ddMMMyyyy')
 $dateCulture = [Globalization.CultureInfo]::InvariantCulture
 $issues = [System.Collections.Generic.List[string]]::new()
@@ -4193,10 +4195,95 @@ $prismInstanceRoots = [Collections.Generic.List[string]]::new()
 $instanceRoots = [System.Collections.Generic.List[string]]::new()
 
 function Add-IdentityRecord([string]$Name, [string]$Id, [string]$File, [int]$Line, [string]$Kind) {
+    if ($Name -cnotmatch '^[A-Za-z0-9_]{1,16}$') { return }
     if (-not $identityRecords.ContainsKey($Name)) { $identityRecords[$Name] = @{} }
     $key = "$Kind|$Id"
     if (-not $identityRecords[$Name].ContainsKey($key)) {
         $identityRecords[$Name][$key] = [pscustomobject]@{ Id = $Id; File = $File; Line = $Line; Kind = $Kind }
+    }
+}
+
+function ConvertTo-MinecraftUuid([string]$Value) {
+    $uuid = [guid]::Empty
+    if ($Value -and [guid]::TryParse($Value, [ref]$uuid) -and $uuid -ne [guid]::Empty) { $uuid.ToString('N') }
+}
+
+function Get-AccountFieldText($Object, [string[]]$Names) {
+    if ($Object -isnot [pscustomobject]) { return }
+    foreach ($name in $Names) {
+        $property = $Object.PSObject.Properties[$name]
+        if ($property -and $property.Value -is [string] -and $property.Value) { return [string]$property.Value }
+    }
+}
+
+function Get-LauncherAccountIdentity($Account) {
+    if ($Account -isnot [pscustomobject]) { return }
+    $profiles = [Collections.Generic.List[object]]::new()
+    foreach ($candidate in @($Account.minecraftProfile, $Account.profile, $Account.selectedProfile, $Account.cache, $Account)) {
+        if ($candidate -is [pscustomobject]) { $profiles.Add($candidate) }
+    }
+    if ($Account.profiles -is [array]) {
+        foreach ($candidate in $Account.profiles) { if ($candidate -is [pscustomobject]) { $profiles.Add($candidate) } }
+    } elseif ($Account.profiles -is [pscustomobject]) {
+        foreach ($property in $Account.profiles.PSObject.Properties) {
+            if ($property.Value -is [string] -and $property.Name -and (ConvertTo-MinecraftUuid $property.Name) -and
+                $property.Value -cmatch '^[A-Za-z0-9_]{1,16}$') {
+                [pscustomobject]@{ Name = $property.Value; Id = (ConvertTo-MinecraftUuid $property.Name); Offline = $false }
+            } elseif ($property.Value -is [pscustomobject]) { $profiles.Add($property.Value) }
+        }
+    }
+    foreach ($profile in $profiles) {
+        $name = Get-AccountFieldText $profile @('name', 'minecraftUsername', 'displayName', 'username', 'userID')
+        $id = ConvertTo-MinecraftUuid (Get-AccountFieldText $profile @('id', 'uuid'))
+        if ($name -isnot [string] -or $name -ceq 'OFFLINE' -or $name -cnotmatch '^[A-Za-z0-9_]{1,16}$') { continue }
+        $type = [string]$Account.type
+        $offline = $type -imatch '^(?:offline|cracked|free|tlauncher)$' -or ($id -and $id[12] -eq '3')
+        [pscustomobject]@{ Name = $name; Id = [string]$id; Offline = [bool]$offline }
+    }
+}
+
+function Read-AccountJsonFile([string]$Path, [int]$MaxBytes = 4MB) {
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $file -or $file.PSIsContainer -or $file.Length -gt $MaxBytes -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $file
+}
+
+function Add-LaunchArgumentIdentity([string[]]$Arguments, [string]$File, [string]$Kind) {
+    if (-not $Arguments) { return }
+    $name = $null
+    $id = $null
+    for ($index = 0; $index -lt $Arguments.Count; $index++) {
+        $argument = [string]$Arguments[$index]
+        if ($argument -ceq '--username' -and $index + 1 -lt $Arguments.Count) { $name = [string]$Arguments[$index + 1] }
+        elseif ($argument -cmatch '^--username=(.+)$') { $name = $Matches[1] }
+        elseif ($argument -ceq '--uuid' -and $index + 1 -lt $Arguments.Count) { $id = [string]$Arguments[$index + 1] }
+        elseif ($argument -cmatch '^--uuid=(.+)$') { $id = $Matches[1] }
+    }
+    $uuid = ConvertTo-MinecraftUuid $id
+    if ($name -cnotmatch '^[A-Za-z0-9_]{1,16}$') { return }
+    $kindLabel = if ($uuid -and $uuid[12] -eq '3') { "Offline $Kind" } else { $Kind }
+    Add-IdentityRecord $name ([string]$uuid) $File 0 $kindLabel
+}
+
+function Read-NameOnlyAltList($Document, [string]$File, [string]$Kind) {
+    $names = @()
+    if ($Document -is [array]) { $names = $Document }
+    elseif ($Document -is [pscustomobject]) {
+        foreach ($key in 'alts', 'accounts', 'altList') {
+            if ($Document.$key) { $names = @($Document.$key); break }
+        }
+    }
+    foreach ($entry in $names) {
+        $name = if ($entry -is [string]) { $entry }
+            elseif ($entry -is [pscustomobject]) { Get-AccountFieldText $entry @('name', 'username', 'alias', 'login') }
+        if ($name -cmatch '^[A-Za-z0-9_]{1,16}$') { Add-IdentityRecord $name '' $File 0 $Kind }
+        elseif ($entry -is [pscustomobject]) {
+            foreach ($identity in @(Get-LauncherAccountIdentity $entry)) {
+                $label = if ($identity.Offline -or -not $identity.Id) { $Kind } else { $Kind -replace '^Offline ', '' }
+                Add-IdentityRecord $identity.Name $identity.Id $File 0 $label
+            }
+        }
     }
 }
 
@@ -4394,24 +4481,168 @@ if (-not $singleFileReview -and -not $PSBoundParameters.ContainsKey('MinecraftDi
 function Read-LauncherProfileMetadata($File, [string]$Launcher) {
     if ($File.PSIsContainer -or $File.Length -gt 4MB -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
     $document = Get-Content -LiteralPath $File.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
-    if ($document.accounts -is [array]) {
-        $accounts = $document.accounts
-    } elseif ($document.accounts -is [pscustomobject]) {
+    $accounts = @()
+    if ($document -is [array]) { $accounts = $document }
+    elseif ($document.accounts -is [array]) { $accounts = $document.accounts }
+    elseif ($document.accounts -is [pscustomobject]) {
         $accounts = @($document.accounts.PSObject.Properties | ForEach-Object Value)
-    } else { return }
+    }
+    if ($document.ms -is [array]) { $accounts += @($document.ms) }
+    if ($document.authenticationDatabase -is [pscustomobject]) {
+        $accounts += @($document.authenticationDatabase.PSObject.Properties | ForEach-Object Value)
+    }
+    if ($document.users -is [pscustomobject]) {
+        $accounts += @($document.users.PSObject.Properties | ForEach-Object Value)
+    }
+    if ($document.authDatabase -is [pscustomobject]) {
+        $accounts += @($document.authDatabase.PSObject.Properties | ForEach-Object Value)
+    }
     foreach ($account in $accounts) {
-        $profile = switch ($Launcher) {
-            'Prism' { $account.profile }
-            'Essential account manager' { @{ name = $account.name; id = $account.uuid } }
-            default { $account.minecraftProfile }
+        foreach ($identity in @(Get-LauncherAccountIdentity $account)) {
+            $kind = if ($identity.Offline -or -not $identity.Id) { "Offline $Launcher profile" }
+                else { "$Launcher profile listed" }
+            Add-IdentityRecord $identity.Name $identity.Id $File.FullName 0 $kind
         }
-        $uuid = [guid]::Empty
-        if ($profile.name -isnot [string] -or $profile.name -cnotmatch '^[A-Za-z0-9_]{1,16}$' -or
-            -not [guid]::TryParse([string]$profile.id, [ref]$uuid) -or $uuid -eq [guid]::Empty) { continue }
-        $id = $uuid.ToString('N')
-        $kind = if ($account.type -ieq 'offline' -or $id[12] -eq '3') { "Offline $Launcher profile" }
-            else { "$Launcher profile listed" }
-        Add-IdentityRecord $profile.name $id $File.FullName 0 $kind
+    }
+}
+
+function Read-LegacyLauncherProfiles([string]$Path, [string]$Launcher) {
+    $file = Read-AccountJsonFile $Path
+    if (-not $file) { return }
+    Read-LauncherProfileMetadata $file $Launcher
+}
+
+function Read-UserCacheMetadata([string]$Path) {
+    $file = Read-AccountJsonFile $Path 1MB
+    if (-not $file) { return }
+    $document = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+    if ($document -is [array]) {
+        foreach ($entry in $document) {
+            $id = ConvertTo-MinecraftUuid ([string]$entry.uuid)
+            if ($entry.name -cmatch '^[A-Za-z0-9_]{1,16}$' -and $id) {
+                $userCacheRecords.Add([pscustomobject]@{ Name = $entry.name; Id = $id; File = $file.FullName })
+            }
+        }
+        return
+    }
+    if ($document -is [pscustomobject]) {
+        foreach ($property in $document.PSObject.Properties) {
+            $id = ConvertTo-MinecraftUuid $property.Name
+            if ($id -and $property.Value -is [string] -and $property.Value -cmatch '^[A-Za-z0-9_]{1,16}$') {
+                $userCacheRecords.Add([pscustomobject]@{ Name = $property.Value; Id = $id; File = $file.FullName })
+            }
+        }
+    }
+}
+
+function Read-MeteorAccountMetadata([string]$Path) {
+    $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $file -or $file.PSIsContainer -or $file.Length -gt 1MB -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0x1F -and $bytes[1] -eq 0x8B) {
+        $input = [IO.MemoryStream]::new($bytes, $false)
+        $gzip = [IO.Compression.GZipStream]::new($input, [IO.Compression.CompressionMode]::Decompress)
+        $output = [IO.MemoryStream]::new()
+        try {
+            $buffer = [byte[]]::new(4096)
+            while (($read = $gzip.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                if ($output.Length + $read -gt 1MB) { throw 'Meteor account store exceeds the read limit.' }
+                $output.Write($buffer, 0, $read)
+            }
+            $bytes = $output.ToArray()
+        } finally { $gzip.Dispose(); $input.Dispose(); $output.Dispose() }
+    }
+    $script:nbtOffset = 0
+    $script:nbtBytes = $bytes
+    function Read-NbtByte {
+        if ($script:nbtOffset -ge $script:nbtBytes.Length) { throw 'Truncated Meteor account store.' }
+        $value = $script:nbtBytes[$script:nbtOffset]
+        $script:nbtOffset++
+        $value
+    }
+    function Read-NbtBytes([int]$Count) {
+        if ($Count -lt 0 -or $script:nbtOffset + $Count -gt $script:nbtBytes.Length) { throw 'Truncated Meteor account store.' }
+        $slice = $script:nbtBytes[$script:nbtOffset..($script:nbtOffset + $Count - 1)]
+        $script:nbtOffset += $Count
+        ,$slice
+    }
+    function Read-NbtNumber([int]$Count) {
+        $slice = [byte[]](Read-NbtBytes $Count)
+        if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($slice) }
+        $slice
+    }
+    function Read-NbtString {
+        $lengthBytes = Read-NbtNumber 2
+        $length = [BitConverter]::ToUInt16($lengthBytes, 0)
+        if ($length -gt 512) { throw 'Unsupported Meteor account string.' }
+        [Text.Encoding]::UTF8.GetString([byte[]](Read-NbtBytes $length))
+    }
+    function Skip-NbtPayload([byte]$Type) {
+        switch ($Type) {
+            1 { $null = Read-NbtByte }
+            2 { $null = Read-NbtBytes 2 }
+            3 { $null = Read-NbtBytes 4 }
+            4 { $null = Read-NbtBytes 8 }
+            5 { $null = Read-NbtBytes 4 }
+            6 { $null = Read-NbtBytes 8 }
+            7 { $null = Read-NbtBytes ([BitConverter]::ToInt32((Read-NbtNumber 4), 0)) }
+            8 { $null = Read-NbtString }
+            9 {
+                $child = Read-NbtByte
+                $count = [BitConverter]::ToInt32((Read-NbtNumber 4), 0)
+                if ($count -lt 0 -or $count -gt 512) { throw 'Meteor account list limit reached.' }
+                for ($i = 0; $i -lt $count; $i++) { Skip-NbtPayload $child }
+            }
+            10 {
+                while ($true) {
+                    $child = Read-NbtByte
+                    if ($child -eq 0) { break }
+                    $null = Read-NbtString
+                    Skip-NbtPayload $child
+                }
+            }
+            11 { $null = Read-NbtBytes (4 * [BitConverter]::ToInt32((Read-NbtNumber 4), 0)) }
+            12 { $null = Read-NbtBytes (8 * [BitConverter]::ToInt32((Read-NbtNumber 4), 0)) }
+            default { throw 'Unsupported Meteor account tag.' }
+        }
+    }
+    function Read-NbtCompound([int]$Depth) {
+        if ($Depth -gt 6) { throw 'Meteor account store is too deeply nested.' }
+        $compound = @{}
+        while ($true) {
+            $type = Read-NbtByte
+            if ($type -eq 0) { break }
+            $name = Read-NbtString
+            if ($type -eq 8) { $compound[$name] = Read-NbtString }
+            elseif ($type -eq 10) { $compound[$name] = Read-NbtCompound ($Depth + 1) }
+            elseif ($type -eq 9) {
+                $child = Read-NbtByte
+                $count = [BitConverter]::ToInt32((Read-NbtNumber 4), 0)
+                if ($count -lt 0 -or $count -gt 512) { throw 'Meteor account list limit reached.' }
+                $items = @()
+                for ($i = 0; $i -lt $count; $i++) {
+                    if ($child -eq 10) { $items += ,(Read-NbtCompound ($Depth + 1)) }
+                    else { Skip-NbtPayload $child }
+                }
+                $compound[$name] = $items
+            } else { Skip-NbtPayload $type }
+        }
+        $compound
+    }
+    if ((Read-NbtByte) -ne 10) { throw 'Unsupported Meteor account store.' }
+    $null = Read-NbtString
+    $root = Read-NbtCompound 0
+    foreach ($account in @($root['accounts'])) {
+        if ($account -isnot [hashtable]) { continue }
+        $cache = $account['cache']
+        $name = if ($cache -is [hashtable] -and $cache['username']) { [string]$cache['username'] } else { [string]$account['name'] }
+        $id = if ($cache -is [hashtable]) { ConvertTo-MinecraftUuid ([string]$cache['uuid']) }
+        $type = [string]$account['type']
+        if ($name -cnotmatch '^[A-Za-z0-9_]{1,16}$') { continue }
+        $kind = if ($type -imatch '^(?:Cracked|Session)$' -or -not $id -or $id[12] -eq '3') { 'Offline Meteor account' }
+            else { 'Meteor account listed' }
+        Add-IdentityRecord $name ([string]$id) $file.FullName 0 $kind
     }
 }
 
@@ -4419,9 +4650,14 @@ if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
     $profileSources = @(
         @{ Path = (Join-Path $MinecraftDirectory 'launcher_accounts.json'); Launcher = 'Minecraft Launcher' }
         @{ Path = (Join-Path $MinecraftDirectory 'launcher_accounts_microsoft_store.json'); Launcher = 'Minecraft Launcher (Microsoft Store)' }
+        @{ Path = (Join-Path $MinecraftDirectory 'launcher_profiles.json'); Launcher = 'Minecraft Launcher profile' }
+        @{ Path = (Join-Path $MinecraftDirectory 'launcher_profiles_microsoft_store.json'); Launcher = 'Minecraft Launcher profile (Microsoft Store)' }
+        @{ Path = (Join-Path $MinecraftDirectory 'TlauncherProfiles.json'); Launcher = 'TLauncher' }
+        @{ Path = (Join-Path $MinecraftDirectory 'LabyMod/accounts.json'); Launcher = 'LabyMod' }
         if (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
             foreach ($root in $prismRoots) { @{ Path = (Join-Path $root 'accounts.json'); Launcher = 'Prism' } }
             @{ Path = (Join-Path $HOME '.lunarclient/settings/game/accounts.json'); Launcher = 'Lunar Client account manager' }
+            @{ Path = (Join-Path $dataHome '.lunarclient/settings/game/accounts.json'); Launcher = 'Lunar Client account manager' }
             @{ Path = (Join-Path $dataHome 'gg.essential.mod/microsoft_accounts.json'); Launcher = 'Essential account manager' }
             @{ Path = (Join-Path $dataHome '.labymod/accounts.json'); Launcher = 'LabyMod' }
             @{ Path = (Join-Path $HOME '.labymod/accounts.json'); Launcher = 'LabyMod' }
@@ -4431,6 +4667,46 @@ if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
             @{ Path = (Join-Path $dataHome '.hmcl/accounts.json'); Launcher = 'HMCL' }
             @{ Path = (Join-Path $HOME '.hmcl/accounts.json'); Launcher = 'HMCL' }
             @{ Path = (Join-Path $dataHome '.sklauncher/accounts.json'); Launcher = 'SKLauncher' }
+            @{ Path = (Join-Path $dataHome '.feather/accounts.json'); Launcher = 'Feather Client' }
+            @{ Path = (Join-Path $HOME '.feather/accounts.json'); Launcher = 'Feather Client' }
+            @{ Path = (Join-Path $dataHome 'Badlion Client/accounts.json'); Launcher = 'Badlion Client' }
+            @{ Path = (Join-Path $dataHome 'MultiMC/accounts.json'); Launcher = 'MultiMC' }
+            @{ Path = (Join-Path $HOME 'MultiMC/accounts.json'); Launcher = 'MultiMC' }
+            @{ Path = (Join-Path $dataHome 'PolyMC/accounts.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $HOME 'PolyMC/accounts.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $HOME '.local/share/PolyMC/accounts.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $dataHome 'PolyMC/user.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $HOME 'PolyMC/user.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $HOME '.local/share/PolyMC/user.json'); Launcher = 'PolyMC' }
+            @{ Path = (Join-Path $dataHome 'UltimMC/accounts.json'); Launcher = 'UltimMC' }
+            @{ Path = (Join-Path $HOME 'UltimMC/accounts.json'); Launcher = 'UltimMC' }
+            @{ Path = (Join-Path $dataHome 'UltimMC/user.json'); Launcher = 'UltimMC' }
+            @{ Path = (Join-Path $HOME 'UltimMC/user.json'); Launcher = 'UltimMC' }
+            @{ Path = (Join-Path $dataHome '.atlauncher/configs/accounts.json'); Launcher = 'ATLauncher' }
+            @{ Path = (Join-Path $HOME '.atlauncher/configs/accounts.json'); Launcher = 'ATLauncher' }
+            @{ Path = (Join-Path $dataHome 'ATLauncher/configs/accounts.json'); Launcher = 'ATLauncher' }
+            @{ Path = (Join-Path $dataHome 'Crystal-Launcher/accounts.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $dataHome 'Crystal-Launcher/launcher_accounts.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $dataHome 'Crystal-Launcher/user.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $dataHome '.crystal/accounts.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $dataHome '.crystal/user.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $HOME '.Crystal-Launcher/accounts.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $HOME '.Crystal-Launcher/user.json'); Launcher = 'Crystal Launcher' }
+            @{ Path = (Join-Path $dataHome 'Dawn/accounts.json'); Launcher = 'Dawn' }
+            @{ Path = (Join-Path $dataHome '.dawn/accounts.json'); Launcher = 'Dawn' }
+            @{ Path = (Join-Path $HOME '.dawn/accounts.json'); Launcher = 'Dawn' }
+            @{ Path = (Join-Path $dataHome 'xmcl/user.json'); Launcher = 'XMCL' }
+            @{ Path = (Join-Path $HOME '.config/xmcl/user.json'); Launcher = 'XMCL' }
+            @{ Path = (Join-Path $dataHome 'Helios Launcher/config.json'); Launcher = 'Helios Launcher' }
+            @{ Path = (Join-Path $dataHome '.helioslauncher/config.json'); Launcher = 'Helios Launcher' }
+            @{ Path = (Join-Path $dataHome 'gdlauncher_next/accounts.json'); Launcher = 'GDLauncher' }
+            if ($windowsHost -and $env:LOCALAPPDATA) {
+                @{ Path = (Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Local/launcher_accounts.json'); Launcher = 'Minecraft Launcher (Microsoft Store)' }
+                @{ Path = (Join-Path $env:LOCALAPPDATA 'Packages/Microsoft.4297127D64EC6_8wekyb3d8bbwe/LocalCache/Roaming/.minecraft/launcher_accounts.json'); Launcher = 'Minecraft Launcher (Microsoft Store)' }
+                @{ Path = (Join-Path $env:LOCALAPPDATA 'Packages/XMCL_68mcaawk44tpj/LocalCache/Roaming/xmcl/user.json'); Launcher = 'XMCL' }
+                @{ Path = (Join-Path $env:LOCALAPPDATA 'feather/accounts.json'); Launcher = 'Feather Client' }
+                @{ Path = (Join-Path $env:LOCALAPPDATA 'Dawn/accounts.json'); Launcher = 'Dawn' }
+            }
         }
     )
     foreach ($source in $profileSources) {
@@ -4440,6 +4716,117 @@ if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
                 ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
             Read-LauncherProfileMetadata $file $source.Launcher
         } catch { $issues.Add("$($source.Launcher) profile metadata could not be read.") }
+    }
+}
+
+function Get-InstanceGameLogDirectories([string]$InstancePath) {
+    foreach ($relative in 'logs', '.minecraft\logs', 'minecraft\logs', 'instance\logs') {
+        Join-Path $InstancePath $relative
+    }
+}
+function Get-AccountSettingUserEvidenceText([string]$Line) {
+    if ($Line.StartsWith('[')) { return $Line }
+    $match = [regex]::Match($Line, '\[(?:(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: [A-Za-z0-9_]{1,16}[ \t]*$')
+    if ($match.Success) { return $match.Value }
+    return $Line
+}
+function Get-AdditionalLauncherLogs([string]$HomeDirectory, [string]$DataDirectory, [string]$GameDirectory) {
+    foreach ($base in @(
+        (Join-Path $DataDirectory 'MultiMC/instances'),
+        (Join-Path $HomeDirectory 'MultiMC/instances'),
+        (Join-Path $HomeDirectory '.local/share/multimc/instances'),
+        (Join-Path $DataDirectory 'PolyMC/instances'),
+        (Join-Path $HomeDirectory 'PolyMC/instances'),
+        (Join-Path $HomeDirectory '.local/share/PolyMC/instances'),
+        (Join-Path $DataDirectory 'UltimMC/instances'),
+        (Join-Path $HomeDirectory 'UltimMC/instances'),
+        (Join-Path $DataDirectory 'Crystal-Launcher/instances'),
+        (Join-Path $DataDirectory '.crystal/instances'),
+        (Join-Path $HomeDirectory '.Crystal-Launcher/instances')
+    ) | Sort-Object -Unique) {
+        foreach ($instance in (Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue)) {
+            foreach ($logs in (Get-InstanceGameLogDirectories $instance.FullName)) {
+                if ([IO.Directory]::Exists($logs)) { $logs }
+            }
+        }
+    }
+    foreach ($folder in @(
+        (Join-Path $HomeDirectory '.lunarclient/offline/multiver/logs'),
+        (Join-Path $GameDirectory 'logs/blclient'),
+        (Join-Path $GameDirectory 'feather/logs'),
+        (Join-Path $HomeDirectory '.feather/logs'),
+        (Join-Path $DataDirectory '.feather/logs'),
+        (Join-Path $DataDirectory '.feather/user/logs'),
+        (Join-Path $DataDirectory 'Dawn/logs'),
+        (Join-Path $DataDirectory '.dawn/logs'),
+        (Join-Path $HomeDirectory '.dawn/logs'),
+        (Join-Path $DataDirectory 'Crystal-Launcher/logs'),
+        (Join-Path $DataDirectory '.crystal/logs'),
+        (Join-Path $HomeDirectory '.Crystal-Launcher/logs'),
+        (Join-Path $DataDirectory 'Badlion Client/logs')
+    )) {
+        if ([IO.Directory]::Exists($folder)) { $folder }
+    }
+}
+function Get-DiscoveredLauncherLogs([string]$HomeDirectory, [string]$DataDirectory, [string]$LocalDirectory) {
+    $parents = @($DataDirectory, $HomeDirectory, $LocalDirectory) | Where-Object { $_ } | Sort-Object -Unique
+    $instanceRootsFound = [Collections.Generic.List[string]]::new()
+    foreach ($parent in $parents) {
+        if (-not (Test-Path -LiteralPath $parent -PathType Container)) { continue }
+        foreach ($child in @(Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 96)) {
+            if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            foreach ($relative in 'instances', 'data\instances') {
+                $instances = Join-Path $child.FullName $relative
+                if (Test-Path -LiteralPath $instances -PathType Container) { $instanceRootsFound.Add($instances) }
+            }
+        }
+    }
+    foreach ($root in @($instanceRootsFound | Sort-Object -Unique)) {
+        foreach ($instance in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Select-Object -First 128)) {
+            if ($instance.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            foreach ($logs in (Get-InstanceGameLogDirectories $instance.FullName)) {
+                if ([IO.Directory]::Exists($logs)) { $logs }
+            }
+        }
+    }
+}
+function Get-XmclConfiguredLogDirectories([string]$DataRoot) {
+    if (-not $DataRoot -or -not (Test-Path -LiteralPath $DataRoot -PathType Container)) { return }
+    $instancesFile = Join-Path $DataRoot 'instances.json'
+    try {
+        $file = Read-AccountJsonFile $instancesFile 1MB
+        if ($file) {
+            $document = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json -ErrorAction Stop
+            foreach ($path in @($document.instances) + @($document.selectedInstance)) {
+                if (-not $path) { continue }
+                $configured = if ($windowsHost) { Resolve-ConfiguredDirectory ([string]$path) } else { [string]$path }
+                if (-not $configured) { continue }
+                foreach ($logs in (Get-InstanceGameLogDirectories $configured)) {
+                    if ([IO.Directory]::Exists($logs)) { $logs }
+                }
+                $direct = Join-Path $configured 'logs'
+                if ([IO.Directory]::Exists($direct)) { $direct }
+            }
+        }
+    } catch { $issues.Add('XMCL instance paths could not be read.') }
+}
+function Get-GdLauncherCarbonLogDirectories([string]$DataDirectory) {
+    $appRoot = Join-Path $DataDirectory 'gdlauncher_carbon'
+    $runtime = Join-Path $appRoot 'data'
+    $override = Join-Path $appRoot 'runtime_path_override'
+    try {
+        if (Test-Path -LiteralPath $override -PathType Leaf) {
+            $configured = Resolve-ConfiguredDirectory ((Get-Content -LiteralPath $override -Raw).Trim().Trim('"'))
+            if ($configured) { $runtime = $configured }
+        }
+    } catch { $issues.Add('GDLauncher Carbon runtime path could not be read.') }
+    $instances = Join-Path $runtime 'instances'
+    if (Test-Path -LiteralPath $instances -PathType Container) {
+        foreach ($instance in @(Get-ChildItem -LiteralPath $instances -Directory -ErrorAction SilentlyContinue | Select-Object -First 128)) {
+            foreach ($logs in (Get-InstanceGameLogDirectories $instance.FullName)) {
+                if ([IO.Directory]::Exists($logs)) { $logs }
+            }
+        }
     }
 }
 
@@ -4483,46 +4870,59 @@ $logDirectories = @(
             Join-Path $HOME '.hmcl/instances'
             Join-Path $dataHome '.sklauncher/instances'
             Join-Path $HOME '.salwyrr/instances'
+            Join-Path $dataHome 'Crystal-Launcher/instances'
+            Join-Path $dataHome '.crystal/instances'
+            Join-Path $HOME '.Crystal-Launcher/instances'
+            Join-Path $dataHome 'PolyMC/instances'
+            Join-Path $HOME 'PolyMC/instances'
+            Join-Path $HOME '.local/share/PolyMC/instances'
+            Join-Path $dataHome 'UltimMC/instances'
+            Join-Path $HOME 'UltimMC/instances'
+            Join-Path $dataHome 'xmcl/instances'
+            Join-Path $HOME '.config/xmcl/instances'
+            Join-Path $dataHome '.helioslauncher/instances'
+            Join-Path $HOME '.helioslauncher/instances'
+            Join-Path $dataHome 'gdlauncher_carbon/data/instances'
+            Join-Path $HOME '.local/share/gdlauncher_carbon/data/instances'
+            Join-Path $dataHome 'Badlion Client/instances'
+            Join-Path $dataHome '.feather/instances'
+            Join-Path $HOME '.feather/instances'
+            Join-Path $dataHome '.feather/user/instances'
+            Join-Path $dataHome 'Dawn/instances'
+            Join-Path $dataHome '.dawn/instances'
+            Join-Path $HOME '.dawn/instances'
+            if ($windowsHost -and $env:LOCALAPPDATA) {
+                Join-Path $env:LOCALAPPDATA 'Packages/XMCL_68mcaawk44tpj/LocalCache/Roaming/xmcl/instances'
+                Join-Path $env:LOCALAPPDATA 'feather/instances'
+                Join-Path $env:LOCALAPPDATA 'Dawn/instances'
+            }
         ) + $instanceRoots.ToArray() | Sort-Object -Unique)) {
             if (Test-Path -LiteralPath $root -PathType Container) {
                 Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
-                    ForEach-Object {
-                        Join-Path $_.FullName 'logs'
-                        if ($root -in $prismInstanceRoots) {
-                            Join-Path $_.FullName '.minecraft\logs'
-                            Join-Path $_.FullName 'minecraft\logs'
-                        }
-                    }
+                    ForEach-Object { Get-InstanceGameLogDirectories $_.FullName }
             }
         }
     }
 )
-function Get-AdditionalLauncherLogs([string]$HomeDirectory, [string]$DataDirectory, [string]$GameDirectory) {
-    foreach ($base in @(
-        (Join-Path $DataDirectory 'MultiMC/instances'),
-        (Join-Path $HomeDirectory 'MultiMC/instances'),
-        (Join-Path $HomeDirectory '.local/share/multimc/instances')
-    ) | Sort-Object -Unique) {
-        foreach ($instance in (Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue)) {
-            foreach ($name in '.minecraft','minecraft') {
-                $logs = Join-Path (Join-Path $instance.FullName $name) 'logs'
-                if ([IO.Directory]::Exists($logs)) { $logs }
-            }
-        }
-    }
-    foreach ($folder in @(
-        (Join-Path $HomeDirectory '.lunarclient/offline/multiver/logs'),
-        (Join-Path $GameDirectory 'logs/blclient'),
-        (Join-Path $GameDirectory 'feather/logs'),
-        (Join-Path $HomeDirectory '.feather/logs'),
-        (Join-Path $DataDirectory '.feather/logs')
-    )) {
-        if ([IO.Directory]::Exists($folder)) { $folder }
-    }
-}
 if ($singleFileReview) { $logDirectories = @() }
 elseif (-not $PSBoundParameters.ContainsKey('MinecraftDirectory')) {
     $logDirectories += @(Get-AdditionalLauncherLogs $HOME $dataHome $MinecraftDirectory)
+    $logDirectories += @(Get-DiscoveredLauncherLogs $HOME $dataHome $configHome)
+    $logDirectories += @(Get-XmclConfiguredLogDirectories (Join-Path $dataHome 'xmcl'))
+    $logDirectories += @(Get-XmclConfiguredLogDirectories (Join-Path $HOME '.config/xmcl'))
+    if ($windowsHost -and $env:LOCALAPPDATA) {
+        $logDirectories += @(Get-XmclConfiguredLogDirectories (Join-Path $env:LOCALAPPDATA 'Packages/XMCL_68mcaawk44tpj/LocalCache/Roaming/xmcl'))
+    }
+    $logDirectories += @(Get-GdLauncherCarbonLogDirectories $dataHome)
+    if ($windowsHost -and $configHome) {
+        foreach ($folder in @(
+            (Join-Path $configHome 'feather/logs'),
+            (Join-Path $configHome 'Dawn/logs'),
+            (Join-Path $configHome '.feather/logs')
+        )) {
+            if ([IO.Directory]::Exists($folder)) { $logDirectories += $folder }
+        }
+    }
 }
 $configuredLogDirectories = @($logDirectories)
 $driveMacroPaths = @()
@@ -4906,22 +5306,36 @@ if (-not $singleFileReview -and (-not $CheatScan -or $Combined)) {
         } catch { $issues.Add("Essential account manager metadata could not be read: $root") }
         try {
             $altPath = Join-Path $root 'config/altmanager.json'
-            $altFile = Get-Item -LiteralPath $altPath -Force -ErrorAction SilentlyContinue
-            if ($altFile -and -not $altFile.PSIsContainer -and $altFile.Length -le 1MB -and
-                -not ($altFile.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                $alts = (Get-Content -LiteralPath $altFile.FullName -Raw | ConvertFrom-Json -ErrorAction Stop).alts
-                foreach ($name in $alts) {
-                    if ($name -is [string] -and $name -cmatch '^[A-Za-z0-9_]{1,16}$') {
-                        Add-IdentityRecord $name '' $altFile.FullName 0 'Offline AltManager profile'
-                    }
-                }
+            $altFile = Read-AccountJsonFile $altPath 1MB
+            if ($altFile) {
+                Read-NameOnlyAltList (Get-Content -LiteralPath $altFile.FullName -Raw | ConvertFrom-Json -ErrorAction Stop) $altFile.FullName 'Offline AltManager profile'
             }
         } catch { $issues.Add("AltManager profile metadata could not be read: $root") }
+        try {
+            $impactPath = Join-Path $root 'Impact/alts.json'
+            $impactFile = Read-AccountJsonFile $impactPath 1MB
+            if ($impactFile) {
+                Read-NameOnlyAltList (Get-Content -LiteralPath $impactFile.FullName -Raw | ConvertFrom-Json -ErrorAction Stop) $impactFile.FullName 'Offline Impact alt'
+            }
+        } catch { $issues.Add("Impact alt metadata could not be read: $root") }
+        try { Read-UserCacheMetadata (Join-Path $root 'usercache.json') }
+        catch { $issues.Add("Usercache metadata could not be read: $root") }
+        try { Read-UserCacheMetadata (Join-Path $root 'usernamecache.json') }
+        catch { $issues.Add("Username cache metadata could not be read: $root") }
+        try { Read-MeteorAccountMetadata (Join-Path $root 'meteor-client/accounts.nbt') }
+        catch { $issues.Add("Meteor account metadata could not be fully read: $root") }
         $store = Join-Path $root '_IAS_ACCOUNTS_DO_NOT_SEND_TO_ANYONE/.hidden/accounts_v1.do_not_send_to_anyone'
-        if (-not [IO.File]::Exists($store)) { continue }
-        $iasStores.Add($root)
-        try { Read-IasProfileMetadata $store }
-        catch { $issues.Add("In-Game Account Switcher profile metadata could not be fully read: $root") }
+        if ([IO.File]::Exists($store)) {
+            $iasStores.Add($root)
+            try { Read-IasProfileMetadata $store }
+            catch { $issues.Add("In-Game Account Switcher profile metadata could not be fully read: $root") }
+        }
+        foreach ($iasName in 'ias/accounts.json', 'config/ias/accounts.json', 'InGameAccountSwitcher/accounts.json') {
+            try {
+                $iasFile = Read-AccountJsonFile (Join-Path $root $iasName) 1MB
+                if ($iasFile) { Read-LauncherProfileMetadata $iasFile 'In-Game Account Switcher' }
+            } catch { $issues.Add("In-Game Account Switcher JSON metadata could not be read: $root") }
+        }
     }
 }
 if ($CheatScan) {
@@ -5183,6 +5597,7 @@ if ($CheatScan) {
                 Root=$instance; Start=$processStart; StartTolerance=[TimeSpan]::TicksPerMillisecond; Observed=$observedAt; Invalid=$false
                 Launcher=$launcher; Version=$versionId; Runtime=$runtimeVersion; Executable=$game.ExecutablePath
             }
+            Add-LaunchArgumentIdentity $launch.Args "PID $gamePid" 'Live Minecraft launch'
             Add-DeclaredJvmLog $launch.Args $gamePid
             foreach ($argument in $launch.Args) {
                 if ($argument -cmatch '^-XX:StartFlightRecording=(?:[^,]*,)*filename=(?<path>[A-Za-z]:[\\/][^,]+\.jfr)(?:,.*)?$') {
@@ -5363,6 +5778,7 @@ if ($CheatScan) {
                         Root=$instance; Start=$start; StartTolerance=0; Observed=$observed; Invalid=$false
                         Launcher=$signal; Version=$version; Runtime=$null
                     }
+                    Add-LaunchArgumentIdentity $arguments "PID $($process.Id)" 'Live Minecraft launch'
                     $liveEvidence.Add("Minecraft Java process | PID $($process.Id) | Started: $(Format-LocalTimestamp $start) | Observed: $(Format-LocalTimestamp $observed)")
                     if ($instance) {
                         $liveEvidence.Add("  Instance: $instance | $instanceSource")
@@ -14482,6 +14898,7 @@ namespace RainCheck {
                 if ($recordedGame) {
                     [void]$gameGuids.Add($guid)
                     $gameStarts[$guid] = [pscustomobject]@{ Time=$ev.TimeCreated; Image=$image; Pid=$data['ProcessId'] }
+                    Add-LaunchArgumentIdentity $recordedArgs "Sysmon event 1, record $($ev.RecordId)" 'Sysmon Minecraft launch'
                 }
                 $digest = [regex]::Match([string]$data['Hashes'], '(?i)(?:^|,)SHA256=([a-f0-9]{64})(?:,|$)')
                 $processGuid = [guid]::Empty
@@ -16621,7 +17038,7 @@ foreach ($logs in $logDirectories) {
                             if ($null -eq $line) { break }
                             $linesRead++
                         }
-                        if ($line.Contains('/MODLAUNCHER]: Launching target ') -and $line -cmatch "^\[[^\]]+\] \[main/INFO\] \[cpw\.mods\.modlauncher\.LaunchServiceHandler/MODLAUNCHER\]: Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[") {
+                        if ($line.Contains('/MODLAUNCHER]: Launching target ') -and $line -cmatch "\[[^\]]+\] \[main/INFO\] \[cpw\.mods\.modlauncher\.LaunchServiceHandler/MODLAUNCHER\]: Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[") {
                             # Launch arguments may include credentials. Keep only the validated name and UUID.
                             $nameArg = [regex]::Match($line, '(?:\[|, )--username, ([A-Za-z0-9_]{1,16})(?:,|\])')
                             $uuidArg = [regex]::Match($line, '(?:\[|, )--uuid, ([a-fA-F0-9-]{32,36})(?:,|\])')
@@ -16631,7 +17048,7 @@ foreach ($logs in $logDirectories) {
                                 if ($id[12] -in '3', '4') { $forgeProfiles[$nameArg.Groups[1].Value] = [pscustomobject]@{ Id = $id; Line = $linesRead } }
                             }
                         }
-                        if ($line.Contains(']: Setting user: ') -and $line -cmatch '^\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$') {
+                        if ($line.Contains(']: Setting user: ') -and $line -cmatch '\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$') {
                             $ign = $Matches['ign']
                             $time = $Matches['time']
                             $launchDate = [datetime]::MinValue
@@ -16645,7 +17062,7 @@ foreach ($logs in $logDirectories) {
                                 }
                             }
                             $seenAt = $launchDate.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
-                            $evidence = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = $line; SeenAt = $seenAt; DateSource = $dateSource }
+                            $evidence = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = (Get-AccountSettingUserEvidenceText $line); SeenAt = $seenAt; DateSource = $dateSource }
                             $forge = $forgeProfiles[$ign]
                             if ($forge -and $forge.Id[12] -eq '3') {
                                 if (-not $offlineLaunches.ContainsKey($ign) -or $seenAt -gt $offlineLaunches[$ign].SeenAt) { $offlineLaunches[$ign] = $evidence }
@@ -16666,7 +17083,69 @@ foreach ($logs in $logDirectories) {
                                 }
                                 Add-IdentityRecord $ign $forge.Id $log.FullName $forge.Line 'Forge launch UUID'
                             }
-                            if ($log.Extension -eq '.gz') { break }
+                            if (-not $accountSwitchLogs.ContainsKey($log.FullName)) {
+                                $accountSwitchLogs[$log.FullName] = [Collections.Generic.List[string]]::new()
+                            }
+                            if ($accountSwitchLogs[$log.FullName] -notcontains $ign) { $accountSwitchLogs[$log.FullName].Add($ign) }
+                        }
+                    }
+                    if ($log.Name -eq 'latest.log') {
+                        if ($null -ne $cached) {
+                            $file = [IO.File]::Open($log.FullName, 'Open', 'Read', 'ReadWrite, Delete')
+                            $stream = $file
+                            $reader = [IO.StreamReader]::new($stream)
+                            $skipped = 0
+                            while ($skipped -lt 2000 -and $null -ne $reader.ReadLine()) { $skipped++ }
+                            $linesRead = $skipped
+                        }
+                        while ($null -ne $reader -and $linesRead -lt 20000) {
+                            $line = $reader.ReadLine()
+                            if ($null -eq $line) { break }
+                            $linesRead++
+                            if ($line.Contains('/MODLAUNCHER]: Launching target ') -and $line -cmatch "\[[^\]]+\] \[main/INFO\] \[cpw\.mods\.modlauncher\.LaunchServiceHandler/MODLAUNCHER\]: Launching target '(?:forgeclient|neoforgeclient|fmlclient)' with arguments \[") {
+                                $nameArg = [regex]::Match($line, '(?:\[|, )--username, ([A-Za-z0-9_]{1,16})(?:,|\])')
+                                $uuidArg = [regex]::Match($line, '(?:\[|, )--uuid, ([a-fA-F0-9-]{32,36})(?:,|\])')
+                                $uuid = [guid]::Empty
+                                if ($nameArg.Success -and $uuidArg.Success -and [guid]::TryParse($uuidArg.Groups[1].Value, [ref]$uuid)) {
+                                    $id = $uuid.ToString('N')
+                                    if ($id[12] -in '3', '4') { $forgeProfiles[$nameArg.Groups[1].Value] = [pscustomobject]@{ Id = $id; Line = $linesRead } }
+                                }
+                            }
+                            if ($line.Contains(']: Setting user: ') -and $line -cmatch '\[(?:(?<date>\d{4}-\d{2}-\d{2}|\d{2}[A-Za-z]{3}\d{4}) )?(?<time>\d{2}:\d{2}:\d{2})(?:\.\d{1,3})?\] \[(?:main|Render thread|Client thread)/INFO\](?::| \[[^\]\r\n]{1,120}\]:) Setting user: (?<ign>[A-Za-z0-9_]{1,16})[ \t]*$') {
+                                $ign = $Matches['ign']
+                                $time = $Matches['time']
+                                $launchDate = [datetime]::MinValue
+                                $dateSource = 'log timestamp'
+                                if (-not [datetime]::TryParseExact([string]$Matches['date'], $dateFormats, $dateCulture, 'None', [ref]$launchDate)) {
+                                    $launchDate = $log.LastWriteTime.Date
+                                    $dateSource = 'estimated from file date'
+                                }
+                                $seenAt = $launchDate.Add([timespan]::ParseExact($time, 'hh\:mm\:ss', $dateCulture))
+                                $evidence = [pscustomobject]@{ File = $log.FullName; Line = $linesRead; Text = (Get-AccountSettingUserEvidenceText $line); SeenAt = $seenAt; DateSource = $dateSource }
+                                $forge = $forgeProfiles[$ign]
+                                if ($forge -and $forge.Id[12] -eq '3') {
+                                    if (-not $offlineLaunches.ContainsKey($ign) -or $seenAt -gt $offlineLaunches[$ign].SeenAt) { $offlineLaunches[$ign] = $evidence }
+                                    Add-IdentityRecord $ign $forge.Id $log.FullName $forge.Line 'Offline Forge launch'
+                                    continue
+                                }
+                                if (-not $launchRecords.ContainsKey($ign)) { $launchRecords[$ign] = [System.Collections.Generic.HashSet[long]]::new() }
+                                [void]$launchRecords[$ign].Add($seenAt.Ticks)
+                                Add-Timeline $seenAt 'Minecraft launch' $ign "$($log.FullName):$linesRead"
+                                if (-not $minecraft.ContainsKey($ign) -or $seenAt -gt $minecraft[$ign].SeenAt) {
+                                    $minecraft[$ign] = $evidence
+                                }
+                                if ($forge) {
+                                    $uuidLaunchKey = "$($forge.Id)|$ign"
+                                    if (-not $uuidLaunches[$uuidLaunchKey] -or $seenAt -gt $uuidLaunches[$uuidLaunchKey].SeenAt) {
+                                        $uuidLaunches[$uuidLaunchKey] = $evidence
+                                    }
+                                    Add-IdentityRecord $ign $forge.Id $log.FullName $forge.Line 'Forge launch UUID'
+                                }
+                                if (-not $accountSwitchLogs.ContainsKey($log.FullName)) {
+                                    $accountSwitchLogs[$log.FullName] = [Collections.Generic.List[string]]::new()
+                                }
+                                if ($accountSwitchLogs[$log.FullName] -notcontains $ign) { $accountSwitchLogs[$log.FullName].Add($ign) }
+                            }
                         }
                     }
                 } catch {
@@ -16680,6 +17159,20 @@ foreach ($logs in $logDirectories) {
         }
     } catch {
         $issues.Add('A Minecraft log folder could not be read.')
+    }
+}
+
+$knownLocalIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$knownLocalNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($name in @($identityRecords.Keys) + @($minecraft.Keys)) { [void]$knownLocalNames.Add($name) }
+foreach ($records in $identityRecords.Values) {
+    foreach ($record in $records.Values) { if ($record.Id) { [void]$knownLocalIds.Add($record.Id) } }
+}
+foreach ($entry in $userCacheRecords) {
+    if ($knownLocalIds.Contains($entry.Id) -or $knownLocalNames.Contains($entry.Name)) {
+        Add-IdentityRecord $entry.Name $entry.Id $entry.File 0 'Usercache name for a local account'
+        [void]$knownLocalIds.Add($entry.Id)
+        [void]$knownLocalNames.Add($entry.Name)
     }
 }
 
@@ -16851,6 +17344,16 @@ $accountReport = @(
         '================='
         "Scan date: $scanDate"
         $buildDescription
+    }
+    ''
+    $distinctIds = @($identityRecords.Values | ForEach-Object { $_.Values } | ForEach-Object Id | Where-Object { $_ } | Sort-Object -Unique)
+    "Distinct local account UUIDs: $($distinctIds.Count)"
+    $switchLogs = @($accountSwitchLogs.GetEnumerator() | Where-Object { $_.Value.Count -gt 1 } | Sort-Object Name)
+    if ($switchLogs.Count) {
+        'Account changes recorded in a client log'
+        foreach ($entry in $switchLogs) {
+            "  $($entry.Name) | $($entry.Value -join ' -> ')"
+        }
     }
     ''
     'Current Minecraft Java IGNs'
