@@ -6,7 +6,7 @@ if ! command -v pwsh >/dev/null 2>&1; then
     exit 1
 fi
 
-fallback_commit='54e1fb315a65918a34c1262a1f78c6bfb0dd64fa'
+fallback_commit='8997e88e4c57515af15dc4fe5971b93edf231e11'
 if scanner_commit=$(curl -fsSL --max-time 30 -H 'Accept: application/vnd.github.sha' -H 'Cache-Control: no-cache' \
     'https://api.github.com/repos/raincakecat/rain-check/commits/main') &&
     [[ $scanner_commit =~ ^[0-9a-f]{40}$ ]]; then
