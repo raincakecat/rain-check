@@ -5963,18 +5963,28 @@ namespace RainCheck {
         }
 
         private static readonly string[][] NativeFeatureNames = {
-            new[] { "Aim assist", "AimAssist", "AimAssistV2", "SilentAim", "AimAimbot" },
-            new[] { "Automatic clicking", "AutoClicker", "TriggerBot" },
-            new[] { "Crystal automation", "CrystalAura", "AutoCrystal", "ClickCrystals" },
+            new[] { "Aim assist", "AimAssist", "AimAssistV2", "SilentAim", "AimAimbot", "AimBot" },
+            new[] { "Automatic clicking", "AutoClicker", "TriggerBot", "AutoClick" },
+            new[] { "Crystal automation", "CrystalAura", "AutoCrystal", "ClickCrystals", "CrystalMacro" },
             new[] { "Automatic totem equip", "AutoTotem", "TotemEquip" },
             new[] { "Anchor automation", "AnchorAura", "AutoAnchor" },
-            new[] { "Combat automation", "KillAura", "AutoMace", "BreachSwap" }
+            new[] { "Combat automation", "KillAura", "AutoMace", "BreachSwap", "MaceAura", "ShieldBreaker", "StunSlam", "WTap", "AutoGapple", "Criticals", "Hitboxes", "BedAura", "AutoWeapon" },
+            new[] { "Reach modification", "Reach", "HitboxExpand" },
+            new[] { "Velocity modification", "Velocity", "AntiKnockback", "AntiKB" },
+            new[] { "Movement automation", "Scaffold", "SpeedHack", "Flight", "NoFall", "NoSlow", "Blink", "Freecam", "Jesus", "Spider", "PacketFly", "Surround", "Burrow", "FakeLag", "Backtrack" },
+            new[] { "Visual assistance", "Xray", "PlayerESP", "StorageESP", "Tracers", "Nametags", "Wallhack", "ItemESP" },
+            new[] { "World automation", "Nuker", "FastBreak", "FastPlace", "PacketMine", "ChestStealer", "AutoArmor", "AutoFish", "FastUse", "ElytraSwap", "SelfDestruct" }
         };
 
         private static ulong NativePatternKey(byte[] bytes, int at) {
             uint first = bytes[at];
-            return ((ulong)(first ^ bytes[at + 1]) << 32) | ((ulong)(first ^ bytes[at + 2]) << 24) |
-                ((ulong)(first ^ bytes[at + 3]) << 16) | ((ulong)(first ^ bytes[at + 4]) << 8) | (first ^ bytes[at + 5]);
+            int b1 = at + 1 < bytes.Length ? bytes[at + 1] : 0;
+            int b2 = at + 2 < bytes.Length ? bytes[at + 2] : 0;
+            int b3 = at + 3 < bytes.Length ? bytes[at + 3] : 0;
+            int b4 = at + 4 < bytes.Length ? bytes[at + 4] : 0;
+            int b5 = at + 5 < bytes.Length ? bytes[at + 5] : 0;
+            return ((ulong)(first ^ b1) << 32) | ((ulong)(first ^ b2) << 24) |
+                ((ulong)(first ^ b3) << 16) | ((ulong)(first ^ b4) << 8) | (uint)(first ^ b5);
         }
 
         private static Dictionary<ulong,List<NativeLabel>> CreateNativeLabels() {
@@ -6334,7 +6344,7 @@ namespace RainCheck {
             byte[] targetWide = Encoding.Unicode.GetBytes("Minecraft");
             var offsets = new HashSet<int>();
             foreach (NativeSection section in sections) {
-                for (int at = section.Start; at <= section.End - 6; at++) {
+                for (int at = section.Start; at < section.End; at++) {
                     if (!minecraftTarget && inputImports.Length != 0 && !section.Executable && bytes[at] == 'M') {
                         minecraftTarget = NativeWindowName(bytes, section, at, target) || NativeWindowName(bytes, section, at, targetWide);
                     }
@@ -7367,8 +7377,8 @@ namespace RainCheck {
             }
             if ((owner == "net/minecraft/class_304" || owner.EndsWith("/KeyBinding", StringComparison.Ordinal) ||
                  owner.EndsWith("/KeyMapping", StringComparison.Ordinal)) &&
-                (name == "method_23481" || name == "setPressed" || name == "setDown" || name == "onKeyPressed"))
-                return previousOpcode == 3 && name != "onKeyPressed" ? GameAction.Input | GameAction.KeyRelease : GameAction.Input;
+                (name == "method_23481" || name == "method_1420" || name == "setPressed" || name == "setDown" || name == "onKeyPressed"))
+                return previousOpcode == 3 && name != "onKeyPressed" && name != "method_1420" ? GameAction.Input | GameAction.KeyRelease : GameAction.Input;
             if ((owner == "net/minecraft/class_315" || owner.EndsWith("/GameOptions", StringComparison.Ordinal) ||
                  owner == "net/minecraft/client/Options") &&
                 (name == "field_1886" || name == "field_1904" || name == "attackKey" || name == "useKey" || name == "keyAttack" || name == "keyUse")) return GameAction.CombatKey;
@@ -7503,10 +7513,10 @@ namespace RainCheck {
         }
 
         private static readonly string[][] ModuleLabelsByFamily = {
-            new[] { "killaura", "triggerbot", "aimassist", "velocitycontrol", "autoclicker", "autocrystal", "clickcrystals" },
-            new[] { "cheststealer", "inventorycleaner", "autoarmor", "autototem", "autorefill" },
-            new[] { "nofall", "noslow", "scaffold", "speedhack", "stepassist", "reach" },
-            new[] { "entityesp", "playeresp", "storageesp", "blockesp", "xray", "tracers" }
+            new[] { "killaura", "triggerbot", "aimassist", "aimbot", "silentaim", "velocitycontrol", "velocity", "antiknockback", "antikb", "autoclicker", "autocrystal", "clickcrystals", "crystalmacro", "crystalaura", "anchoraura", "autoanchor", "automace", "maceaura", "breachswap", "maceswap", "attributeswap", "stunslam", "axeswap", "shieldbreaker", "autoshieldbreak", "criticals", "hitboxes", "hitbox", "bowaimbot", "autopot", "autogapple", "wtap", "stap", "keeptap", "multiaura", "forcefield", "silentaura", "bedaura", "autotrap", "selftrap", "autoweb", "holefill", "autocity", "pistoncrystal", "macedoubletap", "bowspam", "nohitdelay", "hitselect" },
+            new[] { "cheststealer", "inventorycleaner", "inventorymanager", "autoarmor", "autototem", "autorefill", "autoeat", "autotool", "autoweapon", "chestesp", "autolog", "middleclick", "replenish", "xcarry" },
+            new[] { "nofall", "noslow", "noslowdown", "scaffold", "speedhack", "stepassist", "reach", "elytrafly", "freecam", "highjump", "longjump", "airstuck", "noweb", "antivoid", "fakelag", "backtrack", "surround", "burrow", "packetmine", "packetfly", "clicktp", "jesus", "spider", "safewalk", "inventorymove", "nojumpdelay", "autosprint", "speedmine", "instantrebreak", "airplace" },
+            new[] { "entityesp", "playeresp", "storageesp", "blockesp", "xray", "tracers", "nametags", "chams", "fullbright", "freelook", "holeesp", "cavefinder", "nuker", "fastbreak", "automine", "fastplace", "fastuse", "itemesp", "logoutspots", "wallhack", "truesight", "trajectories", "selfdestruct", "veinminer" }
         };
 
         private static string NormalizeLabelText(string label) {
@@ -7533,8 +7543,10 @@ namespace RainCheck {
         }
 
         private static bool IsCleartextReviewLabel(string key) {
-            return key == "killaura" || key == "triggerbot" || key == "aimassist" || key == "autototem" ||
-                key == "autocrystal" || key == "clickcrystals" || key == "maceaura" || key == "reach";
+            return key == "killaura" || key == "triggerbot" || key == "aimassist" || key == "aimbot" || key == "silentaim" ||
+                key == "autototem" || key == "autocrystal" || key == "clickcrystals" || key == "crystalmacro" ||
+                key == "maceaura" || key == "automace" || key == "breachswap" || key == "reach" || key == "hitboxes" ||
+                key == "criticals" || key == "shieldbreaker" || key == "bowaimbot" || key == "anchoraura";
         }
 
         private static bool TryIntLiteral(byte[] code, ref int offset, out int value) {
@@ -8674,8 +8686,43 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             string name = MixinSelectorName(selector);
             return name.IndexOf("render", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 name.IndexOf("particle", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("tooltip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("overlay", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 name == "method_5839" || name == "spawnSprintingParticles" ||
-                name == "addCritParticles" || name == "addEnchantedHitParticles";
+                name == "addCritParticles" || name == "addEnchantedHitParticles" ||
+                name == "getFov" || name == "method_3196" || name == "bobView" || name == "method_3186" ||
+                name == "tiltViewWhenHurt" || name == "method_3198" || name == "setupCamera" ||
+                name == "getSkyColor" || name == "renderWeather" || name == "renderClouds" ||
+                name == "renderHand" || name == "renderWorld" || name == "renderHud" ||
+                name == "renderCrosshair" || name == "renderHotbar" || name == "renderStatusBars";
+        }
+
+        private static bool IsVisualMixinTarget(string owner) {
+            return owner == "net/minecraft/class_329" || owner == "net/minecraft/class_338" ||
+                owner.EndsWith("/InGameHud", StringComparison.Ordinal) || owner.EndsWith("/ChatHud", StringComparison.Ordinal) ||
+                owner.EndsWith("/BossBarHud", StringComparison.Ordinal) || owner.EndsWith("/WorldRenderer", StringComparison.Ordinal) ||
+                owner.EndsWith("/ParticleManager", StringComparison.Ordinal) || owner.EndsWith("/SoundManager", StringComparison.Ordinal) ||
+                owner.IndexOf("/client/gui/", StringComparison.Ordinal) >= 0 ||
+                owner.IndexOf("/client/render/", StringComparison.Ordinal) >= 0;
+        }
+
+        private static bool MixinSelectorsAreVisualOnly(MethodActions method) {
+            if (method.Hooks == null || method.Hooks.Count == 0) return false;
+            bool sawSelector = false;
+            foreach (string hook in method.Hooks) {
+                int start = hook.IndexOf(" target ", StringComparison.Ordinal);
+                if (start < 0) continue;
+                start += 8;
+                int at = hook.IndexOf(" at ", start, StringComparison.Ordinal);
+                string selectors = at < 0 ? hook.Substring(start) : hook.Substring(start, at - start);
+                foreach (string raw in selectors.Split(',')) {
+                    string selector = raw.Trim();
+                    if (selector.Length == 0) continue;
+                    sawSelector = true;
+                    if (!IsVisualMixinSelector(selector)) return false;
+                }
+            }
+            return sawSelector;
         }
 
         private static bool IsReachMixinSelector(string selector) {
@@ -8708,13 +8755,24 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             return owner == "net/minecraft/class_757" || owner.EndsWith("/GameRenderer", StringComparison.Ordinal);
         }
 
+        private static bool IsKeyboardMixinTarget(string owner) {
+            return owner == "net/minecraft/class_309" || owner == "net/minecraft/client/Keyboard" ||
+                owner == "net/minecraft/client/KeyboardHandler" || owner.EndsWith("/Keyboard", StringComparison.Ordinal) ||
+                owner.EndsWith("/KeyboardHandler", StringComparison.Ordinal);
+        }
+
         private static bool IsCombatMovementReachMixinTarget(string owner) {
-            return IsClientPlayer(owner) || IsMiningController(owner) ||
+            return IsClientPlayer(owner) || IsMiningController(owner) || IsKeyboardMixinTarget(owner) ||
                 owner == "net/minecraft/class_1657" || owner == "net/minecraft/entity/player/PlayerEntity" ||
                 owner == "net/minecraft/world/entity/player/Player" || owner.EndsWith("/PlayerEntity", StringComparison.Ordinal) ||
                 owner == "net/minecraft/class_1309" || owner.EndsWith("/LivingEntity", StringComparison.Ordinal) ||
                 owner == "net/minecraft/class_744" || owner == "net/minecraft/class_743" ||
                 owner.EndsWith("/KeyboardInput", StringComparison.Ordinal) || owner.EndsWith("/Input", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_312" || owner.EndsWith("/Mouse", StringComparison.Ordinal) ||
+                owner.EndsWith("/MouseHandler", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_636" || owner.EndsWith("/ClientPlayerInteractionManager", StringComparison.Ordinal) ||
+                owner.EndsWith("/MultiPlayerGameMode", StringComparison.Ordinal) ||
+                owner == "net/minecraft/class_4184" || owner.EndsWith("/Camera", StringComparison.Ordinal) ||
                 owner == "net/minecraft/class_310" || owner == "net/minecraft/client/MinecraftClient" || owner == "net/minecraft/client/Minecraft";
         }
 
@@ -8727,7 +8785,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 else if (IsEntityMixinTarget(owner)) entityTarget = true;
                 else if (IsGameRendererMixinTarget(owner)) rendererTarget = true;
             }
-            if (otherGameplay) return true;
+            if (otherGameplay) return !MixinSelectorsAreVisualOnly(method);
             if (!entityTarget && !rendererTarget) return false;
             if (method.Hooks == null || method.Hooks.Count == 0) return entityTarget;
             bool sawSelector = false, gameplaySelector = false;
@@ -8752,6 +8810,65 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         private static bool HasRelevantMixin(MethodActions method) {
             return method.MixinTargets != null && HasGameplayMixinTarget(method) &&
                 (method.Actions & (GameAction.Cancel | GameAction.CallbackReturn | GameAction.PacketWrite | GameAction.Send)) != 0;
+        }
+
+        private static bool MixinHookHasSelector(MethodActions method, params string[] selectors) {
+            if (method.Hooks == null) return false;
+            foreach (string hook in method.Hooks) {
+                int start = hook.IndexOf(" target ", StringComparison.Ordinal);
+                if (start < 0) continue;
+                start += 8;
+                int at = hook.IndexOf(" at ", start, StringComparison.Ordinal);
+                string targets = at < 0 ? hook.Substring(start) : hook.Substring(start, at - start);
+                foreach (string raw in targets.Split(',')) {
+                    string name = MixinSelectorName(raw.Trim());
+                    if (Array.IndexOf(selectors, name) >= 0) return true;
+                }
+            }
+            return false;
+        }
+
+        private static string ClassifyRelevantMixin(MethodActions method) {
+            if (!HasRelevantMixin(method)) return null;
+            bool keyboard = false, packet = false, reach = false, movement = false, mouse = false, camera = false;
+            foreach (string target in method.MixinTargets) {
+                string owner = MixinTargetOwner(target);
+                if (IsVisualMixinTarget(owner) && !IsGameRendererMixinTarget(owner)) continue;
+                if (IsKeyboardMixinTarget(owner)) keyboard = true;
+                else if (IsPacketMixinTarget(owner)) packet = true;
+                else if (IsGameRendererMixinTarget(owner) || IsReachMixinSelector(owner)) reach = true;
+                else if (owner == "net/minecraft/class_312" || owner.EndsWith("/Mouse", StringComparison.Ordinal) ||
+                    owner.EndsWith("/MouseHandler", StringComparison.Ordinal)) mouse = true;
+                else if (owner == "net/minecraft/class_4184" || owner.EndsWith("/Camera", StringComparison.Ordinal)) camera = true;
+                else if (owner == "net/minecraft/class_744" || owner == "net/minecraft/class_743" ||
+                    owner.EndsWith("/KeyboardInput", StringComparison.Ordinal) || owner.EndsWith("/Input", StringComparison.Ordinal)) movement = true;
+            }
+            if (method.Hooks != null) {
+                foreach (string hook in method.Hooks) {
+                    int start = hook.IndexOf(" target ", StringComparison.Ordinal);
+                    if (start < 0) continue;
+                    start += 8;
+                    int at = hook.IndexOf(" at ", start, StringComparison.Ordinal);
+                    string selectors = at < 0 ? hook.Substring(start) : hook.Substring(start, at - start);
+                    foreach (string raw in selectors.Split(',')) {
+                        if (IsReachMixinSelector(raw.Trim())) reach = true;
+                    }
+                }
+            }
+            if (keyboard || MixinHookHasSelector(method, "method_1466", "onKey", "keyPressed")) return "KEYCANCEL";
+            if (MixinHookHasSelector(method, "method_2918", "method_75407", "attackEntity", "attack", "attackWithPiercingWeapon", "doAttack", "startAttack", "method_1536")) return "ATTACKCANCEL";
+            if (MixinHookHasSelector(method, "method_2919", "interactItem", "doItemUse", "startUseItem", "method_1583", "interactBlock", "method_2896")) return "USECANCEL";
+            if (mouse || MixinHookHasSelector(method, "method_1601", "onMouseButton", "onPress")) return "CLICKCANCEL";
+            if (packet) return "PACKETSENDCANCEL";
+            if (MixinHookHasSelector(method, "takeKnockback", "method_6005", "setVelocity", "method_18800", "addVelocity", "method_5762", "knockback")) return "VELOCITYHOOK";
+            if (MixinHookHasSelector(method, "getBoundingBox", "method_5829", "getTargetingMargin", "method_5871")) return "HITBOXHOOK";
+            if (reach) return "REACHHOOK";
+            if (MixinHookHasSelector(method, "travel", "method_6091", "tickMovement", "method_6007")) return "FLIGHTHOOK";
+            if (MixinHookHasSelector(method, "getMovementSpeed", "method_6029")) return "SPEEDHOOK";
+            if (MixinHookHasSelector(method, "causeFallDamage", "method_5747", "handleFallDamage", "fallDistance")) return "NOFALLHOOK";
+            if (camera || MixinHookHasSelector(method, "setCameraEntity", "method_1504", "getCameraEntity", "method_1560")) return "FREECAMHOOK";
+            if (movement) return "MOVEHOOK";
+            return "COMBATHOOK";
         }
 
         private static bool IsEntityHudCandidate(MethodActions method) {
@@ -8853,8 +8970,9 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                     if (drawsOutline && entityHud) signals.Add("ENTITYHUD");
                     if (drawsOutline && blockOutline) signals.Add("BLOCKOUTLINE");
                 }
-                if (HasRelevantMixin(method)) signals.Add("MIXINHOOK");
-                if (!tick && !packetFilter && !packetReturn && !packetWrite && signals.Count == 0 &&
+                string mixinSignal = ClassifyRelevantMixin(method);
+                if (mixinSignal != null && mixinSignal != "COMBATHOOK") signals.Add(mixinSignal);
+                if (!tick && !packetFilter && !packetReturn && !packetWrite && signals.Count == 0 && mixinSignal != "COMBATHOOK" &&
                     !Has(flags, GameAction.Reach | GameAction.AttributeWrite | GameAction.Target | GameAction.Attack)) continue;
                 string evidence = method.Path + "|" + method.Name;
                 if (tick && Has(flags, GameAction.TracedEntityAttack)) signals.Add("ENTITYVALUEATTACK");
@@ -8892,6 +9010,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 }
                 if (packetReturn) signals.Add("PACKETRETURN");
                 if (packetWrite) signals.Add("PACKETWRITE");
+                if (mixinSignal == "COMBATHOOK" && signals.Count == 0) signals.Add("COMBATHOOK");
                 foreach (var kind in signals) {
                     if (reported.Count == signalLimit) { hits.Add("METHODLIMIT"); return; }
                     if (!reported.Add(kind + "|" + evidence)) continue;
@@ -9868,6 +9987,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         bool target = false, use = false, block = false, slot = false;
                         bool cancel = false, connection = false, selector = false, inject = false, redirect = false, modify = false, mappedTarget = false;
                         bool mace = false, spear = false, tick = false, selectSlot = false;
+                        bool axe = false, shield = false, blocking = false, breach = false, density = false;
                         bool forceKey = false, combatAction = false, rangeAttribute = false, changeAttribute = false;
                         foreach (string symbol in text) {
                             if (symbol == null) continue;
@@ -9894,6 +10014,13 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 string literal = text[a[i]];
                                 if (literal == "mace" || literal == "minecraft:mace") mace = true;
                                 if (literal == "spear" || literal == "minecraft:spear") spear = true;
+                                if (literal == "BREACH" || literal == "breach" || literal == "minecraft:breach") breach = true;
+                                if (literal == "DENSITY" || literal == "density" || literal == "minecraft:density") density = true;
+                            }
+                            if (tag[i] == 7) {
+                                string className = text[a[i]] ?? "";
+                                if (className == "net/minecraft/class_1743" || className.EndsWith("/AxeItem", StringComparison.Ordinal)) axe = true;
+                                continue;
                             }
                             if (tag[i] != 9 && tag[i] != 10 && tag[i] != 11) continue;
                             string owner = text[a[a[i]]] ?? "";
@@ -9902,6 +10029,8 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 if (owner == "net/minecraft/class_1802" || owner == "net/minecraft/item/Items" || owner == "net/minecraft/world/item/Items") {
                                     if (member == "field_8288" || member == "TOTEM_OF_UNDYING") totem = true;
                                     if (member == "field_49814" || member == "MACE") mace = true;
+                                    if (member == "field_8255" || member == "SHIELD") shield = true;
+                                    if (member.EndsWith("_AXE", StringComparison.Ordinal)) axe = true;
                                     if (member.EndsWith("_SPEAR", StringComparison.Ordinal) ||
                                         member == "field_63384" || member == "field_63385" || member == "field_63386" ||
                                         member == "field_63387" || member == "field_63388" || member == "field_63389" || member == "field_63390") spear = true;
@@ -9909,6 +10038,10 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 if ((owner == "net/minecraft/class_5134" || owner == "net/minecraft/entity/attribute/EntityAttributes" ||
                                      owner == "net/minecraft/world/entity/ai/attributes/Attributes") &&
                                     (member == "field_47759" || member == "ENTITY_INTERACTION_RANGE" || member == "PLAYER_ENTITY_INTERACTION_RANGE")) rangeAttribute = true;
+                                if ((owner == "net/minecraft/class_1893" || owner.EndsWith("/Enchantments", StringComparison.Ordinal)) &&
+                                    (member == "field_50158" || member == "BREACH")) breach = true;
+                                if ((owner == "net/minecraft/class_1893" || owner.EndsWith("/Enchantments", StringComparison.Ordinal)) &&
+                                    (member == "field_50157" || member == "DENSITY")) density = true;
                                 continue;
                             }
                             if ((owner == "net/minecraft/class_1661" || owner == "net/minecraft/entity/player/PlayerInventory" ||
@@ -9916,7 +10049,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 (member == "method_61496" || member == "setSelectedSlot" || member == "setSelectedItemSlot")) selectSlot = true;
                             if ((owner == "net/minecraft/class_304" || owner == "net/minecraft/client/option/KeyBinding" ||
                                  owner == "net/minecraft/client/KeyMapping") &&
-                                (member == "method_23481" || member == "setPressed" || member == "setDown")) forceKey = true;
+                                (member == "method_23481" || member == "method_1420" || member == "setPressed" || member == "setDown" || member == "onKeyPressed")) forceKey = true;
                             if ((owner == "net/minecraft/class_1324" || owner == "net/minecraft/entity/attribute/EntityAttributeInstance" ||
                                  owner == "net/minecraft/world/entity/ai/attributes/AttributeInstance") &&
                                 (member == "method_6192" || member == "setBaseValue")) changeAttribute = true;
@@ -9955,6 +10088,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 owner.StartsWith("net/minecraft/client/network/", StringComparison.Ordinal) ||
                                 owner == "net/minecraft/network/Connection") &&
                                 (member == "method_10743" || member == "method_52787" || member == "send" || member == "sendPacket")) send = true;
+                            if ((owner == "net/minecraft/class_1657" || owner == "net/minecraft/class_1309" ||
+                                 owner.EndsWith("/PlayerEntity", StringComparison.Ordinal) || owner.EndsWith("/LivingEntity", StringComparison.Ordinal) ||
+                                 owner.EndsWith("/Player", StringComparison.Ordinal)) &&
+                                (member == "method_6039" || member == "isBlocking")) blocking = true;
+                            if ((owner == "net/minecraft/class_1893" || owner.EndsWith("/Enchantments", StringComparison.Ordinal)) &&
+                                (member == "field_50158" || member == "BREACH")) breach = true;
+                            if ((owner == "net/minecraft/class_1893" || owner.EndsWith("/Enchantments", StringComparison.Ordinal)) &&
+                                (member == "field_50157" || member == "DENSITY")) density = true;
                         }
                         if (totem && (click || packet)) hits.Add("TOTEM|" + path);
                         else if (click) hits.Add("INVENTORY|" + path);
@@ -9966,10 +10107,14 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         bool switches = selectSlot || click || (slot && send);
                         bool acts = forceKey || combatAction || ((target || use) && send);
                         bool changesReach = rangeAttribute && changeAttribute;
-                        if ((mace || spear) && ((tick && switches && acts) || (switches && acts && changesReach))) {
+                        if ((mace || spear) && ((tick && switches && acts) || (switches && acts && changesReach) || (switches && forceKey))) {
+                            bool shielded = shield || blocking;
+                            if (mace && (axe || shielded) && shielded) hits.Add("STUNSLAM|" + path);
+                            if (mace && (breach || density)) hits.Add("BREACHSWAP|" + path);
                             if (mace) hits.Add("MACE|" + path);
                             if (spear) hits.Add("SPEAR|" + path);
                         }
+                        if (!mace && axe && (shield || blocking) && switches && (acts || forceKey)) hits.Add("SHIELDBREAKER|" + path);
                         if ((mappedTarget || (connection && selector)) && inject && cancel) hits.Add("PACKETCANCEL|" + path);
                         if ((mappedTarget || (connection && selector)) && redirect) hits.Add("PACKETREDIRECT|" + path);
                         if ((mappedTarget || (connection && selector)) && modify) hits.Add("PACKETARG|" + path);
@@ -10368,7 +10513,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                 else { $liveEvidence.Add("Unbacked executable region count unavailable | PID $gamePid") }
             } catch { $liveEvidence.Add("Unbacked executable region count unavailable | PID $gamePid") }
             try {
-                $needles = [string[]]@('KillAura','AutoTotem','CrystalAura','AimAssist','meteordevelopment','net.wurstclient','liquidbounce','vape','slinky')
+                $needles = [string[]]@('KillAura','AutoTotem','CrystalAura','AimAssist','TriggerBot','AutoClicker','AutoMace','BreachSwap','StunSlam','ShieldBreaker','Scaffold','Reach','Velocity','Hitboxes','Flight','Freecam','Jesus','Spider','PacketFly','Surround','Burrow','FakeLag','Backtrack','Nuker','FastBreak','PacketMine','BedAura','SelfDestruct','meteordevelopment','net.wurstclient','liquidbounce','vape','slinky')
                 $memoryHits = [RainCheck.ArchiveIndicators]::FindProcessStrings([int]$gamePid, $startTicks, $needles, 48MB, 16)
                 if ($null -eq $memoryHits) { $liveEvidence.Add("Minecraft memory string sweep unavailable | PID $gamePid") }
                 elseif ($memoryHits.Count) {
@@ -10658,7 +10803,20 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         TICKATTACK = 'Target access and attack references connected to a client tick'
         TARGETEDATTACK = 'Bytecode behavior: target access before an attack in a method reachable from a client tick'
         ENTITYVALUEATTACK = 'Bytecode behavior: entity from a hit result flows into an attack from a client tick'
-        MIXINHOOK = 'Declared Mixin hook with gameplay code'
+        KEYCANCEL = 'Keyboard input cancel'
+        ATTACKCANCEL = 'Attack cancel hook'
+        USECANCEL = 'Use cancel hook'
+        CLICKCANCEL = 'Click cancel hook'
+        PACKETSENDCANCEL = 'Packet send cancel'
+        REACHHOOK = 'Reach mixin hook'
+        MOVEHOOK = 'Movement mixin hook'
+        VELOCITYHOOK = 'Velocity mixin hook'
+        HITBOXHOOK = 'Hitbox mixin hook'
+        NOFALLHOOK = 'NoFall mixin hook'
+        FREECAMHOOK = 'Freecam mixin hook'
+        FLIGHTHOOK = 'Flight mixin hook'
+        SPEEDHOOK = 'Speed mixin hook'
+        COMBATHOOK = 'Combat or movement mixin cancel'
         TICKTOTEM = 'Totem and inventory references connected to a client tick'
         OFFHANDSWAP = 'Bytecode behavior: offhand and totem checks before an inventory action from a client tick'
         TICKSWAP = 'Bytecode behavior: slot switching with combat or use input from a client tick'
@@ -10692,8 +10850,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         ITEMSLOWDOWN = 'Bytecode behavior: code replaces the item-use speed multiplier with 1.0'
         ITEMSPRINT = 'Bytecode behavior: code overrides the item-use sprint restriction'
         HITBOXCHANGE = 'Bytecode behavior: entity hitbox expansion with a callback replacement or targeted attack'
-        MACE = 'Mace references with combat control and automated slot or input signals in the same class'
-        SPEAR = 'Spear references with combat control and automated slot or input signals in the same class'
+        MACE = 'AutoMace combat automation'
+        SPEAR = 'AutoSpear combat automation'
+        STUNSLAM = 'StunSlam combat automation'
+        BREACHSWAP = 'BreachSwap combat automation'
+        SHIELDBREAKER = 'ShieldBreaker combat automation'
         TOTEM = 'Totem reference and inventory action in the same class'
         INVENTORY = 'Inventory interaction API reference'
         PACKET = 'Inventory packet and send API in the same class'
@@ -12923,7 +13084,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                     $recoveredKind, $recoveredClass, $recoveredMethod = $hit.Split('|', 3)
                                     if ($recoveredKind -in 'LIMIT','SKIP','METHODLIMIT','UNREADCLASS') { continue }
                                     $recoveredLabel = $codeLabels[$recoveredKind]
-                                    if ($recoveredLabel -notlike 'Bytecode behavior:*') { continue }
+                                    if ($recoveredLabel -notlike 'Bytecode behavior:*' -and $recoveredLabel -notmatch '^(?:Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel|AutoMace combat automation|AutoSpear combat automation|StunSlam combat automation|BreachSwap combat automation|ShieldBreaker combat automation)$') { continue }
                                     $location = "$recoveredClass [$recoveredMethod]" -replace '[\p{C}|]', '_'
                                     $codeReview.Add("$recoveredLabel | Recovered $class > $location | $path")
                                 }
@@ -12954,7 +13115,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                         $classEvidence = "$label | $class$routine"
                         $codeReview.Add("$classEvidence | $path")
                         if ($class -ne '(unusual class name)' -and -not $duplicate -and $kind -notin 'REBUILT','STRINGCONSTRUCTION','UNREADCLASS') {
-                            $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
+                            $priority = if ($method -or $kind -in 'TOTEM','MACE','SPEAR','STUNSLAM','BREACHSWAP','SHIELDBREAKER','PACKET','ATTACK','PACKETCANCEL','PACKETREDIRECT','PACKETARG') { 0 } else { 1 }
                             $decompileTargets.Add([pscustomobject]@{ File = $path; Class = $class; Priority = $priority; Evidence = $classEvidence })
                         }
                     }
@@ -13079,7 +13240,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 continue
                             }
                             $label = $codeLabels[$kind]
-                            if ($label -notlike 'Bytecode behavior:*') { continue }
+                            if ($label -notlike 'Bytecode behavior:*' -and $label -notmatch '^(?:Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel|AutoMace combat automation|AutoSpear combat automation|StunSlam combat automation|BreachSwap combat automation|ShieldBreaker combat automation)$') { continue }
                             $location = "$class [$method]" -replace '[\p{C}|]', '_'
                             $codeReview.Add("$label | Recovered $resource > $location | $path")
                         }
@@ -13103,7 +13264,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
                                 continue
                             }
                             $label = $codeLabels[$kind]
-                            if ($label -notlike 'Bytecode behavior:*') { continue }
+                            if ($label -notlike 'Bytecode behavior:*' -and $label -notmatch '^(?:Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel|AutoMace combat automation|AutoSpear combat automation|StunSlam combat automation|BreachSwap combat automation|ShieldBreaker combat automation)$') { continue }
                             $location = "$class [$method]" -replace '[\p{C}|]', '_'
                             $codeReview.Add("$label | Embedded $resource > $location | $path")
                         }
@@ -13290,6 +13451,54 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             elseif ($verifiedPublisherFiles.Count) { 'Exact publisher reference matched.' }
             else { 'Archive inspection incomplete. See read issues.' }
             ''
+            $jarReasons = @($found + $identifiers + $review + $codeReview | ForEach-Object { (($_ -replace '^Bytecode behavior: ', '') -split '\|', 2)[0].Trim() } | Where-Object { $_ } | Select-Object -Unique)
+            $jarNames = @(foreach ($reason in $jarReasons) {
+                switch -Regex ($reason) {
+                    'StunSlam' { 'StunSlam'; break }
+                    'BreachSwap' { 'BreachSwap'; break }
+                    'ShieldBreaker' { 'ShieldBreaker'; break }
+                    'AutoMace' { 'AutoMace'; break }
+                    'AutoSpear' { 'AutoSpear'; break }
+                    'Keyboard input cancel' { 'Keybind cancel'; break }
+                    'Attack cancel hook' { 'Attack cancel'; break }
+                    'Use cancel hook' { 'Use cancel'; break }
+                    'Click cancel hook' { 'AutoClicker'; break }
+                    'Packet send cancel' { 'Packet interception'; break }
+                    'Reach mixin hook|reach attribute' { 'Reach'; break }
+                    'Velocity mixin hook|velocity update' { 'Velocity'; break }
+                    'Hitbox mixin hook|hitbox' { 'Hitboxes'; break }
+                    'NoFall mixin hook|fall-distance|ground-only movement packet' { 'NoFall'; break }
+                    'Freecam mixin hook|camera to a new client player' { 'Freecam'; break }
+                    'Flight mixin hook' { 'Flight'; break }
+                    'Speed mixin hook' { 'Speed'; break }
+                    'Movement mixin hook' { 'Movement input hook'; break }
+                    'Combat or movement mixin cancel' { 'Gameplay mixin'; break }
+                    'entity from a hit result|attack or use key changes with targeting' { 'TriggerBot'; break }
+                    'target access before an attack|movement changes with targeting|Target access and attack references' { 'KillAura'; break }
+                    'aim changes with target access' { 'AimAssist'; break }
+                    'crystal' { 'CrystalAura'; break }
+                    'anchor and glowstone' { 'AnchorAura'; break }
+                    'totem' { 'AutoTotem'; break }
+                    'below-position and block-state' { 'Scaffold'; break }
+                    'block-breaking cooldown|block-breaking progress' { 'FastBreak'; break }
+                    'mining completion action' { 'PacketMine'; break }
+                    'item-use speed multiplier|item-use sprint restriction' { 'NoSlow'; break }
+                    'entity overlay|HUD code reads world entity' { 'PlayerESP'; break }
+                    'scans and filters world blocks|cache populated' { 'BlockESP'; break }
+                    'packet cancellation with a shared queue' { 'Blink'; break }
+                    'gameplay packet type check|gameplay packet creation and send|write to a gameplay packet field' { 'Packet interception'; break }
+                    'fishing rod check' { 'AutoFish'; break }
+                    'container slot read' { 'ChestStealer'; break }
+                    'armor and item checks' { 'AutoArmor'; break }
+                    'item-use cooldown cleared' { 'FastUse'; break }
+                    'slot switching with combat' { 'AutoWeapon'; break }
+                    'combat key release and direct attack' { 'AutoClicker'; break }
+                    'elytra and chest-slot' { 'ElytraSwap'; break }
+                    'target-linked rotation packet send' { 'SilentAim'; break }
+                }
+            })
+            $jarNames = @($jarNames | Select-Object -Unique)
+            if ($jarNames.Count) { "Suspected cheat: $($jarNames -join ', ')" }
             $found.ToArray()
             $identifiers.ToArray()
             $review.ToArray()
@@ -13358,7 +13567,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             }
         }
     }
-    $genericEvidencePattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
+    $genericEvidencePattern = '^(?:Totem and inventory references connected to a client tick|Totem reference and inventory action in the same class|Target access and attack references connected to a client tick|Inventory interaction API reference|(?:Inventory|Attack|Item-use|Hotbar-selection) packet and send API in the same class|Block interaction or player-action packet and send API in the same class|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible (?:standalone client|client archive)|Module class names|Duplicate archive entries) \| '
     $sourceReviews = [Collections.Generic.List[string]]::new()
     $behaviorByFile = @{}
     if ($decompileTargets.Count -and -not $NoDecompile -and $Offline) {
@@ -13579,7 +13788,20 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Cleartext combat module labels \(review\)$' { 'Compiled code uses explicit module labels together or alongside a module-style callback. The labels leave the gameplay action unverified.'; break }
             '^Possible opaque string construction \(low confidence\)$' { 'A helper transforms array elements in a loop and constructs a string. Local call evidence links its input to an initialized array or encoded string constant. The evidence leaves the cheat type undetermined.'; break }
             '^Rebuilt client behavior match' { 'Two distinct methods match static behavior from the same reference. Review the methods and runtime evidence before attributing use.'; break }
-            '^Declared Mixin hook with gameplay code$' { 'The annotation identifies a combat, movement, packet, or reach target and injection point. The handler uses a cancellation, return, or packet API. Review the method for the resulting behavior.'; break }
+            '^Keyboard input cancel$' { 'A cancellable Mixin hooks keyboard input. Review whether the hook swallows or replaces player keys.'; break }
+            '^Attack cancel hook$' { 'A cancellable Mixin hooks the attack method. Review whether the hook blocks, delays, or replaces the attack.'; break }
+            '^Use cancel hook$' { 'A cancellable Mixin hooks item or block use. Review whether the hook blocks, delays, or replaces the use action.'; break }
+            '^Click cancel hook$' { 'A cancellable Mixin hooks mouse clicks. Review whether the hook swallows or replaces player clicks.'; break }
+            '^Packet send cancel$' { 'A cancellable Mixin hooks packet sending. Review which packets the hook can drop or delay.'; break }
+            '^Reach mixin hook$' { 'A Mixin hooks a reach or crosshair target method and changes the callback result.'; break }
+            '^Movement mixin hook$' { 'A cancellable Mixin hooks movement input. Review whether the hook replaces walking, jumping, or sneaking.'; break }
+            '^Velocity mixin hook$' { 'A Mixin hooks knockback or velocity and can change or cancel the update.'; break }
+            '^Hitbox mixin hook$' { 'A Mixin hooks an entity bounding box or targeting margin.'; break }
+            '^NoFall mixin hook$' { 'A Mixin hooks fall damage or fall distance.'; break }
+            '^Freecam mixin hook$' { 'A Mixin hooks the camera entity.'; break }
+            '^Flight mixin hook$' { 'A Mixin hooks travel or movement ticking.'; break }
+            '^Speed mixin hook$' { 'A Mixin hooks movement speed.'; break }
+            '^Combat or movement mixin cancel$' { 'A cancellable Mixin hooks a combat, movement, or player method. Review the target method for the resulting behavior.'; break }
             '^Bytecode behavior: gameplay packet cancellation with a shared queue' { 'One method checks and cancels a gameplay packet and adds to a queue. A second method reads the same queue field and calls a send API. This is static evidence of a possible replay path.'; break }
             '^Bytecode behavior: offhand and totem' { 'One reachable method checks offhand and item state and references a totem before calling an inventory action. Bytecode order alone cannot establish which item moved.'; break }
             '^Bytecode behavior: totem item check and explicit offhand swap' { 'A tick method checks the totem item and calls the inventory click API with the offhand swap button. The source slot and branch conditions still need review.'; break }
@@ -13593,7 +13815,11 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
             '^Deleted known client name$' { 'The NTFS journal recorded a deleted filename that matches a known client. The file is gone, so this is a filename lead rather than a hash or code match.'; break }
             ' \(embedded class fingerprint\)$' { 'The recovered class names and bytes match the inspected sample. The outer JAR or its resources can differ.'; break }
             '^Bytecode behavior:' { 'The class and method evidence comes from decoded instructions and nearby helper calls. Runtime conditions and actual use still need review.'; break }
-            '^(?:Mace|Spear) combat automation indicators$' { 'The same class references this weapon, slot changes, and an attack or input API alongside a tick hook or a reach-attribute change. This is static evidence for review.'; break }
+            '^AutoMace combat automation$' { 'The same class references the mace, slot changes, and a forced key or combat action. This is static evidence for review.'; break }
+            '^AutoSpear combat automation$' { 'The same class references the spear, slot changes, and a forced key or combat action. This is static evidence for review.'; break }
+            '^StunSlam combat automation$' { 'The same class checks a raised shield, references an axe or shield, and swaps slots with a forced key or combat action. This is static evidence for review.'; break }
+            '^BreachSwap combat automation$' { 'The same class references the mace, Breach or Density, and a slot change with a forced key or combat action. This is static evidence for review.'; break }
+            '^ShieldBreaker combat automation$' { 'The same class references an axe, a shield or blocking check, and a slot change with a forced key or combat action. This is static evidence for review.'; break }
             '^Minecraft version archive integrity' { 'The version layout alone does not establish that the file is an official Minecraft client.'; break }
             '^Duplicate archive entries$' { 'The archive repeats a class or mod manifest path. The loader can resolve duplicate entries differently. Review the archive before relying on its identity.'; break }
             '^AutoTotem' { 'The mod declares auto-equip or references both totems and inventory actions.'; break }
@@ -13953,9 +14179,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         $parts = $line -split ' \| '
         $file = $parts[-1]
         $reason = switch -Regex ($parts[0]) {
-            '^(?:Bytecode behavior:|Declared Mixin hook with gameplay code$)' { $parts[0]; break }
-            '^Mace references with combat control' { 'Mace combat automation indicators'; break }
-            '^Spear references with combat control' { 'Spear combat automation indicators'; break }
+            '^(?:Bytecode behavior:|Keyboard input cancel$|Attack cancel hook$|Packet send cancel$|Reach mixin hook$|Movement mixin hook$|Combat or movement mixin cancel$|AutoMace combat automation$|AutoSpear combat automation$|StunSlam combat automation$|BreachSwap combat automation$|ShieldBreaker combat automation$)' { $parts[0]; break }
             '^Minecraft version archive integrity$' { "$($parts[0]) ($($parts[1]))"; break }
             '^Duplicate archive entries$' { 'Duplicate archive entries'; break }
             '^Automatic totem equip$' { 'AutoTotem indicator'; break }
@@ -13992,7 +14216,7 @@ private static void ReadEncodedLabel(byte[] code, int start, int size, ClassSymb
         if (-not $evidenceByFile.ContainsKey($file)) { $evidenceByFile[$file] = [System.Collections.Generic.HashSet[string]]::new() }
         [void]$evidenceByFile[$file].Add(($parts[0..($parts.Count - 2)] -join ' | '))
     }
-    $genericReasonPattern = '^(?:Declared Mixin hook with gameplay code|Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
+    $genericReasonPattern = '^(?:Totem and inventory references connected to a client tick|Totem reference and inventory API in the same class|Target access and attack references connected to a client tick|Inventory interaction|Inventory packet calls|Attack packet calls|Item-use packet calls|Block or player-action packet calls|Hotbar-selection packet calls|Packet (?:cancellation hook|redirect hook|argument modification hook) indicator|Possible client filename|Module names \(.+\)|Duplicate archive entries)$'
     if ($jvmLogStatus) {
         $linkedCount = 0
         foreach ($path in @($jvmArchiveLoads.Keys)) {
@@ -16529,55 +16753,92 @@ namespace RainCheck {
                     if (-not ($classified.Keys -like 'Auto Totem*')) { Get-TotemFindingType $reason $Evidence }
                     break
                 }
-                '^entity from a hit result flows into an attack' { 'Triggerbot-style auto-attack', 'An entity extracted from a hit result is passed to the attack call on a client tick.'; break }
-                '^target access before an attack' { 'Targeted auto-attack', 'A method reached from a client tick reads a target and then calls an attack.'; break }
-                '^attack or use key changes with targeting' { 'Targeted combat input', 'Tick code reads targeting data and changes the attack or use key state.'; break }
-                '^aim changes with target access' { 'Aim assist', 'A client tick connects aim changes, target access, and an attack call.'; break }
-                '^target-linked rotation packet send' { 'Target-linked rotation packets', 'Code sends a rotation packet on a path connected to a target and an attack or placement action.'; break }
-                '^end crystal item check and targeted block interaction' { 'Possible automatic crystal placement', 'One tick-linked method checks for the crystal item and calls a block interaction with targeting code. Review the arguments to confirm placement.'; break }
-                '^end crystal entity check and attack on a traced target' { 'Possible automatic crystal breaking', 'One tick-linked method checks for a crystal entity and passes a traced target to an attack. Review the branch to confirm which target can be attacked.'; break }
-                '^elytra and chest-slot checks' { 'Possible elytra or chest armor swap', 'One tick-linked method checks the elytra and chest slot and calls an inventory action. Review the slot arguments to identify what moves.'; break }
-                '^crystal targeting with automatic use and attack' { 'Crystal combat automation', 'A client tick connects crystal targeting to use and attack calls.'; break }
-                '^targeted anchor and glowstone interaction' { 'Anchor combat automation', 'A client tick connects anchor and glowstone interactions to slot changes.'; break }
-                '^Mace combat automation' { 'Mace combat automation', 'The same class references the mace, slot switching, and combat input alongside a tick hook or reach change.'; break }
-                '^Spear combat automation' { 'Spear combat automation', 'The same class references the spear, slot switching, and combat input alongside a tick hook or reach change.'; break }
-                '^slot switching with combat or use input' { 'Combat hotbar automation', 'Tick code combines slot switching with an attack or use action.'; break }
-                '^reach attribute and attribute write' { 'Reach modification', 'Connected gameplay code references the reach attribute and calls an attribute write.'; break }
-                '^entity hitbox expansion' { 'Hitbox expansion', 'Code expands an entity bounding box and connects it to a replacement callback or targeted attack.'; break }
+                '^entity from a hit result flows into an attack' { 'TriggerBot', 'An entity extracted from a hit result is passed to the attack call on a client tick.'; break }
+                '^target access before an attack' { 'KillAura', 'A method reached from a client tick reads a target and then calls an attack.'; break }
+                '^attack or use key changes with targeting' { 'TriggerBot', 'Tick code reads targeting data and changes the attack or use key state.'; break }
+                '^aim changes with target access' { 'AimAssist', 'A client tick connects aim changes, target access, and an attack call.'; break }
+                '^target-linked rotation packet send' { 'SilentAim', 'Code sends a rotation packet on a path connected to a target and an attack or placement action.'; break }
+                '^end crystal item check and targeted block interaction' { 'CrystalAura', 'One tick-linked method checks for the crystal item and calls a block interaction with targeting code. Review the arguments to confirm placement.'; break }
+                '^end crystal entity check and attack on a traced target' { 'CrystalAura', 'One tick-linked method checks for a crystal entity and passes a traced target to an attack. Review the branch to confirm which target can be attacked.'; break }
+                '^elytra and chest-slot checks' { 'ElytraSwap', 'One tick-linked method checks the elytra and chest slot and calls an inventory action. Review the slot arguments to identify what moves.'; break }
+                '^crystal targeting with automatic use and attack' { 'CrystalAura', 'A client tick connects crystal targeting to use and attack calls.'; break }
+                '^targeted anchor and glowstone interaction' { 'AnchorAura', 'A client tick connects anchor and glowstone interactions to slot changes.'; break }
+                '^AutoMace combat automation$' { 'AutoMace', 'The same class references the mace, slot switching, and a forced key or combat action.'; break }
+                '^AutoSpear combat automation$' { 'AutoSpear', 'The same class references the spear, slot switching, and a forced key or combat action.'; break }
+                '^StunSlam combat automation$' { 'StunSlam', 'The same class checks a raised shield, references an axe or shield, and swaps slots with a forced key or combat action.'; break }
+                '^BreachSwap combat automation$' { 'BreachSwap', 'The same class references the mace, Breach or Density, and a slot change with a forced key or combat action.'; break }
+                '^ShieldBreaker combat automation$' { 'ShieldBreaker', 'The same class references an axe, a shield or blocking check, and a slot change with a forced key or combat action.'; break }
+                '^Keyboard input cancel$' { 'Keybind cancel', 'A cancellable Mixin hooks keyboard input and can swallow or replace player keys.'; break }
+                '^Attack cancel hook$' { 'Attack cancel', 'A cancellable Mixin hooks the attack method and can block or replace the attack.'; break }
+                '^Use cancel hook$' { 'Use cancel', 'A cancellable Mixin hooks item or block use and can block or replace the use action.'; break }
+                '^Click cancel hook$' { 'AutoClicker', 'A cancellable Mixin hooks mouse clicks and can swallow or replace player clicks.'; break }
+                '^Packet send cancel$' { 'Packet interception', 'A cancellable Mixin hooks packet sending and can drop or delay packets.'; break }
+                '^Reach mixin hook$' { 'Reach', 'A Mixin hooks a reach or crosshair target method and changes the callback result.'; break }
+                '^Movement mixin hook$' { 'Movement input hook', 'A cancellable Mixin hooks movement input and can replace walking, jumping, or sneaking.'; break }
+                '^Velocity mixin hook$' { 'Velocity', 'A Mixin hooks knockback or velocity and can change or cancel the update.'; break }
+                '^Hitbox mixin hook$' { 'Hitboxes', 'A Mixin hooks an entity bounding box or targeting margin.'; break }
+                '^NoFall mixin hook$' { 'NoFall', 'A Mixin hooks fall damage or fall distance.'; break }
+                '^Freecam mixin hook$' { 'Freecam', 'A Mixin hooks the camera entity.'; break }
+                '^Flight mixin hook$' { 'Flight', 'A Mixin hooks travel or movement ticking.'; break }
+                '^Speed mixin hook$' { 'Speed', 'A Mixin hooks movement speed.'; break }
+                '^Combat or movement mixin cancel$' { 'Gameplay mixin', 'A cancellable Mixin hooks a combat, movement, or player method.'; break }
+                '^Target access and attack references connected to a client tick$' { 'KillAura', 'A client tick reads a target and references an attack.'; break }
+                '^Totem and inventory references connected to a client tick$' { 'AutoTotem', 'A client tick references a totem and an inventory action.'; break }
+                '^Totem reference and inventory action in the same class$' { 'AutoTotem', 'The same class references a totem and an inventory action.'; break }
+                '^gameplay packet creation and send' { 'Packet automation', 'A client tick creates a gameplay packet and sends it.'; break }
+                '^slot switching with combat or use input' { 'AutoWeapon', 'Tick code combines slot switching with an attack or use action.'; break }
+                '^reach attribute and attribute write' { 'Reach', 'Connected gameplay code references the reach attribute and calls an attribute write.'; break }
+                '^entity hitbox expansion' { 'Hitboxes', 'Code expands an entity bounding box and connects it to a replacement callback or targeted attack.'; break }
                 '^Shield timing change$' { 'No Shield Delay', 'The mod metadata declares a change to shield blocking delay.'; break }
-                '^handling that can change or suppress an entity velocity update' { 'Velocity manipulation', 'Code checks a velocity update and can change or suppress it.'; break }
-                '^gameplay packet cancellation with a shared queue' { 'Packet buffering or replay (Blink-style)', 'One method cancels gameplay packets and queues them. Another drains the same queue and sends packets.'; break }
-                '^gameplay packet type check and callback cancellation' { 'Packet interception and conditional blocking', 'The same method checks a gameplay packet type and can cancel the callback.'; break }
-                '^Disguised Clumps sample \(exact hash\)$' { 'Packet interception and conditional blocking', 'The exact file matches the inspected sample with an outgoing packet hook that can block a send.'; break }
-                '^gameplay packet type check and changed callback return' { 'Packet callback modification', 'The same method checks a gameplay packet type and changes a callback return value.'; break }
-                '^write to a gameplay packet field' { 'Packet field modification', 'Code writes a gameplay packet field outside the packet constructor.'; break }
-                '^combat key release and direct attack or use' { 'Combat input replacement', 'Tick code releases a combat key and calls attack or use directly.'; break }
-                '^movement changes with targeting' { 'Combat movement automation', 'A client tick connects movement changes to target access and attack calls.'; break }
-                '^below-position and block-state checks' { 'Scaffold-style placement', 'Tick code checks the block below and combines placement with aim or slot control.'; break }
-                '^container slot read and quick transfer' { 'Container transfer automation', 'A client tick reads a container slot and reaches a quick-transfer call.'; break }
-                '^armor and item checks with an inventory action' { 'Auto Armor', 'Tick code checks armor and item state before reaching an inventory action.'; break }
-                '^item-use cooldown cleared' { 'Fast use', 'Code clears the item-use cooldown on a path connected to automatic use.'; break }
-                '^client tick reaches a fishing rod check' { 'Possible fishing automation', 'The code checks for a fishing rod and calls the item-use method within a branch that checks for a bite.'; break }
-                '^code sets the camera to a new client player entity' { 'Possible detached camera', 'The mod creates a client player entity and makes it the camera target. Replay mods can use the same technique.'; break }
-                '^code clears the block-breaking cooldown' { 'Possible FastBreak', 'Mining code sets the client cooldown to zero. Server-side breaking speed needs separate evidence.'; break }
-                '^code sets the movement packet ground flag' { 'Possible NoFall', 'The method compares fall distance and sets the ground flag on a client-to-server movement packet inside that branch.'; break }
-                '^code replaces the item-use speed multiplier' { 'Possible NoSlow', 'A mixin targets the local player item-use multiplier and supplies 1.0, which leaves movement speed unchanged while using an item.'; break }
-                '^entity overlay drawn with depth testing disabled' { 'ESP-style entity overlay', 'The render path draws entity outlines with depth testing disabled.'; break }
-                '^HUD code reads world entity positions' { 'Possible HUD-based ESP', 'The HUD reads entity positions and sizes and draws screen outlines. Review which entities it shows and whether walls hide them.'; break }
-                '^render code scans and filters world blocks' { 'Possible block ESP', 'The renderer reads and filters block states in a loop and draws outlines. Review whether it shows blocks hidden by terrain.'; break }
-                '^HUD draws outlines from a cache populated' { 'Possible cached block ESP', 'The block scan stores filtered results in a collection. The HUD reads the same field and draws outlines from those records.'; break }
-                '^mining code sets block-breaking progress' { 'Possible FastBreak (progress)', 'The method writes the completed value to the client breaking-progress field.'; break }
-                '^mining code sends a completion packet' { 'Possible FastBreak (packet)', 'The method calls the packet send API with a mining completion action while local breaking progress is below completion.'; break }
-                '^code sends a ground-only movement packet' { 'Possible NoFall (ground-only packet)', 'The method passes a ground-only packet marked grounded to the send API inside the fall-distance branch.'; break }
-                '^code overrides the item-use sprint restriction' { 'Possible NoSlow (sprint restriction)', 'A mixin replaces the item-use sprint restriction with false.'; break }
+                '^handling that can change or suppress an entity velocity update' { 'Velocity', 'Code checks a velocity update and can change or suppress it.'; break }
+                '^gameplay packet cancellation with a shared queue' { 'Blink', 'One method cancels gameplay packets and queues them. Another drains the same queue and sends packets.'; break }
+                '^gameplay packet type check and callback cancellation' { 'Packet interception', 'The same method checks a gameplay packet type and can cancel the callback.'; break }
+                '^Disguised Clumps sample \(exact hash\)$' { 'Packet interception', 'The exact file matches the inspected sample with an outgoing packet hook that can block a send.'; break }
+                '^gameplay packet type check and changed callback return' { 'Packet interception', 'The same method checks a gameplay packet type and changes a callback return value.'; break }
+                '^write to a gameplay packet field' { 'Packet modification', 'Code writes a gameplay packet field outside the packet constructor.'; break }
+                '^combat key release and direct attack or use' { 'AutoClicker', 'Tick code releases a combat key and calls attack or use directly.'; break }
+                '^movement changes with targeting' { 'KillAura', 'A client tick connects movement changes to target access and attack calls.'; break }
+                '^below-position and block-state checks' { 'Scaffold', 'Tick code checks the block below and combines placement with aim or slot control.'; break }
+                '^container slot read and quick transfer' { 'ChestStealer', 'A client tick reads a container slot and reaches a quick-transfer call.'; break }
+                '^armor and item checks with an inventory action' { 'AutoArmor', 'Tick code checks armor and item state before reaching an inventory action.'; break }
+                '^item-use cooldown cleared' { 'FastUse', 'Code clears the item-use cooldown on a path connected to automatic use.'; break }
+                '^client tick reaches a fishing rod check' { 'AutoFish', 'The code checks for a fishing rod and calls the item-use method within a branch that checks for a bite.'; break }
+                '^code sets the camera to a new client player entity' { 'Freecam', 'The mod creates a client player entity and makes it the camera target. Replay mods can use the same technique.'; break }
+                '^code clears the block-breaking cooldown' { 'FastBreak', 'Mining code sets the client cooldown to zero. Server-side breaking speed needs separate evidence.'; break }
+                '^code sets the movement packet ground flag' { 'NoFall', 'The method compares fall distance and sets the ground flag on a client-to-server movement packet inside that branch.'; break }
+                '^code replaces the item-use speed multiplier' { 'NoSlow', 'A mixin targets the local player item-use multiplier and supplies 1.0, which leaves movement speed unchanged while using an item.'; break }
+                '^entity overlay drawn with depth testing disabled' { 'PlayerESP', 'The render path draws entity outlines with depth testing disabled.'; break }
+                '^HUD code reads world entity positions' { 'PlayerESP (HUD)', 'The HUD reads entity positions and sizes and draws screen outlines. Review which entities it shows and whether walls hide them.'; break }
+                '^render code scans and filters world blocks' { 'BlockESP', 'The renderer reads and filters block states in a loop and draws outlines. Review whether it shows blocks hidden by terrain.'; break }
+                '^HUD draws outlines from a cache populated' { 'BlockESP (cached)', 'The block scan stores filtered results in a collection. The HUD reads the same field and draws outlines from those records.'; break }
+                '^mining code sets block-breaking progress' { 'FastBreak (progress)', 'The method writes the completed value to the client breaking-progress field.'; break }
+                '^mining code sends a completion packet' { 'PacketMine', 'The method calls the packet send API with a mining completion action while local breaking progress is below completion.'; break }
+                '^code sends a ground-only movement packet' { 'NoFall (ground-only packet)', 'The method passes a ground-only packet marked grounded to the send API inside the fall-distance branch.'; break }
+                '^code overrides the item-use sprint restriction' { 'NoSlow (sprint restriction)', 'A mixin replaces the item-use sprint restriction with false.'; break }
                 '^mod entrypoint reaches decrypted class definition' { 'Decrypted class loader (review)', 'The mod entrypoint reaches code that passes decrypted bytes to Java class definition. The payload behavior is unverified.'; break }
                 '^mod entrypoint loads classes from an embedded resource' { 'Embedded Java class loader (review)', 'A mod entrypoint reaches code that reads a resource and defines classes. Behavior findings below identify specific actions when available.'; break }
                 '^ClickCrystals \(mod ID\)$' { 'Crystal automation (identifier lead)', 'The archive declares the ClickCrystals mod ID. A manifest can reuse that ID.'; break }
                 '^Deleted known client name$' { 'Known client filename (deleted)', 'The NTFS journal recorded this known client filename as deleted. The file is gone, so the bytes could not be inspected.'; break }
+                '^Related module labels$' {
+                    $labelLine = $Evidence | Where-Object { $_ -like 'Related module labels | *' } | Select-Object -First 1
+                    if ($labelLine) {
+                        $shown = (($labelLine -replace '^Related module labels \| ', '') -split ' \| ', 2)[0]
+                        $shown, 'The archive contains these module labels.'
+                    }
+                    break
+                }
+                '^Cleartext combat module labels \(review\)$' {
+                    $labelLine = $Evidence | Where-Object { $_ -like 'Cleartext combat module labels (review) | *' } | Select-Object -First 1
+                    if ($labelLine) {
+                        $shown = (($labelLine -replace '^Cleartext combat module labels \(review\) \| ', '') -split ' \| ', 2)[0]
+                        $shown, 'Compiled code uses these module labels.'
+                    }
+                    break
+                }
             }
             if (-not $result -or $classified.Contains($result[0])) { continue }
             $evidenceName = if ($reason -eq 'AutoTotem indicator') { 'Automatic totem equip' }
-                elseif ($reason -match '^(Mace|Spear) combat automation') { "$($Matches[1]) references with combat control" }
+                elseif ($reason -match '^(?:Auto(?:Mace|Spear)|StunSlam|BreachSwap|ShieldBreaker) combat automation$') { $reason }
                 else { $reason }
             $code = $Evidence | Where-Object { $_ -like "$evidenceName* | *" -and $_ -match '\.class(?:\s|$)' } | Select-Object -First 1
             $classified[$result[0]] = @{ Why=$result[1]; Code=($code -replace '^.+? \| ', '') }
@@ -16697,7 +16958,7 @@ namespace RainCheck {
             $exactMatch = [bool]@($reasons -match '\(exact hash\)$').Count
             $basis = if ($exactMatch) { 'Full file SHA-256 matches a catalog entry.' }
                 elseif ($reasons -match '\((?:class fingerprint|selected class match|embedded class fingerprint)\)$') { 'Compiled class evidence matches a catalog entry. The rest of the archive can differ.' }
-                elseif ($reasons -match '^(?:Bytecode behavior:|Rebuilt client behavior match|Declared Mixin hook with gameplay code$)') { 'Static code supports the flagged behavior. Activation remains unverified.' }
+                elseif ($reasons -match '^(?:Bytecode behavior:|Rebuilt client behavior match|Keyboard input cancel$|Attack cancel hook$|Packet send cancel$|Reach mixin hook$|Movement mixin hook$|Combat or movement mixin cancel$|AutoMace combat automation$|AutoSpear combat automation$|StunSlam combat automation$|BreachSwap combat automation$|ShieldBreaker combat automation$)') { 'Static code supports the flagged behavior. Activation remains unverified.' }
                 elseif ($reasons -match '\(mod ID\)$') { 'Mod metadata declares a cataloged ID. The ID can be reused by a different file.' }
                 else { 'Local indicators require review. See why the file was flagged.' }
             $links = @(foreach ($path in $block.Paths) { $currentModLinksByPath[$path] })
@@ -16990,7 +17251,7 @@ namespace RainCheck {
             foreach ($path in $reviewPaths) {
                 foreach ($signal in $suspects[$path]) {
                     $name = $signal -replace '^Module names \(.+\)$','Module names'
-                    if ($name -eq 'Declared Mixin hook with gameplay code') { $name = 'Declared Mixin hooks' }
+                    if ($name -eq 'Combat or movement mixin cancel') { $name = 'Combat or movement mixin cancels' }
                     $signalCounts[$name] = 1 + [int]$signalCounts[$name]
                 }
             }

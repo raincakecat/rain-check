@@ -20,9 +20,9 @@ $java = [ordered]@{
     'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public int blockBreakingCooldown; public boolean breakingBlock; public float currentBreakingProgress; public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void interactItem(Object player, Object hand) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
     'net/minecraft/entity/decoration/EndCrystalEntity.java' = 'package net.minecraft.entity.decoration; public class EndCrystalEntity extends net.minecraft.entity.Entity {}'
     'net/minecraft/entity/EquipmentSlot.java' = 'package net.minecraft.entity; public enum EquipmentSlot { CHEST }'
-    'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity { public net.minecraft.item.ItemStack getOffHandStack() { return null; } }'
+    'net/minecraft/entity/player/PlayerEntity.java' = 'package net.minecraft.entity.player; public class PlayerEntity extends net.minecraft.entity.Entity { public net.minecraft.item.ItemStack getOffHandStack() { return null; } public boolean isBlocking() { return false; } }'
     'net/minecraft/screen/slot/SlotActionType.java' = 'package net.minecraft.screen.slot; public enum SlotActionType { SWAP }'
-    'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(), FISHING_ROD = new Object(); }'
+    'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(), FISHING_ROD = new Object(), MACE = new Object(), SHIELD = new Object(); }'
     'net/minecraft/item/ItemStack.java' = 'package net.minecraft.item; public class ItemStack { public boolean isOf(Object item) { return false; } }'
     'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; public void setCameraEntity(net.minecraft.entity.Entity entity) {} }'
     'net/minecraft/entity/projectile/FishingBobberEntity.java' = 'package net.minecraft.entity.projectile; public class FishingBobberEntity { public boolean caughtFish; }'
@@ -617,6 +617,80 @@ public class HudCancelFixture {
     void hide(CallbackInfo callback) { callback.cancel(); }
 }
 '@
+    'net/minecraft/entity/LivingEntity.java' = 'package net.minecraft.entity; public class LivingEntity { public void takeKnockback(double strength, double x, double z) {} public void render() {} }'
+    'RenderCancelFixture.java' = @'
+import net.minecraft.entity.LivingEntity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(LivingEntity.class)
+public class RenderCancelFixture {
+    @Inject(method="render", at=@At("HEAD"), cancellable=true)
+    void hide(CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'VelocityCancelFixture.java' = @'
+import net.minecraft.entity.LivingEntity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(LivingEntity.class)
+public class VelocityCancelFixture {
+    @Inject(method="takeKnockback", at=@At("HEAD"), cancellable=true)
+    void noKnockback(double strength, double x, double z, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'net/minecraft/client/Keyboard.java' = 'package net.minecraft.client; public class Keyboard { public void onKey(long window, int key, int scancode, int action, int modifiers) {} }'
+    'KeyboardCancelFixture.java' = @'
+import net.minecraft.client.Keyboard;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(Keyboard.class)
+public class KeyboardCancelFixture {
+    @Inject(method="onKey", at=@At("HEAD"), cancellable=true)
+    void keys(long window, int key, int scancode, int action, int modifiers, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'net/minecraft/entity/player/PlayerInventory.java' = 'package net.minecraft.entity.player; public class PlayerInventory { public void setSelectedSlot(int slot) {} }'
+    'net/minecraft/client/option/KeyBinding.java' = 'package net.minecraft.client.option; public class KeyBinding { public static void onKeyPressed(Object key) {} }'
+    'MaceSwapFixture.java' = @'
+import net.minecraft.item.Items;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.client.option.KeyBinding;
+public class MaceSwapFixture {
+    PlayerInventory inventory;
+    void swap() {
+        Object item = Items.MACE;
+        inventory.setSelectedSlot(1);
+        KeyBinding.onKeyPressed(null);
+    }
+}
+'@
+    'net/minecraft/enchantment/Enchantments.java' = 'package net.minecraft.enchantment; public class Enchantments { public static final Object BREACH = new Object(), DENSITY = new Object(); }'
+    'net/minecraft/item/AxeItem.java' = 'package net.minecraft.item; public class AxeItem {}'
+    'StunSlamFixture.java' = @'
+import net.minecraft.item.Items;
+import net.minecraft.item.AxeItem;
+import net.minecraft.entity.player.PlayerEntity;
+import net.minecraft.entity.player.PlayerInventory;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.enchantment.Enchantments;
+public class StunSlamFixture {
+    PlayerInventory inventory;
+    void swap(PlayerEntity target) {
+        Object mace = Items.MACE;
+        Object shield = Items.SHIELD;
+        Object axe = AxeItem.class;
+        Object breach = Enchantments.BREACH;
+        if (target.isBlocking()) inventory.setSelectedSlot(1);
+        KeyBinding.onKeyPressed(null);
+    }
+}
+'@
     'ReadOnlyHook.java' = @'
 import net.minecraft.network.ClientConnection;
 import org.spongepowered.asm.mixin.Mixin;
@@ -1035,15 +1109,15 @@ $htmlPath = [IO.Path]::ChangeExtension($reportPath, '.html')
 $html = Get-Content -LiteralPath $htmlPath -Raw
 $sessionHtml = [regex]::Match($html,'(?s)<section id="match".*?</section>').Value
 $flagsHtml = [regex]::Match($html,'(?s)<section id="findings".*?</section>').Value
-if ($flagsHtml -notmatch 'Possible fishing automation' -or $flagsHtml -notmatch 'Possible detached camera' -or
+if ($flagsHtml -notmatch 'AutoFish' -or $flagsHtml -notmatch 'Freecam' -or
     $sessionHtml -notmatch 'Class CameraControlFixture .*neutral-view-tools\.jar' -or
-    $sessionHtml -match 'neutral-world-tools\.jar|Possible detached camera' -or
-    $report -notmatch 'Suspected cheat: Possible fishing automation' -or $report -notmatch 'Suspected cheat: Possible detached camera') {
+    $sessionHtml -match 'neutral-world-tools\.jar|Freecam' -or
+    $report -notmatch 'Suspected cheat: AutoFish' -or $report -notmatch 'Suspected cheat: Freecam') {
     throw 'The HTML and log must label both review findings and keep feature flags separate from JVM load evidence.'
 }
-foreach ($label in 'Possible FastBreak','Possible NoFall','Possible NoSlow','Possible HUD-based ESP','Possible block ESP',
-    'Possible FastBreak (progress)','Possible FastBreak (packet)','Possible NoFall (ground-only packet)','Possible NoSlow (sprint restriction)',
-    'Possible cached block ESP') {
+foreach ($label in 'FastBreak','NoFall','NoSlow','PlayerESP (HUD)','BlockESP',
+    'FastBreak (progress)','PacketMine','NoFall (ground-only packet)','NoSlow (sprint restriction)',
+    'BlockESP (cached)') {
     if (-not $flagsHtml.Contains($label) -or -not $report.Contains("Why (${label}):") -or $sessionHtml.Contains($label)) {
         throw "Expected only file review evidence for the capability $label."
     }
@@ -1077,7 +1151,7 @@ if (-not (Get-Item -LiteralPath $htmlPath).IsReadOnly -or
     -not $html.Contains('Content-Security-Policy')) { throw 'HTML report lost evidence, integrity information, or read-only permissions.' }
 foreach ($expected in @(
     'Archive trace', 'Result: Listed in Findings.',
-    'entity from a hit result flows into an attack', '1 | Declared Mixin hooks',
+    'entity from a hit result flows into an attack', 'Packet send cancel',
     'target access before an attack in a method reachable from a client tick | LegacyAttack.class',
     "JVM loaded class TracedAttack from this archive | PID $fixturePid",
     "Java session | PID $fixturePid | Vanilla-style entrypoint | game 1.21.11",
@@ -1102,7 +1176,7 @@ if ($report -notmatch '(?m)^Archive bytecode analyses reused \| [1-9]\d*\r?$' -o
     $report -notmatch '(?m)^Archive identity checks reused \| [1-9]\d*\r?$') {
     throw "The scanner did not reuse the analysis of identical archives. Report: $reportPath"
 }
-if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-label-demo\.jar|ordinary-observer\.jar|send-hook\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
+if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-label-demo\.jar|ordinary-observer\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
 
@@ -1119,8 +1193,8 @@ if ($currentSection -notmatch 'jvm-only\.jar' -or $currentSection -notmatch 'ren
     throw "Incorrect current instance summary.$([Environment]::NewLine)$currentSection"
 }
 $triggerFinding = [regex]::Match($report,'(?ms)^F\d+ \| renamed-first\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
-if ($currentSection -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
-    $triggerFinding -notmatch '(?m)^  Why \(Triggerbot-style auto-attack\): An entity extracted from a hit result is passed to the attack call on a client tick\.' -or
+if ($currentSection -notmatch '(?m)^  Suspected cheat: TriggerBot\r?$' -or
+    $triggerFinding -notmatch '(?m)^  Why \(TriggerBot\): An entity extracted from a hit result is passed to the attack call on a client tick\.' -or
     $triggerFinding -notmatch '(?m)^    Code: TracedAttack\.class' -or
     $triggerFinding -notmatch '(?m)^  Result: Loaded in Minecraft' -or
     $triggerFinding -notmatch '(?m)^  Evidence basis: Static code supports the flagged behavior\.' -or
@@ -1129,20 +1203,20 @@ if ($currentSection -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-att
     throw "Triggerbot evidence was not explained in the summary and detail. Report: $reportPath"
 }
 $sharedFinding = [regex]::Match($report,'(?ms)^F\d+ \| duplicate-id\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
-if ($sharedFinding -notmatch '(?m)^  Suspected cheat: Type undetermined\r?$' -or $sharedFinding -match 'Triggerbot-style auto-attack') {
+if ($sharedFinding -notmatch '(?m)^  Suspected cheat: Type undetermined\r?$' -or $sharedFinding -match 'TriggerBot') {
     throw "A catalog ID or unrelated entity reference was presented as triggerbot behavior. Report: $reportPath"
 }
 $officialFinding = [regex]::Match($report,'(?ms)^F\d+ \| official-attack\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
-if ($officialFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+if ($officialFinding -notmatch '(?m)^  Suspected cheat: TriggerBot\r?$' -or
     $officialFinding -notmatch 'OfficialAttack\.class') {
     throw "Official 26.1 attack names were not detected. $officialFinding"
 }
 $mappedFinding = [regex]::Match($report,'(?ms)^F\d+ \| mapped-attack\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals)').Value
-if ($mappedFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+if ($mappedFinding -notmatch '(?m)^  Suspected cheat: TriggerBot\r?$' -or
     $mappedFinding -notmatch 'MappedAttack\.class') {
     throw "Intermediary 1.21.11 attack names were not detected. $mappedFinding"
 }
-if ($report -match '(?ms)^F\d+ \| official-hud\.jar\r?\n.*?Triggerbot-style auto-attack') {
+if ($report -match '(?ms)^F\d+ \| official-hud\.jar\r?\n.*?TriggerBot') {
     throw "An official-name HUD fixture was treated as triggerbot. $report"
 }
 if ($triggerFinding -notmatch '(?m)^  Session sequence:\r?$' -or
@@ -1199,8 +1273,48 @@ $hudDownloads = Join-Path $workspace 'Hud Downloads'
 [void][IO.Directory]::CreateDirectory($hudDownloads)
 & $scanner -Combined -Offline -InspectJar $hudCancel -DownloadsDirectory $hudDownloads -NoDecompile | Out-Null
 $hudReport = Get-Content -LiteralPath (Get-FixtureReportLog $hudDownloads 'Rain Check - JAR inspection') -Raw
-if ($hudReport -match 'Declared Mixin hook with gameplay code') {
+if ($hudReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
     throw "A HUD render cancel was treated as a gameplay Mixin hook. Report: $hudReport"
+}
+$renderCancel = New-FixtureArchive 'render-cancel.jar' 'RenderCancelFixture' ''
+$renderDownloads = Join-Path $workspace 'Render Downloads'
+[void][IO.Directory]::CreateDirectory($renderDownloads)
+& $scanner -Combined -Offline -InspectJar $renderCancel -DownloadsDirectory $renderDownloads -NoDecompile | Out-Null
+$renderReport = Get-Content -LiteralPath (Get-FixtureReportLog $renderDownloads 'Rain Check - JAR inspection') -Raw
+if ($renderReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
+    throw "An entity render cancel was treated as a gameplay Mixin hook. Report: $renderReport"
+}
+$velocityCancel = New-FixtureArchive 'velocity-cancel.jar' 'VelocityCancelFixture' ''
+$velocityDownloads = Join-Path $workspace 'Velocity Downloads'
+[void][IO.Directory]::CreateDirectory($velocityDownloads)
+& $scanner -Combined -Offline -InspectJar $velocityCancel -DownloadsDirectory $velocityDownloads -NoDecompile | Out-Null
+$velocityReport = Get-Content -LiteralPath (Get-FixtureReportLog $velocityDownloads 'Rain Check - JAR inspection') -Raw
+if ($velocityReport -notmatch 'Velocity mixin hook \| VelocityCancelFixture' -or $velocityReport -notmatch 'Suspected cheat: Velocity') {
+    throw "A knockback Mixin cancel was not named Velocity. Report: $velocityReport"
+}
+$keyboardCancel = New-FixtureArchive 'keyboard-cancel.jar' 'KeyboardCancelFixture' ''
+$keyboardDownloads = Join-Path $workspace 'Keyboard Downloads'
+[void][IO.Directory]::CreateDirectory($keyboardDownloads)
+& $scanner -Combined -Offline -InspectJar $keyboardCancel -DownloadsDirectory $keyboardDownloads -NoDecompile | Out-Null
+$keyboardReport = Get-Content -LiteralPath (Get-FixtureReportLog $keyboardDownloads 'Rain Check - JAR inspection') -Raw
+if ($keyboardReport -notmatch 'Keyboard input cancel \| KeyboardCancelFixture') {
+    throw "A keyboard Mixin cancel was missed. Report: $keyboardReport"
+}
+$maceSwap = New-FixtureArchive 'mace-swap.jar' 'MaceSwapFixture' ''
+$maceDownloads = Join-Path $workspace 'Mace Downloads'
+[void][IO.Directory]::CreateDirectory($maceDownloads)
+& $scanner -Combined -Offline -InspectJar $maceSwap -DownloadsDirectory $maceDownloads -NoDecompile | Out-Null
+$maceReport = Get-Content -LiteralPath (Get-FixtureReportLog $maceDownloads 'Rain Check - JAR inspection') -Raw
+if ($maceReport -notmatch 'AutoMace combat automation') {
+    throw "A mace swap with a forced key press was missed. Report: $maceReport"
+}
+$stunSlam = New-FixtureArchive 'stun-slam.jar' 'StunSlamFixture' ''
+$stunDownloads = Join-Path $workspace 'Stun Downloads'
+[void][IO.Directory]::CreateDirectory($stunDownloads)
+& $scanner -Combined -Offline -InspectJar $stunSlam -DownloadsDirectory $stunDownloads -NoDecompile | Out-Null
+$stunReport = Get-Content -LiteralPath (Get-FixtureReportLog $stunDownloads 'Rain Check - JAR inspection') -Raw
+if ($stunReport -notmatch 'StunSlam combat automation' -or $stunReport -notmatch 'BreachSwap combat automation') {
+    throw "A shield, axe, and Breach mace swap was not named StunSlam and BreachSwap. Report: $stunReport"
 }
 $movedPath = Join-Path $outside 'moved-copy.jar'
 $comparedPath = Join-Path $downloads 'comparison-fixture.log'
@@ -1758,7 +1872,7 @@ Copy-Item -LiteralPath $xorJar -Destination (Join-Path $xorMods 'xor-loader.jar'
 & $scanner -Combined -Offline -MinecraftDirectory $xorGame -DownloadsDirectory $xorDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
 $xorFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $xorDownloads) -Raw
 $xorFinding = [regex]::Match($xorFindingReport,'(?ms)^F\d+ \| xor-loader\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
-if ($xorFinding -notmatch '(?m)^  Suspected cheat: Triggerbot-style auto-attack\r?$' -or
+if ($xorFinding -notmatch '(?m)^  Suspected cheat: TriggerBot\r?$' -or
     $xorFinding -match '(?m)^  Suspected cheat:.*Recovered encrypted classes' -or
     $xorFinding -notmatch 'TracedAttack\.class') {
     throw "Recovered XOR classes were labeled as the cheat type or lost the class name. $xorFinding"
