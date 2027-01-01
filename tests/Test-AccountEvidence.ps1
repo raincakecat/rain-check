@@ -62,7 +62,7 @@ try {
     try { $payload = $raw.ToArray(); $gzip.Write($payload, 0, $payload.Length) }
     finally { $gzip.Dispose(); $outFile.Dispose(); $raw.Dispose() }
 
-    & $scanner -Combined -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $downloads
+    & $scanner -Combined -NoLiveWatch -Offline -NoDecompile -MinecraftDirectory $game -DownloadsDirectory $downloads
     $report = Get-Content -LiteralPath (Get-FixtureReportLog $downloads) -Raw
     foreach ($expected in 'MainIgn', 'StoredAlt', 'SwitchedIgn', 'WrappedIgn', 'RenamedMain', 'ImpactAlt', 'ManagerAlt', 'MeteorMain',
         'Distinct local account UUIDs:', 'Account changes recorded in a client log', 'MainIgn -> SwitchedIgn',

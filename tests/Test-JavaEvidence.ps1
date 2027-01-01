@@ -1024,7 +1024,7 @@ function Get-Process {
     if ($Id -eq $fixturePid) { throw 'Fixture does not open a real process.' }
 }
 
-& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 -TestWindowMinutes 1 | Out-Null
+& $scanner -Combined -NoLiveWatch -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $downloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 4 -TestWindowMinutes 1 | Out-Null
 $reportPath = Get-FixtureReportLog $downloads
 $report = Get-Content -LiteralPath $reportPath -Raw
 $matchLoads = [regex]::Match($report,'(?ms)^Mod load \(\d+\)\r?\n.*?(?=^Native module load)').Value
@@ -1241,7 +1241,7 @@ if ($archiveSection -notmatch 'unusual-mod\.tmp' -or $archiveSection -match '\.d
 }
 
 $expandedDownloads = Join-Path $workspace 'Expanded Downloads'
-& $scanner -Combined -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
+& $scanner -Combined -NoLiveWatch -TraceArchive $jvmOnly -MinecraftDirectory $game -DownloadsDirectory $expandedDownloads -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -ShowGenericReviewDetails -ReferencePack $referencePack | Out-Null
 $expandedPath = Get-FixtureReportLog $expandedDownloads
 $expanded = Get-Content -LiteralPath $expandedPath -Raw
 if (-not $expanded.Contains("Instance: $game | 1 match | 1 differ") -or
@@ -1271,7 +1271,7 @@ if ($report.Length -ge $expandedWithoutPack.Length -or $expandedWithoutPack -mat
 $hudCancel = New-FixtureArchive 'hud-cancel.jar' 'HudCancelFixture' ''
 $hudDownloads = Join-Path $workspace 'Hud Downloads'
 [void][IO.Directory]::CreateDirectory($hudDownloads)
-& $scanner -Combined -Offline -InspectJar $hudCancel -DownloadsDirectory $hudDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $hudCancel -DownloadsDirectory $hudDownloads -NoDecompile | Out-Null
 $hudReport = Get-Content -LiteralPath (Get-FixtureReportLog $hudDownloads 'Rain Check - JAR inspection') -Raw
 if ($hudReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
     throw "A HUD render cancel was treated as a gameplay Mixin hook. Report: $hudReport"
@@ -1279,7 +1279,7 @@ if ($hudReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|
 $renderCancel = New-FixtureArchive 'render-cancel.jar' 'RenderCancelFixture' ''
 $renderDownloads = Join-Path $workspace 'Render Downloads'
 [void][IO.Directory]::CreateDirectory($renderDownloads)
-& $scanner -Combined -Offline -InspectJar $renderCancel -DownloadsDirectory $renderDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $renderCancel -DownloadsDirectory $renderDownloads -NoDecompile | Out-Null
 $renderReport = Get-Content -LiteralPath (Get-FixtureReportLog $renderDownloads 'Rain Check - JAR inspection') -Raw
 if ($renderReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
     throw "An entity render cancel was treated as a gameplay Mixin hook. Report: $renderReport"
@@ -1287,7 +1287,7 @@ if ($renderReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel ho
 $velocityCancel = New-FixtureArchive 'velocity-cancel.jar' 'VelocityCancelFixture' ''
 $velocityDownloads = Join-Path $workspace 'Velocity Downloads'
 [void][IO.Directory]::CreateDirectory($velocityDownloads)
-& $scanner -Combined -Offline -InspectJar $velocityCancel -DownloadsDirectory $velocityDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $velocityCancel -DownloadsDirectory $velocityDownloads -NoDecompile | Out-Null
 $velocityReport = Get-Content -LiteralPath (Get-FixtureReportLog $velocityDownloads 'Rain Check - JAR inspection') -Raw
 if ($velocityReport -notmatch 'Velocity mixin hook \| VelocityCancelFixture' -or $velocityReport -notmatch 'Suspected cheat: Velocity') {
     throw "A knockback Mixin cancel was not named Velocity. Report: $velocityReport"
@@ -1295,7 +1295,7 @@ if ($velocityReport -notmatch 'Velocity mixin hook \| VelocityCancelFixture' -or
 $keyboardCancel = New-FixtureArchive 'keyboard-cancel.jar' 'KeyboardCancelFixture' ''
 $keyboardDownloads = Join-Path $workspace 'Keyboard Downloads'
 [void][IO.Directory]::CreateDirectory($keyboardDownloads)
-& $scanner -Combined -Offline -InspectJar $keyboardCancel -DownloadsDirectory $keyboardDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $keyboardCancel -DownloadsDirectory $keyboardDownloads -NoDecompile | Out-Null
 $keyboardReport = Get-Content -LiteralPath (Get-FixtureReportLog $keyboardDownloads 'Rain Check - JAR inspection') -Raw
 if ($keyboardReport -notmatch 'Keyboard input cancel \| KeyboardCancelFixture') {
     throw "A keyboard Mixin cancel was missed. Report: $keyboardReport"
@@ -1303,7 +1303,7 @@ if ($keyboardReport -notmatch 'Keyboard input cancel \| KeyboardCancelFixture') 
 $maceSwap = New-FixtureArchive 'mace-swap.jar' 'MaceSwapFixture' ''
 $maceDownloads = Join-Path $workspace 'Mace Downloads'
 [void][IO.Directory]::CreateDirectory($maceDownloads)
-& $scanner -Combined -Offline -InspectJar $maceSwap -DownloadsDirectory $maceDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $maceSwap -DownloadsDirectory $maceDownloads -NoDecompile | Out-Null
 $maceReport = Get-Content -LiteralPath (Get-FixtureReportLog $maceDownloads 'Rain Check - JAR inspection') -Raw
 if ($maceReport -notmatch 'AutoMace combat automation') {
     throw "A mace swap with a forced key press was missed. Report: $maceReport"
@@ -1311,7 +1311,7 @@ if ($maceReport -notmatch 'AutoMace combat automation') {
 $stunSlam = New-FixtureArchive 'stun-slam.jar' 'StunSlamFixture' ''
 $stunDownloads = Join-Path $workspace 'Stun Downloads'
 [void][IO.Directory]::CreateDirectory($stunDownloads)
-& $scanner -Combined -Offline -InspectJar $stunSlam -DownloadsDirectory $stunDownloads -NoDecompile | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $stunSlam -DownloadsDirectory $stunDownloads -NoDecompile | Out-Null
 $stunReport = Get-Content -LiteralPath (Get-FixtureReportLog $stunDownloads 'Rain Check - JAR inspection') -Raw
 if ($stunReport -notmatch 'StunSlam combat automation' -or $stunReport -notmatch 'BreachSwap combat automation') {
     throw "A shield, axe, and Breach mace swap was not named StunSlam and BreachSwap. Report: $stunReport"
@@ -1482,7 +1482,7 @@ $discovered = @(Get-AdditionalLauncherLogs $fixtureHome $fixtureData $game)
 $unexpected = Compare-Object ($launcherLogs | Sort-Object) ($discovered | Sort-Object)
 if ($unexpected) { throw "Unexpected launcher log discovery: $($unexpected.InputObject -join ', ')" }
 $diagnostic = Join-Path $workspace 'JAR Diagnostic'
-& $scanner -Combined -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $loader -DownloadsDirectory $diagnostic | Out-Null
 $drilldown = Get-Content -LiteralPath (Get-FixtureReportLog $diagnostic 'Rain Check - JAR inspection') -Raw
 if ($drilldown -notmatch 'File SHA-256: [A-F0-9]{64}' -or
     $drilldown -notmatch 'mod entrypoint reaches decrypted class definition' -or
@@ -1501,7 +1501,7 @@ if ($checkedJar -notmatch 'Identical bytes at the earlier path' -or $checkedJar 
 
 $itemFixture = New-FixtureArchive 'item-behavior.jar' 'ItemBehaviorFixture' 'fixture-items'
 $itemReport = Join-Path $workspace 'Item Diagnostic'
-& $scanner -Combined -Offline -InspectJar $itemFixture -DownloadsDirectory $itemReport | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $itemFixture -DownloadsDirectory $itemReport | Out-Null
 $itemEvidence = Get-Content -LiteralPath (Get-FixtureReportLog $itemReport 'Rain Check - JAR inspection') -Raw
 foreach ($pattern in 'end crystal item check.*ItemBehaviorFixture\.place',
     'end crystal entity check.*ItemBehaviorFixture\.breakCrystal',
@@ -1524,7 +1524,7 @@ function Test-ArchiveStructure([string]$Name, [hashtable]$Manifest, [hashtable]$
         try { $writer.Write(($Manifest | ConvertTo-Json -Depth 5 -Compress)) } finally { $writer.Dispose() }
     } finally { $archive.Dispose() }
     $output = Join-Path $workspace "$Name report"
-    & $scanner -Combined -Offline -InspectJar $path -DownloadsDirectory $output | Out-Null
+    & $scanner -Combined -NoLiveWatch -Offline -InspectJar $path -DownloadsDirectory $output | Out-Null
     $evidence = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection')
     if ($Expected -and $evidence -notmatch [regex]::Escape($Expected)) { throw "Expected $Expected in $Name" }
     if (-not $Expected -and $evidence -match 'Argon namespace and ImmediatelyFast mod ID|Meteor addon entrypoint|Performance mod ID with combat automation evidence|Input or overlay library alongside combat code') {
@@ -1568,7 +1568,7 @@ foreach ($mode in 'main','named-section') {
         [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $classes 'TracedAttack.class'),'META-INF/versions/21/TracedAttack.class')
     } finally { $archive.Dispose() }
     $output = Join-Path $workspace "Multi-release $mode"
-    & $scanner -Combined -Offline -InspectJar $variant -DownloadsDirectory $output | Out-Null
+    & $scanner -Combined -NoLiveWatch -Offline -InspectJar $variant -DownloadsDirectory $output | Out-Null
     $variantReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection')
     if ($mode -eq 'main' -and ($variantReport -notmatch 'Java 21\+ class view > META-INF/versions/21/TracedAttack\.class' -or
         $variantReport -notmatch 'Views inspected: base, Java 21\+')) { throw 'Versioned combat evidence lost its effective class view.' }
@@ -1616,7 +1616,7 @@ $behaviorChecks = @(
 $dispatchFixtures = @(foreach ($check in $behaviorChecks) {
     $jar = New-BehaviorFixture $check.Name $check.Outer $check.Bundle
     $out = Join-Path $workspace ($check.Name + '-review')
-    & $scanner -Combined -Offline -InspectJar $jar -DownloadsDirectory $out | Out-Null
+    & $scanner -Combined -NoLiveWatch -Offline -InspectJar $jar -DownloadsDirectory $out | Out-Null
     $inspection = Get-Content -LiteralPath (Get-FixtureReportLog $out 'Rain Check - JAR inspection') -Raw
     if ($check.Expected -and $inspection -notmatch $check.Expected) {
         throw "Missing expected evidence for $($check.Name). Report: $inspection"
@@ -1632,7 +1632,7 @@ $dispatchMods = Join-Path $dispatchGame 'mods'
 foreach ($jar in $dispatchFixtures) { [IO.File]::Copy($jar,(Join-Path $dispatchMods ([IO.Path]::GetFileName($jar)))) }
 $dispatchReports = Join-Path $workspace 'Dispatch scan'
 $disableFixtureProcess = $true
-& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $dispatchGame -DownloadsDirectory $dispatchReports | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $dispatchGame -DownloadsDirectory $dispatchReports | Out-Null
 $dispatchReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $dispatchReports)
 foreach ($check in $behaviorChecks | Where-Object Expected) {
     $name = $check.Name
@@ -1668,7 +1668,7 @@ $copyPaths = @(foreach ($root in $primaryBanRoot,$copyBanRoot,$otherBanRoot) {
 })
 $banFixtureRoots = @($copyBanRoot,$otherBanRoot)
 $banOutput = Join-Path $workspace 'Copied ban report'
-& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $primaryBanRoot -DownloadsDirectory $banOutput | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $primaryBanRoot -DownloadsDirectory $banOutput | Out-Null
 $banReportPath = Get-FixtureReportLog $banOutput
 $banLog = Get-Content -Raw -LiteralPath $banReportPath
 $banHtml = Get-Content -Raw -LiteralPath ([IO.Path]::ChangeExtension($banReportPath, '.html'))
@@ -1704,7 +1704,7 @@ try {
         try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
     }
 } finally { $identityArchive.Dispose() }
-& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $discoveryDownloads | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $discoveryDownloads | Out-Null
 $discoveryReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $discoveryDownloads)
 if (-not $discoveryReport.Contains($disabledPath) -or
     -not $discoveryReport.Contains($loosePath) -or
@@ -1738,7 +1738,7 @@ try {
         try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
     }
 } finally { $renamedClientArchive.Dispose() }
-& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $renamedDownloads | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $renamedDownloads | Out-Null
 $renamedReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $renamedDownloads)
 foreach ($clientName in 'Future Client','Myau','Echo Client','Gooba Client','Purxiy Client','Anubis Client','Ferroe Client','C Client','Prestige','CPremium Client') {
     if ($renamedReport -notmatch [regex]::Escape($clientName)) {
@@ -1764,7 +1764,7 @@ if ($sevenZip) {
 } else {
     [IO.File]::WriteAllBytes($packedArchive, [byte[]](0x37,0x7A,0xBC,0xAF,0x27,0x1C,0,0))
 }
-& $scanner -Combined -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $packedDownloads | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -NoDecompile -NoBamPrompt -NoPrefetchPrompt -MinecraftDirectory $discoveryGame -DownloadsDirectory $packedDownloads | Out-Null
 $packedReport = Get-Content -Raw -LiteralPath (Get-FixtureReportLog $packedDownloads)
 if ($sevenZip) {
     if ($packedReport -notmatch 'packed-inner\.jar' -or $packedReport -notmatch 'entity from a hit result flows into an attack') {
@@ -1809,7 +1809,7 @@ function New-RecoveryArchive([string]$Name, [string]$Class, [hashtable]$Resource
 }
 function Get-RecoveryReport([string]$Jar) {
     $output = Join-Path $workspace ([IO.Path]::GetFileNameWithoutExtension($Jar) + '-recovery')
-    & $scanner -Combined -Offline -InspectJar $Jar -DownloadsDirectory $output | Out-Null
+    & $scanner -Combined -NoLiveWatch -Offline -InspectJar $Jar -DownloadsDirectory $output | Out-Null
     Get-Content -LiteralPath (Get-FixtureReportLog $output 'Rain Check - JAR inspection') -Raw
 }
 
@@ -1841,7 +1841,7 @@ foreach ($directory in @($unreadMods,$unreadDownloads,(Join-Path $unreadGame 'lo
     [void][IO.Directory]::CreateDirectory($directory)
 }
 Copy-Item -LiteralPath $unreadJar -Destination (Join-Path $unreadMods 'unread-class.jar')
-& $scanner -Combined -Offline -MinecraftDirectory $unreadGame -DownloadsDirectory $unreadDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -MinecraftDirectory $unreadGame -DownloadsDirectory $unreadDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
 $unreadFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $unreadDownloads) -Raw
 if ($unreadFindingReport -notmatch 'A \.class entry does not start with a Java class header' -or
     $unreadFindingReport -match 'Class file is not readable Java bytecode \(code indicator\)' -or
@@ -1869,7 +1869,7 @@ foreach ($directory in @($xorMods,$xorDownloads,(Join-Path $xorGame 'logs'))) {
     [void][IO.Directory]::CreateDirectory($directory)
 }
 Copy-Item -LiteralPath $xorJar -Destination (Join-Path $xorMods 'xor-loader.jar')
-& $scanner -Combined -Offline -MinecraftDirectory $xorGame -DownloadsDirectory $xorDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -MinecraftDirectory $xorGame -DownloadsDirectory $xorDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 | Out-Null
 $xorFindingReport = Get-Content -LiteralPath (Get-FixtureReportLog $xorDownloads) -Raw
 $xorFinding = [regex]::Match($xorFindingReport,'(?ms)^F\d+ \| xor-loader\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
 if ($xorFinding -notmatch '(?m)^  Suspected cheat: TriggerBot\r?$' -or
@@ -1916,7 +1916,7 @@ $catalogHash = (Get-FileHash -LiteralPath $catalogJar -Algorithm SHA256).Hash.To
 $catalogCsv = Join-Path $workspace 'fixture-hashes.csv'
 "Name,SHA256,Kind,Bytes,Source`nFixture Catalog Client,$catalogHash,Jar,$((Get-Item -LiteralPath $catalogJar).Length),Local fixture" |
     Set-Content -LiteralPath $catalogCsv -Encoding ASCII
-& $scanner -Combined -Offline -MinecraftDirectory $catalogGame -DownloadsDirectory $catalogDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -CheatCatalog $catalogCsv | Out-Null
+& $scanner -Combined -NoLiveWatch -Offline -MinecraftDirectory $catalogGame -DownloadsDirectory $catalogDownloads -NoDecompile -NoBamPrompt -NoPrefetchPrompt -ArchiveWorkers 1 -CheatCatalog $catalogCsv | Out-Null
 $catalogReport = Get-Content -LiteralPath (Get-FixtureReportLog $catalogDownloads) -Raw
 $catalogFinding = [regex]::Match($catalogReport,'(?ms)^F\d+ \| catalog-hash\.jar\r?\n.*?(?=^F\d+ \| |^Generic review signals|^Suspicious mods in current instance)').Value
 if ($catalogFinding -notmatch '(?m)^  Suspected cheat: Fixture Catalog Client' -or

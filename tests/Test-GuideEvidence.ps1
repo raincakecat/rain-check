@@ -4,7 +4,7 @@ $errors = $null
 $scanner = Join-Path (Split-Path $PSScriptRoot -Parent) 'RainCheck.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$errors)
 if ($errors) { throw ($errors | Out-String) }
-foreach ($name in 'Get-SessionContextDetail','Get-PostLaunchFileChange','Read-LocalShortcutTarget',
+foreach ($name in 'Get-WinEventFields','Get-SessionContextDetail','Get-PostLaunchFileChange','Read-LocalShortcutTarget',
     'Read-JumpListShortcutTargets','Test-RelevantShortcutTarget','Get-CurseForgeDownloadId',
     'Get-CurseForgeReleaseEvidence','Get-PuloverMacroDetails','Test-SessionInventoryPath',
     'Get-ClickScriptEvidence','Test-CheatSiteText','Test-CleanerToolName','ConvertFrom-Rot13') {

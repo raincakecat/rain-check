@@ -20,7 +20,7 @@ curl -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakeca
 
 ### Windows live watch
 
-Keep Minecraft open and paste this into Command Prompt to watch for at least 30 seconds and save a timeline CSV alongside the log and HTML.
+A combined or mods scan on Windows already watches running Minecraft for 25 seconds. Keep Minecraft open. The watch records mapped DLLs, mods, and memory-map state that is already present. The player is often idle during those seconds, so missing clicks is expected. Paste this into Command Prompt to watch for at least 30 seconds and save a timeline CSV alongside the log and HTML.
 
 ```cmd
 curl.exe -fsSLo "%TEMP%\rain-check.cmd" https://raw.githubusercontent.com/raincakecat/rain-check/main/run.cmd && call "%TEMP%\rain-check.cmd" live
@@ -61,7 +61,7 @@ If you have a copy of the repo, run `.\RainCheck.ps1 -Combined` in PowerShell an
 | `-InspectJar "D:\Games\Mystery.jar"` | Inspect one JAR and save a diagnostic report. |
 | `-TraceArchive "D:\Games\Mystery.jar"` | With `-Combined` or `-CheatScan`, show whether a file was discovered, inspected, limited, or flagged in the normal scan. |
 | `-InspectNativeFile "D:\Games\mystery.dll"` | Inspect one Windows binary for native review strings, even if its extension changed. |
-| `-LiveWatchSeconds 30` | Watch running Minecraft on Windows for DLL, mod-folder, and memory-map changes before saving the report. |
+| `-LiveWatchSeconds 30` | Watch running Minecraft on Windows for mapped DLLs, mods, and memory-map state. Combined scans already watch for 25 seconds. Use `-NoLiveWatch` to skip that watch. |
 | `-WriteTimelineCsv` | Save a separate CSV of matching events from the test window. |
 | `-WriteReportManifest` | Save a separate file with both report hashes. Verify it later with `-VerifyReportManifest <path>`. |
 | `-FullScan` | Search local drives on Windows. The Windows CMD launcher already uses this option. |
