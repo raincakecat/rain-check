@@ -105,7 +105,7 @@ try {
     $engine = (Get-Process -Id $PID).Path
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $engine
-    $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$scanner`" -Offline -DownloadsDirectory `"$crystalReports`""
+    $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -Command `"& '$($scanner.Replace("'","''"))' -Offline -NoLiveWatch -FullScan:`$false -DownloadsDirectory '$($crystalReports.Replace("'","''"))'`""
     $start.UseShellExecute = $false
     $start.EnvironmentVariables['APPDATA'] = $crystalAppData
     $start.EnvironmentVariables['LOCALAPPDATA'] = $crystalLocal
@@ -114,7 +114,7 @@ try {
     $process = [Diagnostics.Process]::Start($start)
     $process.WaitForExit()
     if ($process.ExitCode) { throw "Crystal launcher fixture scan failed with exit code $($process.ExitCode)." }
-    $crystalReport = Get-Content -LiteralPath (Get-FixtureReportLog $crystalReports 'Rain Check - Minecraft accounts') -Raw
+    $crystalReport = Get-Content -LiteralPath (Get-FixtureReportLog $crystalReports) -Raw
     foreach ($expected in 'CrystalIgn', 'CrystalConsole', 'CrystalStored', 'XmclAlt', 'XmclMain', 'OfficialIgn') {
         if (-not $crystalReport.Contains($expected)) { throw "Missing Crystal or XMCL account evidence: $expected" }
     }

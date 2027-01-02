@@ -15,7 +15,7 @@ foreach ($directory in @($mods,$logs,$downloads,$classes)) {
 }
 
 $java = [ordered]@{
-    'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity { public double fallDistance; }'
+    'net/minecraft/entity/Entity.java' = 'package net.minecraft.entity; public class Entity { public double fallDistance; public boolean isInFluidType() { return false; } public void addVelocity(double x, double y, double z) {} }'
     'net/minecraft/util/hit/EntityHitResult.java' = 'package net.minecraft.util.hit; public class EntityHitResult { public net.minecraft.entity.Entity getEntity() { return null; } }'
     'net/minecraft/client/network/ClientPlayerInteractionManager.java' = 'package net.minecraft.client.network; public class ClientPlayerInteractionManager {public int blockBreakingCooldown; public boolean breakingBlock; public float currentBreakingProgress; public void attackEntity(net.minecraft.entity.Entity player, net.minecraft.entity.Entity target) {} public void interactBlock(Object target) {} public void interactItem(Object player, Object hand) {} public void clickSlot(int slot) {} public void clickSlot(int sync, int slot, int button, net.minecraft.screen.slot.SlotActionType action, net.minecraft.entity.player.PlayerEntity player) {} }'
     'net/minecraft/entity/decoration/EndCrystalEntity.java' = 'package net.minecraft.entity.decoration; public class EndCrystalEntity extends net.minecraft.entity.Entity {}'
@@ -24,7 +24,8 @@ $java = [ordered]@{
     'net/minecraft/screen/slot/SlotActionType.java' = 'package net.minecraft.screen.slot; public enum SlotActionType { SWAP }'
     'net/minecraft/item/Items.java' = 'package net.minecraft.item; public class Items { public static final Object END_CRYSTAL = new Object(), ELYTRA = new Object(), TOTEM_OF_UNDYING = new Object(), FISHING_ROD = new Object(), MACE = new Object(), SHIELD = new Object(); }'
     'net/minecraft/item/ItemStack.java' = 'package net.minecraft.item; public class ItemStack { public boolean isOf(Object item) { return false; } }'
-    'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; public void setCameraEntity(net.minecraft.entity.Entity entity) {} }'
+    'net/minecraft/client/MinecraftClient.java' = 'package net.minecraft.client; public class MinecraftClient { public Object crosshairTarget; public void setCameraEntity(net.minecraft.entity.Entity entity) {} public boolean doAttack() { return false; } }'
+    'net/minecraft/client/Camera.java' = 'package net.minecraft.client; public class Camera { public void createProjectionMatrixForCulling(float tickDelta) {} public void setCameraEntity(net.minecraft.entity.Entity entity) {} }'
     'net/minecraft/entity/projectile/FishingBobberEntity.java' = 'package net.minecraft.entity.projectile; public class FishingBobberEntity { public boolean caughtFish; }'
     'net/minecraft/client/network/OtherClientPlayerEntity.java' = 'package net.minecraft.client.network; public class OtherClientPlayerEntity extends net.minecraft.entity.Entity {}'
     'net/minecraft/class_1297.java' = 'package net.minecraft; public class class_1297 { public float field_6017; public class_243 method_30950(float tick) { return null; } public float method_17681() { return 0; } public float method_17682() { return 0; } }'
@@ -120,7 +121,7 @@ public class ReplayViewFixture {
     'net/minecraftforge/event/TickEvent.java' = 'package net.minecraftforge.event; public class TickEvent { public static class ClientTickEvent {} }'
     'net/minecraftforge/fml/common/gameevent/TickEvent.java' = 'package net.minecraftforge.fml.common.gameevent; public class TickEvent { public static class ClientTickEvent {} }'
     'net/minecraft/client/Minecraft.java' = 'package net.minecraft.client; public class Minecraft {public Object field_71476_x; public void func_147116_af() {} }'
-    'net/minecraft/network/ClientConnection.java' = 'package net.minecraft.network; public class ClientConnection {public void send(Object packet) {} }'
+    'net/minecraft/network/ClientConnection.java' = 'package net.minecraft.network; public class ClientConnection {public void send(Object packet) {} public void handleCustomPayload(Object packet) {} }'
     'org/spongepowered/asm/mixin/Mixin.java' = 'package org.spongepowered.asm.mixin; import java.lang.annotation.*; @Retention(RetentionPolicy.CLASS) public @interface Mixin { Class<?>[] value(); }'
     'org/spongepowered/asm/mixin/injection/At.java' = 'package org.spongepowered.asm.mixin.injection; public @interface At { String value(); String target() default ""; }'
     'org/spongepowered/asm/mixin/injection/Inject.java' = 'package org.spongepowered.asm.mixin.injection; import java.lang.annotation.*; @Retention(RetentionPolicy.RUNTIME) public @interface Inject { String[] method(); At at(); boolean cancellable() default false; }'
@@ -412,6 +413,23 @@ public class V6 {
     }
 }
 '@
+    'CustomClientFixture.java' = @'
+public class CustomClientFixture {
+    public void tick() {
+        String combat = "KillAura";
+        String inventory = "AutoTotem";
+        String movement = "Scaffold";
+    }
+}
+'@
+    'CustomClientEntry.java' = @'
+public class CustomClientEntry {
+    public void onInitializeClient() {}
+}
+'@
+    'KillAura.java' = 'public class KillAura {}'
+    'AutoTotem.java' = 'public class AutoTotem {}'
+    'Scaffold.java' = 'public class Scaffold {}'
     'RelatedFixture.java' = @'
 import java.nio.charset.StandardCharsets;
 public class RelatedFixture {
@@ -434,6 +452,22 @@ import net.minecraft.util.hit.EntityHitResult;
 import net.minecraft.client.network.ClientPlayerInteractionManager;
 import net.minecraftforge.event.TickEvent.ClientTickEvent;
 public class TracedAttack {
+    Entity player;
+    EntityHitResult hit;
+    ClientPlayerInteractionManager controller;
+    void tick(ClientTickEvent event) {
+        Entity clicked = hit.getEntity();
+        controller.attackEntity(player, clicked);
+    }
+}
+'@
+    'net/minecraft/client/RenamedCombatFixture.java' = @'
+package net.minecraft.client;
+import net.minecraft.entity.Entity;
+import net.minecraft.util.hit.EntityHitResult;
+import net.minecraft.client.network.ClientPlayerInteractionManager;
+import net.minecraftforge.event.TickEvent.ClientTickEvent;
+public class RenamedCombatFixture {
     Entity player;
     EntityHitResult hit;
     ClientPlayerInteractionManager controller;
@@ -617,7 +651,8 @@ public class HudCancelFixture {
     void hide(CallbackInfo callback) { callback.cancel(); }
 }
 '@
-    'net/minecraft/entity/LivingEntity.java' = 'package net.minecraft.entity; public class LivingEntity { public void takeKnockback(double strength, double x, double z) {} public void render() {} }'
+    'net/minecraft/entity/LivingEntity.java' = 'package net.minecraft.entity; public class LivingEntity { public void takeKnockback(double strength, double x, double z) {} public void render() {} public boolean isAutoSpinAttack() { return false; } }'
+    'net/minecraft/client/Mouse.java' = 'package net.minecraft.client; public class Mouse { public void onMouseButton(long window, int button, int action, int mods) {} public void turnPlayer() {} }'
     'RenderCancelFixture.java' = @'
 import net.minecraft.entity.LivingEntity;
 import org.spongepowered.asm.mixin.Mixin;
@@ -653,6 +688,102 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public class KeyboardCancelFixture {
     @Inject(method="onKey", at=@At("HEAD"), cancellable=true)
     void keys(long window, int key, int scancode, int action, int modifiers, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'FluidMixinFixture.java' = @'
+import net.minecraft.entity.Entity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(Entity.class)
+public class FluidMixinFixture {
+    @Inject(method="isInFluidType", at=@At("HEAD"), cancellable=true)
+    void fluid(CallbackInfoReturnable<Boolean> callback) { callback.setReturnValue(false); }
+}
+'@
+    'CameraProjectionFixture.java' = @'
+import net.minecraft.client.Camera;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(Camera.class)
+public class CameraProjectionFixture {
+    @Inject(method="createProjectionMatrixForCulling", at=@At("RETURN"), cancellable=true)
+    void editMatrix(float tickDelta, CallbackInfo callback) {}
+}
+'@
+    'AttackCancelFixture.java' = @'
+import net.minecraft.client.MinecraftClient;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(MinecraftClient.class)
+public class AttackCancelFixture {
+    @Inject(method="doAttack", at=@At("HEAD"), cancellable=true)
+    void attack(CallbackInfoReturnable<Boolean> callback) { callback.cancel(); }
+}
+'@
+    'ClickCancelFixture.java' = @'
+import net.minecraft.client.Mouse;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(Mouse.class)
+public class ClickCancelFixture {
+    @Inject(method="onMouseButton", at=@At("HEAD"), cancellable=true)
+    void click(long window, int button, int action, int mods, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'MouseLookFixture.java' = @'
+import net.minecraft.client.Mouse;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(Mouse.class)
+public class MouseLookFixture {
+    @Inject(method="turnPlayer", at=@At("HEAD"), cancellable=true)
+    void look(CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'AutoSpinAttackFixture.java' = @'
+import net.minecraft.entity.LivingEntity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+@Mixin(LivingEntity.class)
+public class AutoSpinAttackFixture {
+    @Inject(method="isAutoSpinAttack", at=@At("HEAD"), cancellable=true)
+    void spin(CallbackInfoReturnable<Boolean> callback) { callback.setReturnValue(false); }
+}
+'@
+    'PacketReceiveFixture.java' = @'
+import net.minecraft.network.ClientConnection;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(ClientConnection.class)
+public class PacketReceiveFixture {
+    @Inject(method="handleCustomPayload", at=@At("HEAD"), cancellable=true)
+    void receive(Object packet, CallbackInfo callback) { callback.cancel(); }
+}
+'@
+    'AddVelocityFixture.java' = @'
+import net.minecraft.entity.Entity;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+@Mixin(Entity.class)
+public class AddVelocityFixture {
+    @Inject(method="addVelocity", at=@At("HEAD"), cancellable=true)
+    void push(double x, double y, double z, CallbackInfo callback) { callback.cancel(); }
 }
 '@
     'net/minecraft/entity/player/PlayerInventory.java' = 'package net.minecraft.entity.player; public class PlayerInventory { public void setSelectedSlot(int slot) {} }'
@@ -890,6 +1021,27 @@ $loader = New-FixtureArchive 'random-loader-name.jar' 'CipherFixture' 'fixture-l
 [void](New-FixtureArchive 'ordinary-loader.jar' 'OrdinaryLoader' 'ordinary-loader' -DeclareEntry)
 [void](New-FixtureArchive 'unreachable-loader.jar' 'CipherFixture' 'ordinary-library')
 [void](New-FixtureArchive 'ordinary-label-demo.jar' 'RelatedFixture' 'ordinary-library')
+[void](New-FixtureArchive 'zz-custom-client.jar' 'CustomClientFixture' '')
+$customEntryArchive = [IO.Compression.ZipFile]::Open((Join-Path $mods 'zz-custom-entrypoint-client.jar'),'Create')
+try {
+    foreach ($className in 'CustomClientEntry','CustomClientFixture') {
+        $entry = $customEntryArchive.CreateEntry("$className.class")
+        $source = [IO.File]::OpenRead((Join-Path $classes "$className.class"))
+        $target = $entry.Open()
+        try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+    }
+    $metadata = [IO.StreamWriter]::new($customEntryArchive.CreateEntry('fabric.mod.json').Open())
+    try { $metadata.Write('{"id":"custom-entry-client","entrypoints":{"client":["CustomClientEntry"]}}') } finally { $metadata.Dispose() }
+} finally { $customEntryArchive.Dispose() }
+$unknownModules = [IO.Compression.ZipFile]::Open((Join-Path $mods 'zz-unknown-modules.jar'),'Create')
+try {
+    foreach ($className in 'KillAura','AutoTotem','Scaffold') {
+        $entry = $unknownModules.CreateEntry("$className.class")
+        $source = [IO.File]::OpenRead((Join-Path $classes "$className.class"))
+        $target = $entry.Open()
+        try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+    }
+} finally { $unknownModules.Dispose() }
 
 $jvmOnly = New-FixtureArchive 'jvm-only.jar' 'RelatedFixture' 'custom-label-test' -DeclareEntry
 $cameraFixture = New-FixtureArchive 'neutral-view-tools.jar' 'CameraControlFixture' 'view-tools' -DeclareEntry
@@ -1179,6 +1331,15 @@ if ($report -notmatch '(?m)^Archive bytecode analyses reused \| [1-9]\d*\r?$' -o
 if ($report -match 'hidden-config-fixture|JVM loaded class (?:DifferentEntity|CipherFixture)|ordinary-loader\.jar|unreachable-loader\.jar|ordinary-label-demo\.jar|ordinary-observer\.jar|entity from a hit result flows into an attack[^\r\n]*DifferentEntity') {
     throw "False attribution or ordinary hook promoted to a finding. Report: $reportPath"
 }
+if ($report -notmatch 'zz-custom-client\.jar' -or $report -notmatch 'Related module labels \| KillAura \[CustomClientFixture') {
+    throw "A custom client without an entrypoint was missed. Report: $reportPath"
+}
+if ($report -notmatch 'zz-custom-entrypoint-client\.jar' -or $report -notmatch 'Related module labels \| KillAura \[CustomClientFixture') {
+    throw "A custom client whose entrypoint never reaches its module labels was missed. Report: $reportPath"
+}
+if ($report -notmatch 'zz-unknown-modules\.jar' -or $report -notmatch 'Unknown client module classes \| combat, inventory, movement') {
+    throw "An unknown client identified only by module class names was missed. Report: $reportPath"
+}
 
 $currentSection = [regex]::Match($report,'(?ms)^Suspicious mods in current instance\r?\n.*?(?=^Ticket excerpt|^Launch evidence|^Live process evidence|^Minecraft session evidence|^Native file review)').Value
 $linkedSection,$folderSection = $currentSection -split '(?m)^In the running instance mod folder \(load unverified\)\r?\n',2
@@ -1300,6 +1461,100 @@ $keyboardReport = Get-Content -LiteralPath (Get-FixtureReportLog $keyboardDownlo
 if ($keyboardReport -notmatch 'Keyboard input cancel \| KeyboardCancelFixture') {
     throw "A keyboard Mixin cancel was missed. Report: $keyboardReport"
 }
+$fluidMixin = New-FixtureArchive 'fluid-mixin.jar' 'FluidMixinFixture' ''
+$fluidDownloads = Join-Path $workspace 'Fluid Downloads'
+[void][IO.Directory]::CreateDirectory($fluidDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $fluidMixin -DownloadsDirectory $fluidDownloads -NoDecompile | Out-Null
+$fluidReport = Get-Content -LiteralPath (Get-FixtureReportLog $fluidDownloads 'Rain Check - JAR inspection') -Raw
+if ($fluidReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
+    throw "An ordinary fluid Mixin was treated as a gameplay combat hook. Report: $fluidReport"
+}
+$cameraProjection = New-FixtureArchive 'camera-projection.jar' 'CameraProjectionFixture' ''
+$cameraDownloads = Join-Path $workspace 'Camera Downloads'
+[void][IO.Directory]::CreateDirectory($cameraDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $cameraProjection -DownloadsDirectory $cameraDownloads -NoDecompile | Out-Null
+$cameraReport = Get-Content -LiteralPath (Get-FixtureReportLog $cameraDownloads 'Rain Check - JAR inspection') -Raw
+if ($cameraReport -match 'Freecam mixin hook|Combat or movement mixin cancel') {
+    throw "A camera projection Mixin was treated as freecam. Report: $cameraReport"
+}
+$renamedCombat = Join-Path $mods 'ordinary-looking.jar'
+$renamedArchive = [IO.Compression.ZipFile]::Open($renamedCombat,'Create')
+try {
+    $entry = $renamedArchive.CreateEntry('net/minecraft/client/RenamedCombatFixture.class')
+    $source = [IO.File]::OpenRead((Join-Path $classes 'net\minecraft\client\RenamedCombatFixture.class'))
+    $target = $entry.Open()
+    try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+} finally { $renamedArchive.Dispose() }
+$renamedDownloads = Join-Path $workspace 'Renamed Combat Downloads'
+[void][IO.Directory]::CreateDirectory($renamedDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $renamedCombat -DownloadsDirectory $renamedDownloads -NoDecompile | Out-Null
+$renamedReport = Get-Content -LiteralPath (Get-FixtureReportLog $renamedDownloads 'Rain Check - JAR inspection') -Raw
+if ($renamedReport -notmatch 'entity from a hit result flows into an attack from a client tick \| net/minecraft/client/RenamedCombatFixture') {
+    throw "A renamed combat class under a game package was missed. Report: $renamedReport"
+}
+$attackCancel = New-FixtureArchive 'attack-cancel.jar' 'AttackCancelFixture' ''
+$attackDownloads = Join-Path $workspace 'Attack Downloads'
+[void][IO.Directory]::CreateDirectory($attackDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $attackCancel -DownloadsDirectory $attackDownloads -NoDecompile | Out-Null
+$attackReport = Get-Content -LiteralPath (Get-FixtureReportLog $attackDownloads 'Rain Check - JAR inspection') -Raw
+if ($attackReport -notmatch 'Attack cancel hook \| AttackCancelFixture') {
+    throw "An attack Mixin cancel was missed. Report: $attackReport"
+}
+$fabricAttack = Join-Path $mods 'fabric-events-interaction.jar'
+$fabricArchive = [IO.Compression.ZipFile]::Open($fabricAttack,'Create')
+try {
+    $entry = $fabricArchive.CreateEntry('net/fabricmc/fabric/mixin/event/interaction/client/AttackCancelFixture.class')
+    $source = [IO.File]::OpenRead((Join-Path $classes 'AttackCancelFixture.class'))
+    $target = $entry.Open()
+    try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+    $metadata = [IO.StreamWriter]::new($fabricArchive.CreateEntry('fabric.mod.json').Open())
+    try { $metadata.Write('{"id":"fabric-events-interaction-v0","version":"0.7.0"}') } finally { $metadata.Dispose() }
+} finally { $fabricArchive.Dispose() }
+$fabricDownloads = Join-Path $workspace 'Fabric Downloads'
+[void][IO.Directory]::CreateDirectory($fabricDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $fabricAttack -DownloadsDirectory $fabricDownloads -NoDecompile | Out-Null
+$fabricReport = Get-Content -LiteralPath (Get-FixtureReportLog $fabricDownloads 'Rain Check - JAR inspection') -Raw
+if ($fabricReport -match 'Attack cancel hook|Combat or movement mixin cancel|Reach mixin hook|Use cancel hook') {
+    throw "A Fabric API event Mixin was treated as a cheat hook. Report: $fabricReport"
+}
+$clickCancel = New-FixtureArchive 'click-cancel.jar' 'ClickCancelFixture' ''
+$clickDownloads = Join-Path $workspace 'Click Downloads'
+[void][IO.Directory]::CreateDirectory($clickDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $clickCancel -DownloadsDirectory $clickDownloads -NoDecompile | Out-Null
+$clickReport = Get-Content -LiteralPath (Get-FixtureReportLog $clickDownloads 'Rain Check - JAR inspection') -Raw
+if ($clickReport -notmatch 'Click cancel hook \| ClickCancelFixture') {
+    throw "A mouse click Mixin cancel was missed. Report: $clickReport"
+}
+foreach ($ordinary in @(
+    @{ Jar = 'mouse-look.jar'; Class = 'MouseLookFixture'; Folder = 'Mouse Look Downloads'; Why = 'A mouse look Mixin was treated as a click cancel.' },
+    @{ Jar = 'auto-spin.jar'; Class = 'AutoSpinAttackFixture'; Folder = 'Auto Spin Downloads'; Why = 'An isAutoSpinAttack Mixin was treated as a combat hook.' },
+    @{ Jar = 'packet-receive.jar'; Class = 'PacketReceiveFixture'; Folder = 'Packet Receive Downloads'; Why = 'A packet receive Mixin was treated as a packet send cancel.' },
+    @{ Jar = 'add-velocity.jar'; Class = 'AddVelocityFixture'; Folder = 'Add Velocity Downloads'; Why = 'An addVelocity Mixin was treated as a velocity hook.' }
+)) {
+    $archive = New-FixtureArchive $ordinary.Jar $ordinary.Class ''
+    $folder = Join-Path $workspace $ordinary.Folder
+    [void][IO.Directory]::CreateDirectory($folder)
+    & $scanner -Combined -NoLiveWatch -Offline -InspectJar $archive -DownloadsDirectory $folder -NoDecompile | Out-Null
+    $ordinaryReport = Get-Content -LiteralPath (Get-FixtureReportLog $folder 'Rain Check - JAR inspection') -Raw
+    if ($ordinaryReport -match 'Keyboard input cancel|Attack cancel hook|Use cancel hook|Click cancel hook|Packet send cancel|Reach mixin hook|Movement mixin hook|Velocity mixin hook|Hitbox mixin hook|NoFall mixin hook|Freecam mixin hook|Flight mixin hook|Speed mixin hook|Combat or movement mixin cancel') {
+        throw "$($ordinary.Why) Report: $ordinaryReport"
+    }
+}
+$libraryAttack = Join-Path $mods 'puzzleslib-events.jar'
+$libraryArchive = [IO.Compression.ZipFile]::Open($libraryAttack,'Create')
+try {
+    $entry = $libraryArchive.CreateEntry('fuzs/puzzleslib/fabric/mixin/AttackCancelFixture.class')
+    $source = [IO.File]::OpenRead((Join-Path $classes 'AttackCancelFixture.class'))
+    $target = $entry.Open()
+    try { $source.CopyTo($target) } finally { $target.Dispose(); $source.Dispose() }
+} finally { $libraryArchive.Dispose() }
+$libraryDownloads = Join-Path $workspace 'Library Downloads'
+[void][IO.Directory]::CreateDirectory($libraryDownloads)
+& $scanner -Combined -NoLiveWatch -Offline -InspectJar $libraryAttack -DownloadsDirectory $libraryDownloads -NoDecompile | Out-Null
+$libraryReport = Get-Content -LiteralPath (Get-FixtureReportLog $libraryDownloads 'Rain Check - JAR inspection') -Raw
+if ($libraryReport -match 'Attack cancel hook|Combat or movement mixin cancel|Reach mixin hook|Use cancel hook') {
+    throw "A PuzzlesLib event Mixin was treated as a cheat hook. Report: $libraryReport"
+}
 $maceSwap = New-FixtureArchive 'mace-swap.jar' 'MaceSwapFixture' ''
 $maceDownloads = Join-Path $workspace 'Mace Downloads'
 [void][IO.Directory]::CreateDirectory($maceDownloads)
@@ -1326,7 +1581,7 @@ if ($comparison -notmatch 'Same hash at another reported path' -or -not $compari
 $tokens = $null
 $parseErrors = $null
 $scannerAst = [Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$parseErrors)
-foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-TicketModuleLabelEvidence','Get-ReportSection','New-HtmlScanReport','Format-InputTrace','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
+foreach ($name in 'Format-SuspectedCheat','Get-TotemFindingType','Get-FindingHeadline','Get-FlagExplanation','Get-TicketModuleLabelEvidence','Test-ReportHeading','Get-ReportSectionEnd','Get-ReportSection','New-HtmlScanReport','Format-InputTrace','Get-CheckerConfigPath','Get-RecycleFindingMetadata','Get-PostLaunchFileChange') {
     $definition = $scannerAst.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     },$true)

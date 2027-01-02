@@ -4,10 +4,17 @@ $errors = $null
 $scanner = Join-Path (Split-Path $PSScriptRoot -Parent) 'RainCheck.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($scanner,[ref]$tokens,[ref]$errors)
 if ($errors) { throw ($errors | Out-String) }
+$scannerText = [IO.File]::ReadAllText($scanner)
+if ($scannerText -notmatch '\$Combined = \$true' -or $scannerText -notmatch '\$FullScan = \$true') {
+    throw 'The default scan no longer enables the combined full scan automatically.'
+}
 foreach ($name in 'Get-WinEventFields','Get-SessionContextDetail','Get-PostLaunchFileChange','Read-LocalShortcutTarget',
     'Read-JumpListShortcutTargets','Test-RelevantShortcutTarget','Get-CurseForgeDownloadId',
     'Get-CurseForgeReleaseEvidence','Get-PuloverMacroDetails','Test-SessionInventoryPath',
-    'Get-ClickScriptEvidence','Test-CheatSiteText','Test-CleanerToolName','ConvertFrom-Rot13') {
+    'Get-ClickScriptEvidence','Test-CheatSiteText','Test-CleanerToolName',
+    'Get-ScreenshareRuleFlags','Get-SecureBootCoverage','Test-GameLogContainsLabel','Get-UnusualJvmLaunchFlags',
+    'Test-GeneratedLiveClassName','Read-JavaEnvironmentRegistryEvidence','Read-PowerShellLoggingEvidence',
+    'Test-ExternalClientName','Test-NativeInjectionCombo') {
     $definition = $ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$true)
     . ([scriptblock]::Create($definition.Extent.Text))
 }
@@ -72,5 +79,47 @@ if (Get-ClickScriptEvidence @('print("hello")') '.py') { throw 'Ordinary Python 
 if (-not (Test-CheatSiteText 'https://vape.gg/download' @('vape'))) { throw 'Cheat-site URL was missed' }
 if (Test-CheatSiteText 'https://minecraft.net' @('vape')) { throw 'Ordinary site matched the cheat-site filter' }
 if (-not (Test-CleanerToolName 'CCleaner64.exe')) { throw 'Cleaner tool name was missed' }
-if ((ConvertFrom-Rot13 'rkr') -ne 'exe') { throw 'ROT13 helper failed' }
+$screenshareFlags = @(Get-ScreenshareRuleFlags)
+foreach ($flag in $screenshareFlags) {
+    if ($flag.Path -notlike 'Screenshare rule:*' -or -not $flag.Reason -or -not $flag.Evidence) {
+        throw "Screenshare rule flag was incomplete: $($flag | Out-String)"
+    }
+}
+$windowsHost = $true
+$secureBoot = Get-SecureBootCoverage
+if ($secureBoot -notmatch '^Secure Boot: (Enabled|Disabled\. This is a firmware setting and coverage context, not cheat evidence\.|Unavailable\. Firmware state could not be read\.)$') {
+    throw "Secure Boot coverage text was unexpected: $secureBoot"
+}
+$logRoot = Join-Path ([IO.Path]::GetTempPath()) ('Rain Check Log Label ' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory((Join-Path $logRoot 'logs'))
+try {
+    'Player said KillAura in chat' | Set-Content -LiteralPath (Join-Path $logRoot 'logs\latest.log') -Encoding UTF8
+    'Debug mentioned AutoTotem' | Set-Content -LiteralPath (Join-Path $logRoot 'logs\debug.log') -Encoding UTF8
+    if (-not (Test-GameLogContainsLabel $logRoot 'KillAura')) { throw 'Chat label in latest.log was missed' }
+    if (-not (Test-GameLogContainsLabel $logRoot 'AutoTotem')) { throw 'Chat label in debug.log was missed' }
+    if (Test-GameLogContainsLabel $logRoot 'Reach') { throw 'Unrelated label matched game logs' }
+} finally { Remove-Item -LiteralPath $logRoot -Recurse -Force -ErrorAction SilentlyContinue }
+$jvmFlags = @(Get-UnusualJvmLaunchFlags @('-Xmx2G','-Xbootclasspath/a:C:\Temp\agent.jar','-XX:+EnableDynamicAgentLoading','-Dfabric.dli.env=client','-Djava.security.manager=allow'))
+if ($jvmFlags -notcontains 'boot classpath override' -or $jvmFlags -notcontains 'dynamic agent loading enabled' -or $jvmFlags -notcontains 'custom security manager') {
+    throw 'Unusual JVM launch options were missed'
+}
+if ($jvmFlags.Count -ne 3) { throw 'Ordinary Fabric launch properties were treated as unusual JVM options' }
+if (-not (Test-GeneratedLiveClassName 'com/example/Foo$$Lambda$1.class')) { throw 'Generated lambda class was not recognized' }
+if (Test-GeneratedLiveClassName 'dev/zprestige/prestige/client/Prestige.class') { throw 'Prestige class was treated as generated' }
+$javaEnv = Read-JavaEnvironmentRegistryEvidence
+if ($javaEnv.Status -notmatch '^Read Java environment options') { throw "Java environment evidence status was unexpected: $($javaEnv.Status)" }
+$psLogging = Read-PowerShellLoggingEvidence
+if ($psLogging.Status -notmatch '^Read PowerShell logging policy') { throw "PowerShell logging status was unexpected: $($psLogging.Status)" }
+if (-not (Test-ExternalClientName 'vape') -or -not (Test-ExternalClientName '.vape') -or -not (Test-ExternalClientName 'SlinkyLoader.exe') -or -not (Test-ExternalClientName 'rusherhack')) {
+    throw 'External client name matching missed a standalone client name'
+}
+if ((Test-ExternalClientName 'javaw') -or (Test-ExternalClientName 'chrome') -or (Test-ExternalClientName 'explorer')) {
+    throw 'Ordinary process names were treated as external clients'
+}
+if (-not (Test-NativeInjectionCombo @('WriteProcessMemory','CreateRemoteThread'))) {
+    throw 'Injection combo missed a write plus remote-thread pair'
+}
+if (Test-NativeInjectionCombo @('WriteProcessMemory') -or (Test-NativeInjectionCombo @('CreateRemoteThread','VirtualAllocEx'))) {
+    throw 'A single injection API or a combo without a memory write was treated as injection'
+}
 'Guide evidence checks passed.'

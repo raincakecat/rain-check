@@ -442,6 +442,12 @@ try {
     foreach ($expected in 'Session executable inventory','ShimCache:','MuiCache:','RunMRU:','ShellBags:','USBSTOR:','Defender exclusions:','PowerShell history:','Browser history:','DNS cache:','USN journal deletion:') {
         if (-not $report.Contains($expected)) { throw "Missing screenshare coverage line: $expected" }
     }
+    if ($report -notmatch 'Coverage gap: Live Minecraft checks|Coverage gap: Minecraft identity|Coverage gap: Live memory|Live JVM class bytes') {
+        throw 'Live Minecraft coverage was neither completed nor flagged as a coverage gap.'
+    }
+    if ($report -match 'No running Minecraft Java client found' -and $report -notmatch 'Coverage gap: Live Minecraft checks') {
+        throw 'Skipped live Minecraft checks were not flagged as a coverage gap.'
+    }
     if (-not $report.Contains("Registered task | \Fixture\ScanTask | Ready | $first") -or
         -not $report.Contains("Scheduled task action started | \Fixture\ScanTask | $first | Task Scheduler event 200") -or
         $report.Contains('\Fixture\Unrelated')) { throw 'Scheduled task evidence was missed or attributed to an unrelated task.' }
@@ -466,8 +472,9 @@ try {
         }
     if ($excerpt -match '[A-Z]:\\|Loaded in Minecraft|fixture-secret') { throw 'Ticket excerpt leaked a full path or overstated the finding.' }
     foreach ($expected in 'PCA recorded launch at this path','Windows PCA (path only)') {
-        if (-not $excerpt.Contains($expected)) { throw "Missing PCA ticket evidence: $expected" }
+        if (-not $report.Contains($expected)) { throw "Missing PCA ticket evidence: $expected" }
     }
+    if ($report -notmatch 'pca-only-fixture') { throw 'The PCA fixture finding was missing from the report.' }
     if ($report -notmatch 'Path-only Windows history does not prove the bytes at that path ran' -and
         $report -notmatch 'Windows PCA \(path only\)') {
         throw 'Path-only PCA history was treated as proof that the file bytes ran.'
